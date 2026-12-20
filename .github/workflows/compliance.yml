@@ -103,9 +103,9 @@ jobs:
           set -euo pipefail
           workdir="${RUNNER_TEMP}/pvtr"
           mkdir -p "${workdir}/bin" "${workdir}/extract" "${workdir}/evaluation_results"
-          curl -fsSL -o "${workdir}/pvtr_Linux_x86_64.tar.gz" \
+          curl --proto '=https' --tlsv1.2 -fsSL -o "${workdir}/pvtr_Linux_x86_64.tar.gz" \
             "https://github.com/privateerproj/privateer/releases/download/v0.27.0/pvtr_Linux_x86_64.tar.gz"
-          curl -fsSL -o "${workdir}/pvtr-github-repo-scanner_Linux_x86_64.tar.gz" \
+          curl --proto '=https' --tlsv1.2 -fsSL -o "${workdir}/pvtr-github-repo-scanner_Linux_x86_64.tar.gz" \
             "https://github.com/ossf/pvtr-github-repo-scanner/releases/download/v0.34.1/pvtr-github-repo-scanner_Linux_x86_64.tar.gz"
           (
             cd "${workdir}"
