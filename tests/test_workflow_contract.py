@@ -361,10 +361,8 @@ def test_dependabot_updates_the_uv_lockfile_ecosystem():
 
 def test_security_workflow_runs_deterministic_scanners():
     workflow = load_yaml(ROOT / ".github" / "workflows" / "security.yml")
-    steps_text = "\n".join(
-        step.get("run", "")
-        for step in workflow["jobs"]["deterministic-security"]["steps"]
-    )
+    steps = workflow["jobs"]["deterministic-security"]["steps"]
+    steps_text = "\n".join(step.get("run", "") for step in steps)
 
     assert "uv run --frozen --no-sync --no-build pip-audit --strict" in steps_text
     assert (
@@ -375,6 +373,22 @@ def test_security_workflow_runs_deterministic_scanners():
         "uv run --frozen --no-sync --no-build cyclonedx-py environment .venv"
         in steps_text
     )
+    assert "/tmp/insomnia-run-pip-audit-requirements.txt" not in steps_text
+
+    scanner_ids = {"pip_audit", "bandit", "zizmor", "linters", "sbom"}
+    steps_by_id = {step["id"]: step for step in steps if "id" in step}
+    assert scanner_ids <= steps_by_id.keys()
+    for scanner_id in scanner_ids:
+        assert steps_by_id[scanner_id].get("continue-on-error") is True
+
+    upload_step = next(step for step in steps if step["name"] == "Upload SBOM")
+    assert upload_step["if"] == "steps.sbom.outcome == 'success'"
+
+    gate_step = next(
+        step for step in steps if step["name"] == "Enforce deterministic security gate"
+    )
+    for scanner_id in scanner_ids:
+        assert f"steps.{scanner_id}.outcome" in str(gate_step.get("env", {}))
 
 
 def test_automatic_sonar_analysis_has_no_conflicting_ci_scanner():

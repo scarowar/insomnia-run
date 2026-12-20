@@ -8,6 +8,17 @@ updates:
       default-days: 7
     allow:
       - dependency-type: "all"
+    groups:
+      python-dev-tools:
+        dependency-type: "development"
+        update-types:
+          - "minor"
+          - "patch"
+      python-runtime:
+        dependency-type: "production"
+        update-types:
+          - "minor"
+          - "patch"
     commit-message:
       prefix: "chore(deps)"
     labels:
@@ -20,6 +31,14 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      github-actions-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
     commit-message:
       prefix: "gh-actions"
     labels:
