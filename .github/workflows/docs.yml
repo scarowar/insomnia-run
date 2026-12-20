@@ -56,7 +56,7 @@ jobs:
           uv pip install --no-build --no-deps --no-index --require-hashes -r <(printf '%s\n' "$requirement")
 
       - name: Build documentation
-        run: uv run --frozen --no-sync --no-build zensical build
+        run: uv run --frozen --no-sync --no-build zensical build --strict
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

@@ -1,0 +1,10 @@
+version = 1
+SPDX-PackageName = "insomnia-run"
+SPDX-PackageSupplier = "Sourab Kanthavar <skanthavar@live.com>"
+SPDX-PackageDownloadLocation = "https://github.com/scarowar/insomnia-run"
+
+[[annotations]]
+path = "**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2025-2026 Sourab Kanthavar"
+SPDX-License-Identifier = "MIT"

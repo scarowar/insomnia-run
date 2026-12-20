@@ -1,0 +1,149 @@
+name: Compliance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, develop]
+  schedule:
+    - cron: "35 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reuse:
+    name: REUSE License Compliance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check REUSE license compliance
+        uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
+
+  dco:
+    name: Developer Certificate of Origin
+    if: github.event_name == 'pull_request' && github.actor != 'pre-commit-ci[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify Signed-off-by trailers
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          missing=0
+          while IFS= read -r commit; do
+            body="$(git log -1 --format=%B "$commit")"
+            if ! printf '%s\n' "$body" | grep -Eq '^Signed-off-by: .+ <[^<>[:space:]]+@[^<>[:space:]]+>$'; then
+              echo "::error::Commit ${commit} is missing a valid Signed-off-by trailer."
+              missing=1
+            fi
+          done < <(git rev-list --no-merges "${BASE_SHA}..${HEAD_SHA}")
+          exit "$missing"
+
+  osps-baseline:
+    name: OSPS Baseline Scan
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Privateer OSPS Baseline scanner
+        continue-on-error: true
+        env:
+          PVTR_VARS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          workdir="${RUNNER_TEMP}/pvtr"
+          mkdir -p "${workdir}/bin" "${workdir}/extract" "${workdir}/evaluation_results"
+          curl -fsSL -o "${workdir}/pvtr_Linux_x86_64.tar.gz" \
+            "https://github.com/privateerproj/privateer/releases/download/v0.27.0/pvtr_Linux_x86_64.tar.gz"
+          curl -fsSL -o "${workdir}/pvtr-github-repo-scanner_Linux_x86_64.tar.gz" \
+            "https://github.com/ossf/pvtr-github-repo-scanner/releases/download/v0.34.1/pvtr-github-repo-scanner_Linux_x86_64.tar.gz"
+          (
+            cd "${workdir}"
+            printf '%s\n' \
+              "dd4c163a43fc1083e5dd3774946538e925d6dafd974e98d0538848be53bb4e46  pvtr_Linux_x86_64.tar.gz" \
+              "b0d34658e542b7d8560906eed57ca1095ef465d2a00ff259abda25697bfbb826  pvtr-github-repo-scanner_Linux_x86_64.tar.gz" \
+              | sha256sum -c -
+          )
+          tar -xzf "${workdir}/pvtr_Linux_x86_64.tar.gz" -C "${workdir}/extract"
+          tar -xzf "${workdir}/pvtr-github-repo-scanner_Linux_x86_64.tar.gz" -C "${workdir}/extract"
+          pvtr_bin="$(find "${workdir}/extract" -maxdepth 2 -type f -name 'pvtr' | head -n 1)"
+          plugin_bin="$(find "${workdir}/extract" -maxdepth 2 -type f \( -name 'github-repo' -o -name 'pvtr-github-repo-scanner' \) | head -n 1)"
+          chmod +x "${pvtr_bin}" "${plugin_bin}"
+          "${pvtr_bin}" install --local --binaries-path "${workdir}/bin" "${plugin_bin}"
+          cat > "${workdir}/config.yml" <<EOF
+          loglevel: info
+          write-directory: ${workdir}/evaluation_results
+          write: true
+          output: yaml
+          services:
+            insomnia-run:
+              plugin: local/$(basename "${plugin_bin}")
+              policy:
+                catalogs:
+                  - osps-baseline
+                applicability:
+                  - maturity-1
+              vars:
+                owner: ${REPO_OWNER}
+                repo: ${REPO_NAME}
+          EOF
+          "${pvtr_bin}" run --binaries-path "${workdir}/bin" --config "${workdir}/config.yml"
+
+      - name: Upload OSPS Baseline results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: osps-baseline-results
+          path: ${{ runner.temp }}/pvtr/evaluation_results
+          retention-days: 14
+          if-no-files-found: warn

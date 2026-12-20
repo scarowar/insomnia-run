@@ -8,7 +8,7 @@ from bisect import bisect_right
 from collections.abc import Iterable, Mapping
 from enum import Enum
 from typing import Literal, TypeVar, get_origin
-from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
 
 from pydantic import BaseModel
 
@@ -239,6 +239,21 @@ def _replace_spans(text: str, spans: list[tuple[int, int]]) -> str:
 def escape_workflow_command(value: str) -> str:
     """Escape command data, not the separate annotation property syntax."""
     return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def proxy_credentials(proxies: Iterable[str | None]) -> list[str]:
+    secrets: list[str] = []
+    for proxy in proxies:
+        if not proxy:
+            continue
+        try:
+            parsed = urlsplit(proxy)
+            secrets.extend(
+                unquote(value) for value in (parsed.username, parsed.password) if value
+            )
+        except ValueError:
+            continue
+    return secrets
 
 
 def mask_commands(values: Iterable[str]) -> list[str]:

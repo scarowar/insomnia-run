@@ -7,7 +7,12 @@ import pytest
 from pydantic import BaseModel, Field
 
 from insomnia_run.models import InsoResult, InsoRunReport, InsoStatus
-from insomnia_run.privacy import Redactor, escape_workflow_command, mask_commands
+from insomnia_run.privacy import (
+    Redactor,
+    escape_workflow_command,
+    mask_commands,
+    proxy_credentials,
+)
 
 
 def test_known_values_are_replaced_longest_first_without_redacting_the_marker():
@@ -198,3 +203,15 @@ def test_native_surrogate_strings_become_publishable_unicode():
         json.loads(sanitized.model_dump_json())["results"][0]["description"]
         == "invalid \ufffd"
     )
+
+
+def test_proxy_credentials_extracts_decoded_userinfo_and_ignores_invalid_urls():
+    assert proxy_credentials(
+        [
+            "http://proxy%20user:sec%3Aret@proxy.example.test:8080",
+            "https://no-auth.example.test:8443",
+            None,
+            "",
+            "http://[invalid-ipv6",
+        ]
+    ) == ["proxy user", "sec:ret"]

@@ -772,6 +772,18 @@ def test_inherited_proxy_and_explicit_proxy_have_separate_channels(
     assert observed["telemetry"] == "1"
 
 
+def test_action_masks_explicit_and_inherited_proxy_credentials(run_action):
+    result = run_action(
+        INPUT_HTTPS_PROXY="http://input-user:input%2Dpass@override.proxy:8080",
+        HTTP_PROXY="http://env-user:env-pass@enterprise.proxy:8080",
+    )
+
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    for secret in ("input-user", "input-pass", "env-user", "env-pass"):
+        assert f"::add-mask::{secret}" in lines
+
+
 @pytest.mark.parametrize("use_installed", ["true", "false"])
 def test_composite_uses_selected_inso_without_stale_path_shadowing(
     run_action, tmp_path, use_installed

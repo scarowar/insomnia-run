@@ -358,12 +358,27 @@ def _configuration_diagnostics(error: ValidationError) -> str:
     return "\n".join(messages)
 
 
+_PROXY_ENV_VARS = (
+    "INPUT_HTTP_PROXY",
+    "INPUT_HTTPS_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+
+
 def run_action(env: dict[str, str]) -> int:
     if env.get("GITHUB_ACTIONS", "").lower() == "true":
-        from .privacy import Redactor, mask_commands
+        from .privacy import Redactor, mask_commands, proxy_credentials
 
         secrets_to_mask = Redactor(
-            values=env.get("REDACT_VALUES", "").splitlines(),
+            values=[
+                *env.get("REDACT_VALUES", "").splitlines(),
+                *proxy_credentials(env.get(name) for name in _PROXY_ENV_VARS),
+            ],
             env_vars=env.get("ENV_VAR", "").splitlines(),
         ).values
         for command in mask_commands(secrets_to_mask):

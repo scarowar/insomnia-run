@@ -4,7 +4,6 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 import threading
 import time
-from urllib.parse import unquote, urlsplit
 import typer
 from typing import Optional
 from dataclasses import fields
@@ -13,7 +12,7 @@ from .cli_options import CollectionCommand, ReportOptions, TestCommand
 
 from .models import InsoCollectionOptions, InsoRunReport, InsoStatus, InsoTestOptions
 from .native import validate_capture_headers
-from .privacy import Redactor
+from .privacy import Redactor, proxy_credentials
 from .publication import failure_annotations
 from .report_files import validate_destination, write_report_file
 from .runner import InsoConfigurationError, InsoRunner
@@ -148,16 +147,7 @@ def _report_redactor(
             "all_proxy",
         )
     )
-    for proxy in proxies:
-        if not proxy:
-            continue
-        try:
-            parsed = urlsplit(proxy)
-            secrets.extend(
-                unquote(value) for value in (parsed.username, parsed.password) if value
-            )
-        except ValueError:
-            continue
+    secrets.extend(proxy_credentials(proxies))
     return Redactor(values=secrets, env_vars=env_vars)
 
 

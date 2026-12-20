@@ -446,3 +446,46 @@ def test_comment_publication_checks_trusted_and_denied_targets():
             second_status,
             result.stderr,
         )
+
+
+def test_compliance_workflow_checks_reuse_dco_and_osps():
+    compliance_path = ROOT / ".github" / "workflows" / "compliance.yml"
+    assert compliance_path.is_file()
+    compliance = load_yaml(compliance_path)
+    jobs = compliance["jobs"]
+
+    reuse_steps = jobs["reuse"]["steps"]
+    assert any(
+        step.get("uses", "").startswith("fsfe/reuse-action@") for step in reuse_steps
+    )
+
+    dco_step = next(
+        step
+        for step in jobs["dco"]["steps"]
+        if step.get("name") == "Verify Signed-off-by trailers"
+    )
+    assert dco_step["env"] == {
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+    }
+    assert "Signed-off-by:" in dco_step["run"]
+    assert "${{" not in dco_step["run"]
+
+    osps_step = next(
+        step
+        for step in jobs["osps-baseline"]["steps"]
+        if step.get("name") == "Run Privateer OSPS Baseline scanner"
+    )
+    assert "sha256sum -c -" in osps_step["run"]
+    assert "pvtr-github-repo-scanner" in osps_step["run"]
+
+
+def test_ci_and_docs_workflows_build_docs_strictly():
+    ci = load_yaml(ROOT / ".github" / "workflows" / "ci.yml")
+    docs = load_yaml(ROOT / ".github" / "workflows" / "docs.yml")
+    ci_commands = "\n".join(step.get("run", "") for step in ci["jobs"]["lint"]["steps"])
+    docs_commands = "\n".join(
+        step.get("run", "") for step in docs["jobs"]["build"]["steps"]
+    )
+    assert "zensical build --strict" in ci_commands
+    assert "zensical build --strict" in docs_commands

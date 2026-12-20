@@ -344,6 +344,52 @@ ok 1 - Test passed
             assert report.exit_code == 3
             assert f"{options.execution_timeout}" in report.run_error.message
 
+    def test_timeout_with_oversized_capture_preserves_timeout_error(self, runner):
+        from insomnia_run import runner as runner_mod
+
+        with (
+            inso_output("") as popen,
+            patch.object(runner_mod, "_capture_size", return_value=0),
+            patch.object(
+                runner_mod,
+                "_read_captures",
+                side_effect=runner_mod._OutputLimitError(),
+            ),
+        ):
+            process = popen.return_value.__enter__.return_value
+            process.communicate.side_effect = [
+                TimeoutExpired(cmd="inso", timeout=5),
+                ("", ""),
+            ]
+            report = runner.run_collection(
+                InsoCollectionOptions(working_dir="/path", execution_timeout=5)
+            )
+
+        assert report.run_error.kind == "timeout"
+        assert report.raw_output == ""
+
+    def test_timeout_racing_with_output_limit_reports_output_limit(self, runner):
+        from insomnia_run import runner as runner_mod
+
+        def trigger_limit(process, streams, stopped, exceeded):
+            exceeded.set()
+
+        with (
+            inso_output("") as popen,
+            patch.object(runner_mod, "_watch_output", side_effect=trigger_limit),
+        ):
+            process = popen.return_value.__enter__.return_value
+            process.communicate.side_effect = [
+                TimeoutExpired(cmd="inso", timeout=5),
+                ("", ""),
+            ]
+            report = runner.run_collection(
+                InsoCollectionOptions(working_dir="/path", execution_timeout=5)
+            )
+
+        assert report.run_error.kind == "execution"
+        assert "capture limit" in report.run_error.message
+
     def test_collection_cli_error_from_stdout_is_reported(self, runner):
         with inso_output(
             "Error: No data source found at path '/tmp/missing'\nTIP: use --workingDir",
