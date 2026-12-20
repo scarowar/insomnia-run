@@ -33,7 +33,7 @@ dev = [
     { include-group = "test" },
     "bandit>=1.9.4",
     "cyclonedx-bom>=7.3.0",
-    "filelock>=4.2.1; python_version >= '3.11'",
+    "filelock>=4.3.0; python_version >= '3.11'",
     "pip-audit>=2.10.0; python_version >= '3.11'",
     "mypy>=2.1.0",
     "pygments>=2.20.0",
