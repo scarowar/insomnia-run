@@ -1,0 +1,427 @@
+import ast
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_benchmark_module(name: str) -> Any:
+    path = ROOT / "benchmarks" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"benchmarks.{name}", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+run_bench = _load_benchmark_module("run_bench")
+collect_ci_telemetry = _load_benchmark_module("collect_ci_telemetry")
+
+
+def _imported_top_level_modules(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            names.add(node.module.split(".", 1)[0])
+    return names
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        ROOT / "benchmarks" / "run_bench.py",
+        ROOT / "benchmarks" / "collect_ci_telemetry.py",
+    ],
+)
+def test_benchmark_scripts_use_only_stdlib_imports(script: Path) -> None:
+    allowed = sys.stdlib_module_names | {"benchmarks", "insomnia_run"}
+    found = _imported_top_level_modules(script)
+    assert found <= allowed, f"Unexpected non-stdlib imports: {sorted(found - allowed)}"
+
+
+def test_summarize_samples_computes_median_iqr_and_range() -> None:
+    summary = run_bench.summarize_samples([10.0, 2.0, 4.0, 6.0, 8.0])
+    assert summary.n == 5
+    assert summary.median == 6.0
+    assert summary.min == 2.0
+    assert summary.max == 10.0
+    assert summary.iqr == pytest.approx(4.0)
+
+
+def test_compare_ab_verdicts_and_markdown_table() -> None:
+    base = run_bench.summarize_samples([100.0, 102.0, 98.0, 101.0, 99.0])
+    faster = run_bench.summarize_samples([70.0, 72.0, 68.0, 71.0, 69.0])
+    slower = run_bench.summarize_samples([130.0, 132.0, 128.0, 131.0, 129.0])
+    noisy = run_bench.summarize_samples([99.5, 101.5, 98.5, 100.5, 99.0])
+    small = run_bench.summarize_samples([70.0, 71.0, 69.0])
+
+    res_faster = run_bench.compare_ab(base, faster, errors_a=0, errors_b=0)
+    assert res_faster.verdict == "faster"
+    assert res_faster.delta_pct == pytest.approx(-30.0)
+
+    res_slower = run_bench.compare_ab(base, slower, errors_a=0, errors_b=0)
+    assert res_slower.verdict == "slower"
+    assert res_slower.delta_pct == pytest.approx(30.0)
+
+    res_noisy = run_bench.compare_ab(base, noisy, errors_a=0, errors_b=0)
+    assert res_noisy.verdict == "no measurable difference"
+
+    assert (
+        run_bench.compare_ab(base, small, errors_a=0, errors_b=0).verdict
+        == "inconclusive"
+    )
+    assert (
+        run_bench.compare_ab(base, faster, errors_a=0, errors_b=1).verdict
+        == "inconclusive"
+    )
+
+    table = run_bench.format_markdown_table(
+        [run_bench.TableRow("cli_help", base, faster, 0, 0, res_faster, "importtime")]
+    )
+    assert "Errors (A/B)" in table
+    assert "0 / 0" in table
+    assert "faster" in table
+
+
+def test_parse_pytest_summary_preserves_counts_skipped_only_and_durations() -> None:
+    output = "\n".join(
+        [
+            "=== slowest 3 durations ===",
+            "15.01s call     tests/test_runtime_boundaries.py::test_timeout[True]",
+            "13.03s call     tests/test_release_tools.py::test_sbom[changed]",
+            "0.50s setup     tests/test_cli.py::test_help",
+            "=== 1833 passed, 33 skipped, 2 warnings in 145.55s ===",
+            "RuntimeError: error in cleanup",
+        ]
+    )
+    parsed = run_bench.parse_pytest_summary(output)
+    assert parsed["passed"] == 1833
+    assert parsed["skipped"] == 33
+    assert parsed["failed"] == 0
+    assert parsed["errors"] == 0
+    assert len(parsed["durations"]) == 3
+
+    skipped_only = run_bench.parse_pytest_summary("33 skipped in 0.12s")
+    assert skipped_only["skipped"] == 33
+
+
+def test_run_bench_cli_rejects_invalid_inputs() -> None:
+    with pytest.raises(SystemExit):
+        run_bench.main(["--suite", "nonexistent"])
+    with pytest.raises(SystemExit):
+        run_bench.main(["--suite", "a1", "--runs", "0"])
+    with pytest.raises(SystemExit):
+        run_bench.main(["--suite", "a2", "--a2-size-mb", "0"])
+
+
+def test_run_diagnostics_raises_on_nonzero_exit(tmp_path: Path) -> None:
+    fake_py = tmp_path / "fail_py"
+    fake_py.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    with pytest.raises(RuntimeError, match="importtime diagnostic failed"):
+        run_bench.run_diagnostics(python_bin=str(fake_py), repo_root=tmp_path)
+
+
+def test_run_a1_startup_passes_cleanly() -> None:
+    result = run_bench.run_a1_startup(python_bin=sys.executable, runs=1, repo_root=ROOT)
+    assert result["benchmarks"]["python_noop"]["errors"] == 0
+    assert result["benchmarks"]["python_noop"]["samples_ms"][0] > 0
+    assert result["benchmarks"]["cli_help"]["errors"] == 0
+
+
+@pytest.mark.parametrize("fmt", ["tar.xz", "zip"])
+def test_run_a2_archive_extraction_verifies_binary_and_detects_tamper(
+    tmp_path: Path, fmt: str
+) -> None:
+    result = run_bench.run_a2_archive(
+        python_bin=sys.executable,
+        repo_root=ROOT,
+        size_mb=2,
+        runs=1,
+        formats=(fmt,),
+        work_dir=tmp_path,
+    )
+    for scenario in ("cache_miss", "cache_hit"):
+        key = f"a2_{fmt}_{scenario}"
+        assert result["benchmarks"][key]["errors"] == 0
+        assert result["benchmarks"][key]["samples_ms"][0] > 0
+        assert result["benchmarks"][key]["verified_sha256_ok"] is True
+        assert result["benchmarks"][key]["archive_bytes"] > 700_000
+
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    fixture, digest, payload_digest = run_bench.create_synthetic_inso_archive(
+        bad_dir, fmt=fmt, size_mb=1
+    )
+    tampered_error = run_bench.run_single_a2_extract(
+        python_bin=sys.executable,
+        repo_root=ROOT,
+        asset=fixture.name,
+        archive_path=fixture,
+        expected_sha256="0" * 64,
+        cache_dir=bad_dir / "cache",
+        install_dir=bad_dir / "bin",
+        expected_payload_sha256=payload_digest,
+    )
+    assert tampered_error["ok"] is False
+
+
+def test_run_a3_report_small_validates_roundtrip_and_bounds() -> None:
+    result = run_bench.run_a3_reports(repo_root=ROOT, runs=1, tiers=("small",))
+    small = result["tiers"]["small"]
+    assert small["errors"] == 0
+    assert small["comment_bytes"] <= 60_000
+    assert small["summary_bytes"] <= 1_048_576
+    assert small["junit_counts"]["tests"] == 30
+    assert small["junit_counts"]["failures"] == 2
+    assert small["junit_counts"]["errors"] == 0
+    assert small["junit_counts"]["skipped"] == 0
+
+
+@pytest.mark.parametrize("repo", ["scarowar/insomnia-run", "org-name/repo.name_1"])
+def test_validate_repo_slug_accepts_valid(repo: str) -> None:
+    assert collect_ci_telemetry.validate_repo_slug(repo) == repo
+
+
+@pytest.mark.parametrize(
+    "repo",
+    ["../evil/repo", "owner/repo/extra", "owner/repo;rm", "owner only", ""],
+)
+def test_validate_repo_slug_rejects_invalid(repo: str) -> None:
+    with pytest.raises(ValueError):
+        collect_ci_telemetry.validate_repo_slug(repo)
+
+
+def test_validate_branch_and_workflow_names() -> None:
+    assert collect_ci_telemetry.validate_workflow_name("ci.yml") == "ci.yml"
+    with pytest.raises(ValueError):
+        collect_ci_telemetry.validate_workflow_name("../ci.yml")
+    assert collect_ci_telemetry.validate_branch_name("release/1.0") == "release/1.0"
+    with pytest.raises(ValueError):
+        collect_ci_telemetry.validate_branch_name("")
+    with pytest.raises(ValueError):
+        collect_ci_telemetry.validate_branch_name("main\r\nX-Inject: 1")
+
+
+def test_resolve_api_endpoint_supports_cloud_ghe_ghes_and_rejects_hostile() -> None:
+    assert collect_ci_telemetry.resolve_api_endpoint("https://github.com", None) == (
+        "api.github.com",
+        "",
+    )
+    assert collect_ci_telemetry.resolve_api_endpoint("https://acme.ghe.com", None) == (
+        "api.acme.ghe.com",
+        "",
+    )
+    assert collect_ci_telemetry.resolve_api_endpoint(
+        "https://ghe.internal.corp", None
+    ) == ("ghe.internal.corp", "/api/v3")
+    assert collect_ci_telemetry.resolve_api_endpoint(
+        "https://ghe.internal.corp", "https://api.custom.ghe.com"
+    ) == ("api.custom.ghe.com", "")
+
+    bad_inputs = [
+        ("http://github.com", None),
+        ("https://user:pass@ghe.internal.corp", None),
+        ("https://user@api.github.com", None),
+        ("https://api.acme.ghe.com", None),
+        ("https://github.com:8443", None),
+        ("https://acme.ghe.com:8443", None),
+        ("https://ghe.internal/subpath", None),
+        ("https://ghe.internal?foo=bar", None),
+        ("https://ghe.internal\r\nX-Evil: 1", None),
+        (None, "https://api.github.com//evil.com"),
+        (None, "https://api.github.com/v3?a=1#b"),
+    ]
+    for server_url, api_url in bad_inputs:
+        with pytest.raises(ValueError):
+            collect_ci_telemetry.resolve_api_endpoint(server_url, api_url)
+
+
+def test_compute_job_metrics_self_hosted_and_summarize_runs() -> None:
+    run_meta = {"id": 100, "run_number": 7, "head_sha": "8732e328f07aa6b47d"}
+    linux_job = {
+        "name": "Lint",
+        "conclusion": "success",
+        "runner_name": "r1",
+        "labels": ["ubuntu-latest"],
+        "created_at": "2026-12-21T10:00:00Z",
+        "started_at": "2026-12-21T10:00:05Z",
+        "completed_at": "2026-12-21T10:00:26Z",
+        "steps": [
+            {
+                "name": "Run lint",
+                "conclusion": "success",
+                "started_at": "2026-12-21T10:00:10Z",
+                "completed_at": "2026-12-21T10:00:15Z",
+            }
+        ],
+    }
+    mac_job = {
+        "name": "E2E (macos-26)",
+        "conclusion": "success",
+        "runner_name": "m1",
+        "labels": ["macos-26"],
+        "created_at": "2026-12-21T10:00:00Z",
+        "started_at": "2026-12-21T10:00:02Z",
+        "completed_at": "2026-12-21T10:01:35Z",
+        "steps": [],
+    }
+    self_hosted_mac = {**mac_job, "labels": ["self-hosted", "macos-26"]}
+    linux_rec = collect_ci_telemetry.compute_job_metrics(run_meta, linux_job)
+    mac_rec = collect_ci_telemetry.compute_job_metrics(run_meta, mac_job)
+    sh_rec = collect_ci_telemetry.compute_job_metrics(run_meta, self_hosted_mac)
+
+    assert linux_rec["queue_s"] == 5.0
+    assert linux_rec["exec_s"] == 21.0
+    assert linux_rec["billed_min_norm"] == 1
+    assert mac_rec["billed_min_norm"] == 20
+    assert sh_rec["billed_min_norm"] == 2
+
+    summary = collect_ci_telemetry.summarize_runs(
+        [linux_rec, mac_rec], failed_or_cancelled=1, incomplete_jobs=1
+    )
+    assert summary["total_job_seconds"] == 114.0
+    assert summary["failed_or_cancelled"] == 1
+    assert summary["incomplete_jobs"] == 1
+
+
+class _FakeResponse:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self._body = body
+        self.closed = False
+
+    def read(self, amt: int | None = None) -> bytes:
+        if amt is None:
+            return self._body
+        return self._body[:amt]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeConnection:
+    def __init__(self, response: _FakeResponse) -> None:
+        self._response = response
+        self.requests: list[tuple[str, str, dict[str, str]]] = []
+        self.closed = False
+
+    def request(
+        self, method: str, path: str, headers: dict[str, str] | None = None
+    ) -> None:
+        self.requests.append((method, path, dict(headers or {})))
+
+    def getresponse(self) -> _FakeResponse:
+        return self._response
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_api_get_json_security_and_non_object_rejection() -> None:
+    resp_302 = _FakeResponse(302, b"")
+    conn_302 = _FakeConnection(resp_302)
+    with pytest.raises(RuntimeError, match="redirect"):
+        collect_ci_telemetry.api_get_json(
+            "api.github.com",
+            "/repos/scarowar/insomnia-run/actions/runs",
+            token="tok",
+            connection_factory=lambda _host, **_: conn_302,
+        )
+    assert conn_302.closed is True and resp_302.closed is True
+
+    resp_list = _FakeResponse(200, b"[1, 2, 3]")
+    conn_list = _FakeConnection(resp_list)
+    with pytest.raises(RuntimeError, match="JSON object"):
+        collect_ci_telemetry.api_get_json(
+            "api.github.com",
+            "/repos/scarowar/insomnia-run/actions/runs",
+            connection_factory=lambda _host, **_: conn_list,
+        )
+
+    payload: dict[str, Any] = {"workflow_runs": []}
+    resp_ok = _FakeResponse(200, json.dumps(payload).encode("utf-8"))
+    conn_ok = _FakeConnection(resp_ok)
+    data = collect_ci_telemetry.api_get_json(
+        "api.github.com",
+        "/repos/scarowar/insomnia-run/actions/runs",
+        token="secret-token",
+        connection_factory=lambda _host, **_: conn_ok,
+    )
+    assert data == payload
+    assert conn_ok.requests[0][2]["Authorization"] == "Bearer secret-token"
+
+
+def test_collect_workflow_url_encodes_branch_and_paginates_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_paths: list[str] = []
+
+    def fake_get(_host: str, path: str, *, token: str = "") -> dict[str, Any]:
+        seen_paths.append(path)
+        if "/workflows/" in path:
+            return {
+                "workflow_runs": [{"id": 99, "conclusion": "success", "head_sha": None}]
+            }
+        if "&page=1" in path:
+            return {
+                "total_count": 2,
+                "jobs": [
+                    {
+                        "name": "J1",
+                        "conclusion": "success",
+                        "labels": ["ubuntu-latest"],
+                        "created_at": "2026-12-21T10:00:00Z",
+                        "started_at": "2026-12-21T10:00:01Z",
+                        "completed_at": "2026-12-21T10:00:05Z",
+                    }
+                ],
+            }
+        return {
+            "total_count": 2,
+            "jobs": [
+                {
+                    "name": "J2",
+                    "conclusion": "neutral",
+                    "labels": ["ubuntu-latest"],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_get)
+    data = collect_ci_telemetry.collect_workflow(
+        repo="scarowar/insomnia-run",
+        workflow="ci.yml",
+        branch="main&per_page=100#frag",
+        limit=5,
+        run_id=None,
+        host="api.github.com",
+        base_path="",
+        token="",
+    )
+    assert (
+        "branch=main%26per_page%3D100%23frag&status=completed&per_page=5"
+        in seen_paths[0]
+    )
+    assert len(data["jobs"]) == 1
+    assert data["jobs"][0]["head_sha"] == ""
+    assert data["summary"]["failed_or_cancelled"] == 0
+    assert any("page=2" in p for p in seen_paths)
+
+
+def test_collect_ci_telemetry_rejects_token_cli_flag() -> None:
+    parser = collect_ci_telemetry.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["--repo", "scarowar/insomnia-run", "--workflow", "ci.yml", "--token", "x"]
+        )
