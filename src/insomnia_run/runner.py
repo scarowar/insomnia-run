@@ -175,8 +175,17 @@ def _wait_for_inso(
         except (OSError, subprocess.TimeoutExpired):
             pass
         if isinstance(error, subprocess.TimeoutExpired):
-            stdout, stderr = _read_captures(streams)
-            error.output, error.stderr = stdout.encode("utf-8"), stderr.encode("utf-8")
+            if exceeded.is_set():
+                raise _OutputLimitError() from error
+            try:
+                stdout, stderr = _read_captures(streams)
+            except _OutputLimitError:
+                error.output, error.stderr = b"", b""
+            else:
+                error.output, error.stderr = (
+                    stdout.encode("utf-8"),
+                    stderr.encode("utf-8"),
+                )
         raise
     else:
         # Descendants must not keep writing to capture files after the parent exits.

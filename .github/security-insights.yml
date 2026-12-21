@@ -1,0 +1,130 @@
+header:
+  schema-version: 2.2.0
+  last-updated: '2026-12-21'
+  last-reviewed: '2026-12-21'
+  url: https://raw.githubusercontent.com/scarowar/insomnia-run/main/.github/security-insights.yml
+  comment: |
+    Security Insights for insomnia-run, a GitHub Action wrapping the Inso CLI.
+
+project:
+  name: insomnia-run
+  homepage: https://github.com/scarowar/insomnia-run
+  administrators:
+    - name: Sourab Kanthavar
+      email: skanthavar@live.com
+      primary: true
+  repositories:
+    - name: insomnia-run
+      url: https://github.com/scarowar/insomnia-run
+      comment: |
+        Primary and sole repository for the insomnia-run CLI and GitHub Action.
+  vulnerability-reporting:
+    reports-accepted: true
+    bug-bounty-available: false
+    contact:
+      name: Sourab Kanthavar
+      email: skanthavar@live.com
+      primary: true
+    comment: |
+      Report vulnerabilities privately via GitHub Private Vulnerability Reporting:
+      https://github.com/scarowar/insomnia-run/security/advisories
+  documentation:
+    detailed-guide: https://github.com/scarowar/insomnia-run/blob/main/README.md
+    quickstart-guide: https://github.com/scarowar/insomnia-run/blob/main/README.md#quick-start
+    code-of-conduct: https://github.com/scarowar/insomnia-run/blob/main/CODE_OF_CONDUCT.md
+    release-process: https://github.com/scarowar/insomnia-run/blob/main/RELEASE.md
+    support-policy: https://github.com/scarowar/insomnia-run/blob/main/SUPPORT.md
+
+repository:
+  url: https://github.com/scarowar/insomnia-run
+  status: active
+  accepts-change-request: true
+  accepts-automated-change-request: true
+  core-team:
+    - name: Sourab Kanthavar
+      email: skanthavar@live.com
+      primary: true
+  license:
+    url: https://github.com/scarowar/insomnia-run/blob/main/LICENSE
+    expression: MIT
+  documentation:
+    contributing-guide: https://github.com/scarowar/insomnia-run/blob/main/CONTRIBUTING.md
+    governance: https://github.com/scarowar/insomnia-run/blob/main/GOVERNANCE.md
+    security-policy: https://github.com/scarowar/insomnia-run/blob/main/SECURITY.md
+  security:
+    assessments:
+      self:
+        comment: |
+          Automated OSPS Baseline evaluation runs in .github/workflows/compliance.yml.
+          Solo-maintainer exceptions are documented in GOVERNANCE.md.
+    tools:
+      - name: GitHub Secret Scanning
+        type: secret
+        rulesets:
+          - default
+        comment: GitHub-native secret scanning with push protection enabled.
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+      - name: CodeQL
+        type: SAST
+        rulesets:
+          - default
+        comment: CodeQL static analysis runs via .github/workflows/codeql.yml.
+        integration:
+          adhoc: false
+          ci: true
+          release: false
+        results: {}
+      - name: bandit
+        type: SAST
+        rulesets:
+          - default
+        comment: Python security linter run in .github/workflows/security.yml.
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+      - name: zizmor
+        type: SAST
+        rulesets:
+          - default
+        comment: GitHub Actions security scanner run in .github/workflows/security.yml.
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+      - name: gitleaks
+        type: secret
+        rulesets:
+          - default
+        comment: History and staged secret scanning via pre-commit and security.yml.
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+      - name: pip-audit
+        type: SCA
+        rulesets:
+          - default
+        comment: Strict Python vulnerability audit run in .github/workflows/security.yml.
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+      - name: Dependabot
+        type: SCA
+        rulesets:
+          - default
+        comment: Grouped uv and github-actions dependency updates with 7-day cooldown.
+        integration:
+          adhoc: false
+          ci: true
+          release: false
+        results: {}

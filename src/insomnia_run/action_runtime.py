@@ -360,10 +360,13 @@ def _configuration_diagnostics(error: ValidationError) -> str:
 
 def run_action(env: dict[str, str]) -> int:
     if env.get("GITHUB_ACTIONS", "").lower() == "true":
-        from .privacy import Redactor, mask_commands
+        from .privacy import PROXY_ENV_VARS, Redactor, mask_commands, proxy_credentials
 
         secrets_to_mask = Redactor(
-            values=env.get("REDACT_VALUES", "").splitlines(),
+            values=[
+                *env.get("REDACT_VALUES", "").splitlines(),
+                *proxy_credentials(env.get(name) for name in PROXY_ENV_VARS),
+            ],
             env_vars=env.get("ENV_VAR", "").splitlines(),
         ).values
         for command in mask_commands(secrets_to_mask):

@@ -446,3 +446,271 @@ def test_comment_publication_checks_trusted_and_denied_targets():
             second_status,
             result.stderr,
         )
+
+
+def test_compliance_workflow_checks_reuse_dco_and_osps():
+    compliance_path = ROOT / ".github" / "workflows" / "compliance.yml"
+    assert compliance_path.is_file()
+    compliance = load_yaml(compliance_path)
+    jobs = compliance["jobs"]
+
+    reuse_steps = jobs["reuse"]["steps"]
+    assert any(
+        step.get("uses", "").startswith("fsfe/reuse-action@") for step in reuse_steps
+    )
+
+    assert jobs["dco"]["if"] == "github.event_name == 'pull_request'"
+    dco_step = next(
+        step
+        for step in jobs["dco"]["steps"]
+        if step.get("name") == "Verify Signed-off-by trailers"
+    )
+    assert dco_step["env"] == {
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+    }
+    assert "Signed-off-by:" in dco_step["run"]
+    assert "--no-merges" not in dco_step["run"]
+    assert "${{" not in dco_step["run"]
+
+    install_step = next(
+        step
+        for step in jobs["osps-baseline"]["steps"]
+        if step.get("name") == "Install Privateer and OSPS scanner"
+    )
+    assert install_step.get("continue-on-error") is not True
+    assert "sha256sum -c -" in install_step["run"]
+    assert "pvtr-github-repo-scanner" in install_step["run"]
+    assert (
+        'install --binaries-path "${workdir}/bin" --local "${plugin_bin}"'
+        in install_step["run"]
+    )
+    assert "targets:" in install_step["run"]
+    assert "services:" not in install_step["run"]
+    verify_step = next(
+        step
+        for step in jobs["osps-baseline"]["steps"]
+        if step.get("name") == "Verify scan produced evaluation output"
+    )
+    assert verify_step.get("continue-on-error") is not True
+    assert "-name '*.yaml' -o -name '*.yml'" in verify_step["run"]
+    assert "-size +0c" in verify_step["run"]
+    upload_step = next(
+        step
+        for step in jobs["osps-baseline"]["steps"]
+        if step.get("name") == "Upload OSPS Baseline results"
+    )
+    assert upload_step["with"]["if-no-files-found"] == "error"
+
+
+def test_dco_script_enforces_human_and_merge_commits_and_scopes_bot(tmp_path):
+    compliance = load_yaml(ROOT / ".github" / "workflows" / "compliance.yml")
+    script = next(
+        step["run"]
+        for step in compliance["jobs"]["dco"]["steps"]
+        if step.get("name") == "Verify Signed-off-by trailers"
+    )
+    bot_email = "66853113+pre-commit-ci[bot]@users.noreply.github.com"
+
+    def init_repo(name):
+        repo = tmp_path / name
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "config", "user.name", "Test User"], cwd=repo, check=True
+        )
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=repo, check=True
+        )
+        (repo / "f.txt").write_text("base\n")
+        subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "commit", "--no-gpg-sign", "-s", "-m", "base"],
+            cwd=repo,
+            check=True,
+        )
+        base_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+        ).strip()
+        return repo, base_sha
+
+    def commit_as(
+        repo,
+        fname,
+        content,
+        message,
+        *,
+        author_name=None,
+        author_email=None,
+        committer_name=None,
+        committer_email=None,
+        sign=False,
+    ):
+        (repo / fname).write_text(content)
+        subprocess.run(["git", "add", fname], cwd=repo, check=True)
+        cmd = ["git", "commit", "--no-gpg-sign"]
+        if sign:
+            cmd.append("-s")
+        cmd.extend(["-m", message])
+        env = {**os.environ}
+        if author_name:
+            env["GIT_AUTHOR_NAME"] = author_name
+        if author_email:
+            env["GIT_AUTHOR_EMAIL"] = author_email
+        if committer_name:
+            env["GIT_COMMITTER_NAME"] = committer_name
+        if committer_email:
+            env["GIT_COMMITTER_EMAIL"] = committer_email
+        subprocess.run(cmd, cwd=repo, env=env, check=True)
+
+    def run_dco(repo, base_sha, head_sha=None):
+        if head_sha is None:
+            head_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+        return subprocess.run(
+            ["bash", "-c", script],
+            cwd=repo,
+            env={**os.environ, "BASE_SHA": base_sha, "HEAD_SHA": head_sha},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    r1, b1 = init_repo("signed")
+    commit_as(r1, "a.txt", "1\n", "feat: signed", sign=True)
+    assert run_dco(r1, b1).returncode == 0
+    assert run_dco(r1, "0" * 40).returncode != 0
+    assert run_dco(r1, "", "").returncode != 0
+
+    r2, b2 = init_repo("unsigned")
+    commit_as(r2, "a.txt", "1\n", "feat: unsigned", sign=False)
+    assert run_dco(r2, b2).returncode == 1
+
+    r3, b3 = init_repo("unsigned_merge")
+    subprocess.run(["git", "checkout", "-b", "side"], cwd=r3, check=True)
+    commit_as(r3, "side.txt", "s\n", "feat: side signed", sign=True)
+    subprocess.run(["git", "checkout", "main"], cwd=r3, check=True)
+    commit_as(r3, "main.txt", "m\n", "feat: main signed", sign=True)
+    subprocess.run(
+        ["git", "merge", "--no-ff", "--no-gpg-sign", "-m", "merge side", "side"],
+        cwd=r3,
+        check=True,
+    )
+    assert run_dco(r3, b3).returncode == 1
+
+    r4, b4 = init_repo("signed_plus_bot")
+    commit_as(r4, "a.txt", "1\n", "feat: signed", sign=True)
+    commit_as(
+        r4,
+        "b.txt",
+        "2\n",
+        "style: apply pre-commit fixes",
+        author_name="pre-commit-ci[bot]",
+        author_email=bot_email,
+        committer_name="pre-commit-ci[bot]",
+        committer_email=bot_email,
+    )
+    assert run_dco(r4, b4).returncode == 0
+
+    r5, b5 = init_repo("unsigned_plus_bot")
+    commit_as(r5, "a.txt", "1\n", "feat: unsigned", sign=False)
+    commit_as(
+        r5,
+        "b.txt",
+        "2\n",
+        "style: apply pre-commit fixes",
+        author_name="pre-commit-ci[bot]",
+        author_email=bot_email,
+        committer_name="pre-commit-ci[bot]",
+        committer_email=bot_email,
+    )
+    assert run_dco(r5, b5).returncode == 1
+
+    r6, b6 = init_repo("spoofed_committer_name")
+    commit_as(
+        r6,
+        "a.txt",
+        "1\n",
+        "feat: spoofed",
+        author_name="pre-commit-ci[bot]",
+        author_email=bot_email,
+        committer_name="Evil Human",
+        committer_email=bot_email,
+    )
+    assert run_dco(r6, b6).returncode == 1
+
+    r7, b7 = init_repo("prose_signoff")
+    commit_as(
+        r7,
+        "a.txt",
+        "1\n",
+        "feat: prose\n\nExample:\nSigned-off-by: Fake <fake@example.com>\n\nNot a trailer.",
+        sign=False,
+    )
+    assert run_dco(r7, b7).returncode == 1
+
+
+def test_osps_verify_script_requires_non_empty_yaml_report(tmp_path):
+    compliance = load_yaml(ROOT / ".github" / "workflows" / "compliance.yml")
+    script = next(
+        step["run"]
+        for step in compliance["jobs"]["osps-baseline"]["steps"]
+        if step.get("name") == "Verify scan produced evaluation output"
+    )
+
+    def run_verify(runner_temp, outcome="failure"):
+        return subprocess.run(
+            ["bash", "-c", script],
+            env={
+                **os.environ,
+                "RUNNER_TEMP": str(runner_temp),
+                "SCAN_OUTCOME": outcome,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    missing_dir = tmp_path / "missing"
+    missing_dir.mkdir()
+    missing_result = run_verify(missing_dir)
+    assert missing_result.returncode == 1
+    assert "::error::" in missing_result.stdout
+
+    log_only = tmp_path / "log_only"
+    log_dir = log_only / "pvtr" / "evaluation_results" / "insomnia-run"
+    log_dir.mkdir(parents=True)
+    (log_dir / "insomnia-run.log").write_text("error log\n")
+    assert run_verify(log_only).returncode == 1
+
+    comment_only = tmp_path / "comment_only"
+    comment_dir = comment_only / "pvtr" / "evaluation_results" / "insomnia-run"
+    comment_dir.mkdir(parents=True)
+    (comment_dir / "a.yaml").write_text("   \n\t\n")
+    (comment_dir / "b.yml").write_text("# comment only\n")
+    assert run_verify(comment_only).returncode == 1
+
+    empty_then_valid = tmp_path / "empty_then_valid"
+    mixed_dir = empty_then_valid / "pvtr" / "evaluation_results"
+    mixed_dir.mkdir(parents=True)
+    (mixed_dir / "a_empty.yaml").write_text("   \n")
+    (mixed_dir / "b_valid.yaml").write_text("results: []\n")
+    assert run_verify(empty_then_valid, outcome="success").returncode == 0
+
+    valid_only = tmp_path / "valid_only"
+    valid_dir = valid_only / "pvtr" / "evaluation_results" / "insomnia-run"
+    valid_dir.mkdir(parents=True)
+    (valid_dir / "insomnia-run.yaml").write_text("results: []\n")
+    assert run_verify(valid_only, outcome="success").returncode == 0
+
+
+def test_ci_and_docs_workflows_build_docs_strictly():
+    ci = load_yaml(ROOT / ".github" / "workflows" / "ci.yml")
+    docs = load_yaml(ROOT / ".github" / "workflows" / "docs.yml")
+    ci_commands = "\n".join(step.get("run", "") for step in ci["jobs"]["lint"]["steps"])
+    docs_commands = "\n".join(
+        step.get("run", "") for step in docs["jobs"]["build"]["steps"]
+    )
+    assert "zensical build --strict" in ci_commands
+    assert "zensical build --strict" in docs_commands

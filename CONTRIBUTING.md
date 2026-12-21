@@ -66,6 +66,16 @@ Terminate the process group before writing the failure report so child
 processes cannot continue issuing requests after the execution timeout.
 ```
 
+## Developer Certificate of Origin (DCO)
+
+Every contributor commit in a pull request, including merge commits, must certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/) by including a `Signed-off-by:` trailer:
+
+```sh
+git commit -s
+```
+
+Git adds `Signed-off-by: Your Name <your.email@example.com>` automatically. Pull requests are checked by `.github/workflows/compliance.yml`. Automated formatting commits authored and committed by `pre-commit-ci[bot]` (`66853113+pre-commit-ci[bot]@users.noreply.github.com`) are exempt on a per-commit basis; all other commits in the same pull request are still checked. Protected branches also require verified commit signatures, preventing spoofed author/committer headers from merging.
+
 ## Release Preparation
 
 Release tooling is development-only. Install the locked release group before using it:

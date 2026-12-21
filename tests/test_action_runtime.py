@@ -12,6 +12,7 @@ import pytest
 import yaml
 
 from insomnia_run import action_runtime
+from insomnia_run.privacy import escape_workflow_command
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -770,6 +771,27 @@ def test_inherited_proxy_and_explicit_proxy_have_separate_channels(
         == "http://override.proxy:8080"
     )
     assert observed["telemetry"] == "1"
+
+
+def test_action_masks_explicit_and_inherited_proxy_credentials(run_action):
+    result = run_action(
+        INPUT_HTTPS_PROXY="http://input-user:input%2Dpass@override.proxy:8080",
+        HTTP_PROXY="http://env-user:env-pass@enterprise.proxy:8080",
+        ALL_PROXY="\u00a0http://nbsp-user:nbsp-pass@override.proxy:8080",
+    )
+
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    for secret in (
+        "input-user",
+        "input%2Dpass",
+        "input-pass",
+        "env-user",
+        "env-pass",
+        "nbsp-user",
+        "nbsp-pass",
+    ):
+        assert f"::add-mask::{escape_workflow_command(secret)}" in lines
 
 
 @pytest.mark.parametrize("use_installed", ["true", "false"])

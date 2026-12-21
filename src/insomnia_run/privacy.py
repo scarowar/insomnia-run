@@ -8,7 +8,7 @@ from bisect import bisect_right
 from collections.abc import Iterable, Mapping
 from enum import Enum
 from typing import Literal, TypeVar, get_origin
-from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
 
 from pydantic import BaseModel
 
@@ -239,6 +239,72 @@ def _replace_spans(text: str, spans: list[tuple[int, int]]) -> str:
 def escape_workflow_command(value: str) -> str:
     """Escape command data, not the separate annotation property syntax."""
     return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+PROXY_ENV_VARS = (
+    "INPUT_HTTP_PROXY",
+    "INPUT_HTTPS_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+
+
+_PROXY_AUTHORITY = re.compile(
+    r"^(?:[A-Za-z][A-Za-z0-9+.\t\r\n-]*:[\t\r\n]*)?/[\t\r\n]*/([^/?#]+)"
+)
+
+
+def _strip_leading_c0_and_whitespace(proxy: str) -> str:
+    index = 0
+    while index < len(proxy) and (ord(proxy[index]) <= 0x20 or proxy[index].isspace()):
+        index += 1
+    return proxy[index:]
+
+
+def _raw_proxy_userinfo(proxy: str) -> tuple[str | None, str | None]:
+    authority_match = _PROXY_AUTHORITY.match(proxy)
+    if not authority_match:
+        return None, None
+    userinfo, sep, _ = authority_match.group(1).rpartition("@")
+    if not sep:
+        return None, None
+    user_raw, _, pass_raw = userinfo.partition(":")
+    return user_raw, pass_raw
+
+
+def _urlsplit_proxy_userinfo(proxy: str) -> tuple[str | None, str | None]:
+    try:
+        parsed = urlsplit(proxy)
+    except ValueError:
+        return None, None
+    return parsed.username, parsed.password
+
+
+def _append_credential_variants(secrets: list[str], value: str | None) -> None:
+    if not value:
+        return
+    secrets.append(value)
+    decoded = unquote(value)
+    if decoded and decoded != value:
+        secrets.append(decoded)
+
+
+def proxy_credentials(proxies: Iterable[str | None]) -> list[str]:
+    secrets: list[str] = []
+    for proxy in proxies:
+        if not proxy:
+            continue
+        normalized = _strip_leading_c0_and_whitespace(proxy)
+        for part in (
+            *_raw_proxy_userinfo(normalized),
+            *_urlsplit_proxy_userinfo(normalized),
+        ):
+            _append_credential_variants(secrets, part)
+    return list(dict.fromkeys(secrets))
 
 
 def mask_commands(values: Iterable[str]) -> list[str]:
