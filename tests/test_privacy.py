@@ -220,6 +220,9 @@ def test_proxy_credentials_extracts_decoded_userinfo_and_ignores_invalid_urls():
             " http://u3:p3\r\n@proxy.example.test:8080",
             "\x01http://c0user:c0pass@proxy.example.test:8080",
             "ht\ttp://ctluser:ctl\npass@proxy.example.test:8080",
+            "\u00a0http://nbspuser:nbsppass@proxy.example.test:8080",
+            "\x01\u00a0http://mixuser:mixpass@proxy.example.test:8080",
+            "\u00a0http://nbspctl:p\r\nctl@proxy.example.test:8080",
             "http://proxy.example.test?email=a@b.com",
             "http://proxy.example.test#a@b",
             "http://proxy.example.test/a@b",
@@ -256,6 +259,13 @@ def test_proxy_credentials_extracts_decoded_userinfo_and_ignores_invalid_urls():
         "ctluser",
         "ctl\npass",
         "ctlpass",
+        "nbspuser",
+        "nbsppass",
+        "mixuser",
+        "mixpass",
+        "nbspctl",
+        "p\r\nctl",
+        "pctl",
     ]
 
 
@@ -265,8 +275,16 @@ def test_proxy_credentials_redacts_and_masks_password_with_at_sign():
     assert "::add-mask::sec@omega" in mask_commands(secrets)
 
 
+def test_proxy_credentials_redacts_and_masks_nbsp_prefixed_proxy():
+    secrets = proxy_credentials(
+        ["\u00a0http://nbspuser:nbsppass@proxy.example.test:8080"]
+    )
+    assert Redactor(values=secrets).redact("leaked nbsppass") == "leaked [REDACTED]"
+    assert "::add-mask::nbsppass" in mask_commands(secrets)
+
+
 _C0_AND_SPACE = st.text(
-    alphabet="".join(chr(code) for code in range(0x21)),
+    alphabet="".join(chr(code) for code in range(0x21)) + "\u00a0\u2003\u3000",
     max_size=3,
 )
 _URL_SCHEME_CHARS = st.text(

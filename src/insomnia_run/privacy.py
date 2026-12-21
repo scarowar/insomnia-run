@@ -253,29 +253,35 @@ PROXY_ENV_VARS = (
 )
 
 
-_LEADING_C0_AND_SPACE = "".join(chr(code) for code in range(0x21))
 _PROXY_AUTHORITY = re.compile(
     r"^(?:[A-Za-z][A-Za-z0-9+.\t\r\n-]*:[\t\r\n]*)?/[\t\r\n]*/([^/?#]+)"
 )
 
 
-def _raw_proxy_userinfo(proxy: str) -> tuple[str, ...]:
-    authority_match = _PROXY_AUTHORITY.match(proxy.lstrip(_LEADING_C0_AND_SPACE))
+def _strip_leading_c0_and_whitespace(proxy: str) -> str:
+    index = 0
+    while index < len(proxy) and (ord(proxy[index]) <= 0x20 or proxy[index].isspace()):
+        index += 1
+    return proxy[index:]
+
+
+def _raw_proxy_userinfo(proxy: str) -> tuple[str | None, str | None]:
+    authority_match = _PROXY_AUTHORITY.match(proxy)
     if not authority_match:
-        return ()
+        return None, None
     userinfo, sep, _ = authority_match.group(1).rpartition("@")
     if not sep:
-        return ()
+        return None, None
     user_raw, _, pass_raw = userinfo.partition(":")
-    return (user_raw, pass_raw)
+    return user_raw, pass_raw
 
 
-def _urlsplit_proxy_userinfo(proxy: str) -> tuple[str | None, ...]:
+def _urlsplit_proxy_userinfo(proxy: str) -> tuple[str | None, str | None]:
     try:
         parsed = urlsplit(proxy)
     except ValueError:
-        return ()
-    return (parsed.username, parsed.password)
+        return None, None
+    return parsed.username, parsed.password
 
 
 def _append_credential_variants(secrets: list[str], value: str | None) -> None:
@@ -292,7 +298,11 @@ def proxy_credentials(proxies: Iterable[str | None]) -> list[str]:
     for proxy in proxies:
         if not proxy:
             continue
-        for part in (*_raw_proxy_userinfo(proxy), *_urlsplit_proxy_userinfo(proxy)):
+        normalized = _strip_leading_c0_and_whitespace(proxy)
+        for part in (
+            *_raw_proxy_userinfo(normalized),
+            *_urlsplit_proxy_userinfo(normalized),
+        ):
             _append_credential_variants(secrets, part)
     return list(dict.fromkeys(secrets))
 

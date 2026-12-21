@@ -777,11 +777,20 @@ def test_action_masks_explicit_and_inherited_proxy_credentials(run_action):
     result = run_action(
         INPUT_HTTPS_PROXY="http://input-user:input%2Dpass@override.proxy:8080",
         HTTP_PROXY="http://env-user:env-pass@enterprise.proxy:8080",
+        ALL_PROXY="\u00a0http://nbsp-user:nbsp-pass@override.proxy:8080",
     )
 
     assert result.returncode == 0, result.stderr
     lines = result.stdout.splitlines()
-    for secret in ("input-user", "input%2Dpass", "input-pass", "env-user", "env-pass"):
+    for secret in (
+        "input-user",
+        "input%2Dpass",
+        "input-pass",
+        "env-user",
+        "env-pass",
+        "nbsp-user",
+        "nbsp-pass",
+    ):
         assert f"::add-mask::{escape_workflow_command(secret)}" in lines
 
 
