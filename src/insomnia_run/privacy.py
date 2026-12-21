@@ -241,19 +241,47 @@ def escape_workflow_command(value: str) -> str:
     return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+PROXY_ENV_VARS = (
+    "INPUT_HTTP_PROXY",
+    "INPUT_HTTPS_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+
+
 def proxy_credentials(proxies: Iterable[str | None]) -> list[str]:
     secrets: list[str] = []
     for proxy in proxies:
         if not proxy:
             continue
+        raw_match = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://([^/@]+)@", proxy)
+        if raw_match:
+            raw_userinfo = raw_match.group(1)
+            user_raw, sep, pass_raw = raw_userinfo.partition(":")
+            for part in (user_raw, pass_raw if sep else ""):
+                if not part:
+                    continue
+                secrets.append(part)
+                decoded = unquote(part)
+                if decoded and decoded != part:
+                    secrets.append(decoded)
+            continue
         try:
             parsed = urlsplit(proxy)
-            secrets.extend(
-                unquote(value) for value in (parsed.username, parsed.password) if value
-            )
+            for value in (parsed.username, parsed.password):
+                if not value:
+                    continue
+                secrets.append(value)
+                decoded = unquote(value)
+                if decoded and decoded != value:
+                    secrets.append(decoded)
         except ValueError:
             continue
-    return secrets
+    return list(dict.fromkeys(secrets))
 
 
 def mask_commands(values: Iterable[str]) -> list[str]:

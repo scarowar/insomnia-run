@@ -12,7 +12,7 @@ from .cli_options import CollectionCommand, ReportOptions, TestCommand
 
 from .models import InsoCollectionOptions, InsoRunReport, InsoStatus, InsoTestOptions
 from .native import validate_capture_headers
-from .privacy import Redactor, proxy_credentials
+from .privacy import PROXY_ENV_VARS, Redactor, proxy_credentials
 from .publication import failure_annotations
 from .report_files import validate_destination, write_report_file
 from .runner import InsoConfigurationError, InsoRunner
@@ -137,15 +137,7 @@ def _report_redactor(
 ) -> Redactor:
     secrets = list(values or [])
     proxies += tuple(
-        os.environ.get(name)
-        for name in (
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        )
+        os.environ.get(name) for name in PROXY_ENV_VARS if not name.startswith("INPUT_")
     )
     secrets.extend(proxy_credentials(proxies))
     return Redactor(values=secrets, env_vars=env_vars)

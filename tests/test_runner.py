@@ -5,8 +5,10 @@ import os
 import signal
 from subprocess import TimeoutExpired
 import sys
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
+from insomnia_run import runner as runner_mod
 from insomnia_run.runner import InsoRunner
 from insomnia_run.models import InsoCollectionOptions, InsoTestOptions, RunType
 
@@ -345,8 +347,6 @@ ok 1 - Test passed
             assert f"{options.execution_timeout}" in report.run_error.message
 
     def test_timeout_with_oversized_capture_preserves_timeout_error(self, runner):
-        from insomnia_run import runner as runner_mod
-
         with (
             inso_output("") as popen,
             patch.object(runner_mod, "_capture_size", return_value=0),
@@ -369,20 +369,28 @@ ok 1 - Test passed
         assert report.raw_output == ""
 
     def test_timeout_racing_with_output_limit_reports_output_limit(self, runner):
-        from insomnia_run import runner as runner_mod
+        watcher_ready = Event()
 
         def trigger_limit(process, streams, stopped, exceeded):
             exceeded.set()
+            watcher_ready.set()
+
+        calls = 0
+
+        def communicate_side_effect(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                assert watcher_ready.wait(timeout=5)
+                raise TimeoutExpired(cmd="inso", timeout=5)
+            return ("", "")
 
         with (
             inso_output("") as popen,
             patch.object(runner_mod, "_watch_output", side_effect=trigger_limit),
         ):
             process = popen.return_value.__enter__.return_value
-            process.communicate.side_effect = [
-                TimeoutExpired(cmd="inso", timeout=5),
-                ("", ""),
-            ]
+            process.communicate.side_effect = communicate_side_effect
             report = runner.run_collection(
                 InsoCollectionOptions(working_dir="/path", execution_timeout=5)
             )

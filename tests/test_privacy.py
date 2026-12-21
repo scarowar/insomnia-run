@@ -209,9 +209,17 @@ def test_proxy_credentials_extracts_decoded_userinfo_and_ignores_invalid_urls():
     assert proxy_credentials(
         [
             "http://proxy%20user:sec%3Aret@proxy.example.test:8080",
+            "http://u:p\n::error::boom@proxy.example.test:8080",
             "https://no-auth.example.test:8443",
             None,
             "",
             "http://[invalid-ipv6",
         ]
-    ) == ["proxy user", "sec:ret"]
+    ) == [
+        "proxy%20user",
+        "proxy user",
+        "sec%3Aret",
+        "sec:ret",
+        "u",
+        "p\n::error::boom",
+    ]

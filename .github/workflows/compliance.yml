@@ -39,7 +39,7 @@ jobs:
 
   dco:
     name: Developer Certificate of Origin
-    if: github.event_name == 'pull_request' && github.actor != 'pre-commit-ci[bot]'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -62,14 +62,30 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          if [ -z "${BASE_SHA}" ] || [ -z "${HEAD_SHA}" ]; then
+            echo "::error::BASE_SHA and HEAD_SHA are required for DCO verification."
+            exit 1
+          fi
+          commits="$(git rev-list "${BASE_SHA}..${HEAD_SHA}")"
           missing=0
           while IFS= read -r commit; do
-            body="$(git log -1 --format=%B "$commit")"
-            if ! printf '%s\n' "$body" | grep -Eq '^Signed-off-by: .+ <[^<>[:space:]]+@[^<>[:space:]]+>$'; then
+            [ -n "${commit}" ] || continue
+            author_name="$(git log -1 --format=%an "$commit")"
+            author_email="$(git log -1 --format=%ae "$commit")"
+            committer_name="$(git log -1 --format=%cn "$commit")"
+            committer_email="$(git log -1 --format=%ce "$commit")"
+            if [ "${author_name}" = "pre-commit-ci[bot]" ] && \
+               [ "${author_email}" = "66853113+pre-commit-ci[bot]@users.noreply.github.com" ] && \
+               [ "${committer_name}" = "pre-commit-ci[bot]" ] && \
+               [ "${committer_email}" = "66853113+pre-commit-ci[bot]@users.noreply.github.com" ]; then
+              continue
+            fi
+            trailers="$(git log -1 --format='%(trailers:key=Signed-off-by)' "$commit")"
+            if ! printf '%s\n' "$trailers" | grep -Eq '^Signed-off-by: .+ <[^<>[:space:]]+@[^<>[:space:]]+>$'; then
               echo "::error::Commit ${commit} is missing a valid Signed-off-by trailer."
               missing=1
             fi
-          done < <(git rev-list --no-merges "${BASE_SHA}..${HEAD_SHA}")
+          done <<< "${commits}"
           exit "$missing"
 
   osps-baseline:
@@ -93,10 +109,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run Privateer OSPS Baseline scanner
-        continue-on-error: true
+      - name: Install Privateer and OSPS scanner
+        id: install_pvtr
         env:
-          PVTR_VARS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_OWNER: ${{ github.repository_owner }}
           REPO_NAME: ${{ github.event.repository.name }}
         run: |
@@ -118,8 +133,11 @@ jobs:
           tar -xzf "${workdir}/pvtr-github-repo-scanner_Linux_x86_64.tar.gz" -C "${workdir}/extract"
           pvtr_bin="$(find "${workdir}/extract" -maxdepth 2 -type f -name 'pvtr' | head -n 1)"
           plugin_bin="$(find "${workdir}/extract" -maxdepth 2 -type f \( -name 'github-repo' -o -name 'pvtr-github-repo-scanner' \) | head -n 1)"
+          test -n "${pvtr_bin}"
+          test -n "${plugin_bin}"
           chmod +x "${pvtr_bin}" "${plugin_bin}"
-          "${pvtr_bin}" install --local --binaries-path "${workdir}/bin" "${plugin_bin}"
+          cp "${pvtr_bin}" "${workdir}/pvtr"
+          "${workdir}/pvtr" install --binaries-path "${workdir}/bin" --local "${plugin_bin}"
           cat > "${workdir}/config.yml" <<EOF
           loglevel: info
           write-directory: ${workdir}/evaluation_results
@@ -137,13 +155,36 @@ jobs:
                 owner: ${REPO_OWNER}
                 repo: ${REPO_NAME}
           EOF
-          "${pvtr_bin}" run --binaries-path "${workdir}/bin" --config "${workdir}/config.yml"
+
+      - name: Run Privateer OSPS Baseline scanner
+        id: osps_scan
+        continue-on-error: true
+        env:
+          PVTR_VARS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          workdir="${RUNNER_TEMP}/pvtr"
+          "${workdir}/pvtr" run --binaries-path "${workdir}/bin" --config "${workdir}/config.yml"
+
+      - name: Verify scan produced evaluation output
+        env:
+          SCAN_OUTCOME: ${{ steps.osps_scan.outcome }}
+        run: |
+          set -euo pipefail
+          results_dir="${RUNNER_TEMP}/pvtr/evaluation_results"
+          if [ -z "$(find "${results_dir}" -type f -size +0c -print -quit)" ]; then
+            echo "::error::OSPS Baseline scan produced no non-empty evaluation results (scan outcome: ${SCAN_OUTCOME})."
+            exit 1
+          fi
+          if [ "${SCAN_OUTCOME}" != "success" ]; then
+            echo "::warning::OSPS Baseline scan reported findings (outcome: ${SCAN_OUTCOME}); review uploaded evaluation_results artifact."
+          fi
 
       - name: Upload OSPS Baseline results
-        if: always()
+        if: always() && steps.install_pvtr.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: osps-baseline-results
           path: ${{ runner.temp }}/pvtr/evaluation_results
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error

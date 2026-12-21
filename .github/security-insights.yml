@@ -2,7 +2,7 @@ header:
   schema-version: 2.2.0
   last-updated: '2026-12-21'
   last-reviewed: '2026-12-21'
-  url: https://github.com/scarowar/insomnia-run
+  url: https://raw.githubusercontent.com/scarowar/insomnia-run/main/.github/security-insights.yml
   comment: |
     Security Insights for insomnia-run, a GitHub Action wrapping the Inso CLI.
 
@@ -32,6 +32,8 @@ project:
     detailed-guide: https://github.com/scarowar/insomnia-run/blob/main/README.md
     quickstart-guide: https://github.com/scarowar/insomnia-run/blob/main/README.md#quick-start
     code-of-conduct: https://github.com/scarowar/insomnia-run/blob/main/CODE_OF_CONDUCT.md
+    release-process: https://github.com/scarowar/insomnia-run/blob/main/RELEASE.md
+    support-policy: https://github.com/scarowar/insomnia-run/blob/main/SUPPORT.md
 
 repository:
   url: https://github.com/scarowar/insomnia-run
@@ -48,8 +50,6 @@ repository:
   documentation:
     contributing-guide: https://github.com/scarowar/insomnia-run/blob/main/CONTRIBUTING.md
     governance: https://github.com/scarowar/insomnia-run/blob/main/GOVERNANCE.md
-    maintainers: https://github.com/scarowar/insomnia-run/blob/main/MAINTAINERS.md
-    support: https://github.com/scarowar/insomnia-run/blob/main/SUPPORT.md
     security-policy: https://github.com/scarowar/insomnia-run/blob/main/SECURITY.md
   security:
     assessments:
@@ -67,6 +67,7 @@ repository:
           adhoc: true
           ci: true
           release: false
+        results: {}
       - name: CodeQL
         type: SAST
         rulesets:
@@ -76,6 +77,7 @@ repository:
           adhoc: false
           ci: true
           release: false
+        results: {}
       - name: bandit
         type: SAST
         rulesets:
@@ -85,6 +87,7 @@ repository:
           adhoc: true
           ci: true
           release: false
+        results: {}
       - name: zizmor
         type: SAST
         rulesets:
@@ -94,6 +97,7 @@ repository:
           adhoc: true
           ci: true
           release: false
+        results: {}
       - name: gitleaks
         type: secret
         rulesets:
@@ -103,6 +107,7 @@ repository:
           adhoc: true
           ci: true
           release: false
+        results: {}
       - name: pip-audit
         type: SCA
         rulesets:
@@ -112,6 +117,7 @@ repository:
           adhoc: true
           ci: true
           release: false
+        results: {}
       - name: Dependabot
         type: SCA
         rulesets:
@@ -121,3 +127,4 @@ repository:
           adhoc: false
           ci: true
           release: false
+        results: {}
