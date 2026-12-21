@@ -8,7 +8,7 @@ from bisect import bisect_right
 from collections.abc import Iterable, Mapping
 from enum import Enum
 from typing import Literal, TypeVar, get_origin
-from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
 
 from pydantic import BaseModel
 
@@ -253,21 +253,29 @@ PROXY_ENV_VARS = (
 )
 
 
-_PROXY_AUTHORITY = re.compile(r"^\s*(?:[A-Za-z][A-Za-z0-9+.-]*:)?//([^/?#]+)")
-_STRIP_URL_CTL = str.maketrans("", "", "\t\r\n")
+_LEADING_C0_AND_SPACE = "".join(chr(code) for code in range(0x21))
+_PROXY_AUTHORITY = re.compile(
+    r"^(?:[A-Za-z][A-Za-z0-9+.\t\r\n-]*:[\t\r\n]*)?/[\t\r\n]*/([^/?#]+)"
+)
 
 
-def _extract_proxy_userinfo(proxy: str) -> tuple[str | None, str | None]:
-    authority_match = _PROXY_AUTHORITY.match(proxy) or _PROXY_AUTHORITY.match(
-        proxy.translate(_STRIP_URL_CTL)
-    )
+def _raw_proxy_userinfo(proxy: str) -> tuple[str, ...]:
+    authority_match = _PROXY_AUTHORITY.match(proxy.lstrip(_LEADING_C0_AND_SPACE))
     if not authority_match:
-        return None, None
+        return ()
     userinfo, sep, _ = authority_match.group(1).rpartition("@")
     if not sep:
-        return None, None
+        return ()
     user_raw, _, pass_raw = userinfo.partition(":")
-    return user_raw, pass_raw
+    return (user_raw, pass_raw)
+
+
+def _urlsplit_proxy_userinfo(proxy: str) -> tuple[str | None, ...]:
+    try:
+        parsed = urlsplit(proxy)
+    except ValueError:
+        return ()
+    return (parsed.username, parsed.password)
 
 
 def _append_credential_variants(secrets: list[str], value: str | None) -> None:
@@ -284,7 +292,7 @@ def proxy_credentials(proxies: Iterable[str | None]) -> list[str]:
     for proxy in proxies:
         if not proxy:
             continue
-        for part in _extract_proxy_userinfo(proxy):
+        for part in (*_raw_proxy_userinfo(proxy), *_urlsplit_proxy_userinfo(proxy)):
             _append_credential_variants(secrets, part)
     return list(dict.fromkeys(secrets))
 

@@ -143,7 +143,7 @@ jobs:
           write-directory: ${workdir}/evaluation_results
           write: true
           output: yaml
-          services:
+          targets:
             insomnia-run:
               plugin: local/$(basename "${plugin_bin}")
               policy:
@@ -172,11 +172,16 @@ jobs:
         run: |
           set -euo pipefail
           results_dir="${RUNNER_TEMP}/pvtr/evaluation_results"
-          report_file=""
+          found_report=0
           if [ -d "${results_dir}" ]; then
-            report_file="$(find "${results_dir}" -type f \( -name '*.yaml' -o -name '*.yml' \) -size +0c -print -quit)"
+            while IFS= read -r -d '' report_file; do
+              if grep -Eq '^[[:space:]]*[^[:space:]#]' "${report_file}"; then
+                found_report=1
+                break
+              fi
+            done < <(find "${results_dir}" -type f \( -name '*.yaml' -o -name '*.yml' \) -size +0c -print0)
           fi
-          if [ -z "${report_file}" ] || ! grep -q '[^[:space:]]' "${report_file}"; then
+          if [ "${found_report}" -ne 1 ]; then
             echo "::error::OSPS Baseline scan produced no non-empty YAML evaluation report (scan outcome: ${SCAN_OUTCOME})."
             exit 1
           fi

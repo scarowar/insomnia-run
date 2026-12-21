@@ -12,6 +12,7 @@ import pytest
 import yaml
 
 from insomnia_run import action_runtime
+from insomnia_run.privacy import escape_workflow_command
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -773,8 +774,6 @@ def test_inherited_proxy_and_explicit_proxy_have_separate_channels(
 
 
 def test_action_masks_explicit_and_inherited_proxy_credentials(run_action):
-    from insomnia_run.privacy import escape_workflow_command
-
     result = run_action(
         INPUT_HTTPS_PROXY="http://input-user:input%2Dpass@override.proxy:8080",
         HTTP_PROXY="http://env-user:env-pass@enterprise.proxy:8080",

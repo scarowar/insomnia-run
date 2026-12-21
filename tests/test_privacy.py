@@ -1,9 +1,11 @@
 import base64
 import json
 from enum import Enum
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, unquote, urlsplit
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from pydantic import BaseModel, Field
 
 from insomnia_run.models import InsoResult, InsoRunReport, InsoStatus
@@ -216,7 +218,8 @@ def test_proxy_credentials_extracts_decoded_userinfo_and_ignores_invalid_urls():
             "//reluser:rel%3Apass@proxy.example.test:8080",
             "//u2:p2\r\n::error::boom@proxy.example.test:8080",
             " http://u3:p3\r\n@proxy.example.test:8080",
-            "ht\ttp://ctluser:ctlpass@proxy.example.test:8080",
+            "\x01http://c0user:c0pass@proxy.example.test:8080",
+            "ht\ttp://ctluser:ctl\npass@proxy.example.test:8080",
             "http://proxy.example.test?email=a@b.com",
             "http://proxy.example.test#a@b",
             "http://proxy.example.test/a@b",
@@ -235,6 +238,7 @@ def test_proxy_credentials_extracts_decoded_userinfo_and_ignores_invalid_urls():
         "sec:ret",
         "u",
         "p\n::error::boom",
+        "p::error::boom",
         "onlyuser",
         "only%3Apass",
         "only:pass",
@@ -243,9 +247,14 @@ def test_proxy_credentials_extracts_decoded_userinfo_and_ignores_invalid_urls():
         "rel:pass",
         "u2",
         "p2\r\n::error::boom",
+        "p2::error::boom",
         "u3",
         "p3\r\n",
+        "p3",
+        "c0user",
+        "c0pass",
         "ctluser",
+        "ctl\npass",
         "ctlpass",
     ]
 
@@ -254,3 +263,93 @@ def test_proxy_credentials_redacts_and_masks_password_with_at_sign():
     secrets = proxy_credentials(["http://alice:sec@omega@proxy.example.test:8080"])
     assert Redactor(values=secrets).redact("leaked sec@omega") == "leaked [REDACTED]"
     assert "::add-mask::sec@omega" in mask_commands(secrets)
+
+
+_C0_AND_SPACE = st.text(
+    alphabet="".join(chr(code) for code in range(0x21)),
+    max_size=3,
+)
+_URL_SCHEME_CHARS = st.text(
+    alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-\t\r\n",
+    max_size=12,
+)
+_USERINFO_PART = st.text(
+    alphabet="abcXYZ0123456789@:%.-_+\t\r\n\x01 ",
+    min_size=1,
+    max_size=16,
+)
+_PROXY_FUZZ = st.text(
+    alphabet="abc12:/?#@%[]\t\r\n\x00\x01. ",
+    max_size=40,
+)
+
+
+def _assert_masked_and_present(found: set[str], raw: str) -> None:
+    assert raw in found
+    decoded = unquote(raw)
+    if decoded:
+        assert decoded in found
+
+
+def _assert_safe_mask_commands(found: set[str]) -> None:
+    for command in mask_commands(found):
+        assert command.startswith("::add-mask::")
+        assert "\r" not in command
+        assert "\n" not in command
+
+
+@given(url=_PROXY_FUZZ)
+@settings(max_examples=300, deadline=None)
+def test_proxy_credentials_never_misses_urlsplit_userinfo(url):
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return
+    found = set(proxy_credentials([url]))
+    for part in (parsed.username, parsed.password):
+        if part:
+            _assert_masked_and_present(found, part)
+    _assert_safe_mask_commands(found)
+
+
+@given(
+    leading=_C0_AND_SPACE,
+    scheme_tail=_URL_SCHEME_CHARS,
+    use_scheme=st.booleans(),
+    user=_USERINFO_PART,
+    password=_USERINFO_PART,
+    host_suffix=st.sampled_from(
+        [
+            "proxy.example.test:8080",
+            "proxy.example.test:8080/path?email=a@b.com#frag@x",
+            "[::1]:8080",
+        ]
+    ),
+)
+@settings(max_examples=300, deadline=None)
+def test_proxy_credentials_preserves_raw_authority_userinfo(
+    leading, scheme_tail, use_scheme, user, password, host_suffix
+):
+    prefix = f"h{scheme_tail}:" if use_scheme else ""
+    url = f"{leading}{prefix}//{user}:{password}@{host_suffix}"
+    found = set(proxy_credentials([url]))
+    user_key, _, rest = f"{user}:{password}".partition(":")
+    for raw in (user_key, rest):
+        if raw:
+            _assert_masked_and_present(found, raw)
+    _assert_safe_mask_commands(found)
+
+
+@given(
+    suffix=st.sampled_from(
+        [
+            "/a@b:c",
+            "?email=user:pass@example.test",
+            "#token=user:pass@example.test",
+            "//user:pass@example.test",
+        ]
+    )
+)
+@settings(max_examples=20, deadline=None)
+def test_proxy_credentials_ignores_at_outside_authority(suffix):
+    assert proxy_credentials([f"http://proxy.example.test:8080{suffix}"]) == []

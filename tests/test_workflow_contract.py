@@ -485,6 +485,8 @@ def test_compliance_workflow_checks_reuse_dco_and_osps():
         'install --binaries-path "${workdir}/bin" --local "${plugin_bin}"'
         in install_step["run"]
     )
+    assert "targets:" in install_step["run"]
+    assert "services:" not in install_step["run"]
     verify_step = next(
         step
         for step in jobs["osps-baseline"]["steps"]
@@ -647,6 +649,60 @@ def test_dco_script_enforces_human_and_merge_commits_and_scopes_bot(tmp_path):
         sign=False,
     )
     assert run_dco(r7, b7).returncode == 1
+
+
+def test_osps_verify_script_requires_non_empty_yaml_report(tmp_path):
+    compliance = load_yaml(ROOT / ".github" / "workflows" / "compliance.yml")
+    script = next(
+        step["run"]
+        for step in compliance["jobs"]["osps-baseline"]["steps"]
+        if step.get("name") == "Verify scan produced evaluation output"
+    )
+
+    def run_verify(runner_temp, outcome="failure"):
+        return subprocess.run(
+            ["bash", "-c", script],
+            env={
+                **os.environ,
+                "RUNNER_TEMP": str(runner_temp),
+                "SCAN_OUTCOME": outcome,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    missing_dir = tmp_path / "missing"
+    missing_dir.mkdir()
+    missing_result = run_verify(missing_dir)
+    assert missing_result.returncode == 1
+    assert "::error::" in missing_result.stdout
+
+    log_only = tmp_path / "log_only"
+    log_dir = log_only / "pvtr" / "evaluation_results" / "insomnia-run"
+    log_dir.mkdir(parents=True)
+    (log_dir / "insomnia-run.log").write_text("error log\n")
+    assert run_verify(log_only).returncode == 1
+
+    comment_only = tmp_path / "comment_only"
+    comment_dir = comment_only / "pvtr" / "evaluation_results" / "insomnia-run"
+    comment_dir.mkdir(parents=True)
+    (comment_dir / "a.yaml").write_text("   \n\t\n")
+    (comment_dir / "b.yml").write_text("# comment only\n")
+    assert run_verify(comment_only).returncode == 1
+
+    empty_then_valid = tmp_path / "empty_then_valid"
+    mixed_dir = empty_then_valid / "pvtr" / "evaluation_results"
+    mixed_dir.mkdir(parents=True)
+    (mixed_dir / "a_empty.yaml").write_text("   \n")
+    (mixed_dir / "b_valid.yaml").write_text("results: []\n")
+    assert run_verify(empty_then_valid, outcome="success").returncode == 0
+
+    valid_only = tmp_path / "valid_only"
+    valid_dir = valid_only / "pvtr" / "evaluation_results" / "insomnia-run"
+    valid_dir.mkdir(parents=True)
+    (valid_dir / "insomnia-run.yaml").write_text("results: []\n")
+    assert run_verify(valid_only, outcome="success").returncode == 0
 
 
 def test_ci_and_docs_workflows_build_docs_strictly():
