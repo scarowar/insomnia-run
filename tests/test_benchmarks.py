@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def _load_benchmark_module(name: str) -> Any:
     path = ROOT / "benchmarks" / f"{name}.py"
     spec = importlib.util.spec_from_file_location(f"benchmarks.{name}", path)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -338,7 +339,8 @@ def test_api_get_json_security_and_non_object_rejection() -> None:
             token="tok",
             connection_factory=lambda _host, **_: conn_302,
         )
-    assert conn_302.closed is True and resp_302.closed is True
+    assert conn_302.closed is True
+    assert resp_302.closed is True
 
     resp_list = _FakeResponse(200, b"[1, 2, 3]")
     conn_list = _FakeConnection(resp_list)
