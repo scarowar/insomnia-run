@@ -215,6 +215,8 @@ def api_get_json(
         "X-GitHub-Api-Version": "2022-11-28",
     }
     if token:
+        if any(ord(ch) <= 32 or ord(ch) >= 127 for ch in token):
+            raise ValueError("Invalid token header characters.")
         headers["Authorization"] = f"Bearer {token}"
     kwargs: dict[str, Any] = {"timeout": timeout}
     if connection_factory is http.client.HTTPSConnection:
@@ -248,6 +250,7 @@ def _fetch_run_jobs(
     host: str, base_path: str, repo: str, run_id: int, token: str
 ) -> list[dict[str, Any]]:
     collected: list[dict[str, Any]] = []
+    expected_total = 0
     for page in range(1, _MAX_JOB_PAGES + 1):
         payload = api_get_json(
             host,
@@ -258,8 +261,13 @@ def _fetch_run_jobs(
         batch = list(payload.get("jobs") or [])
         collected.extend(batch)
         total = int(payload.get("total_count") or len(collected))
+        expected_total = total
         if not batch or len(collected) >= total:
             break
+    if len(collected) < expected_total:
+        raise RuntimeError(
+            f"Run {run_id} job listing truncated at {len(collected)} of {expected_total}."
+        )
     return collected
 
 
@@ -303,6 +311,15 @@ def collect_workflow(
         meta = api_get_json(
             host, f"{base_path}{_REPOS_PREFIX}{repo}/actions/runs/{run_id}", token=token
         )
+        if meta.get("status") != "completed":
+            raise ValueError(f"Run {run_id} is not completed yet.")
+        run_path = meta.get("path")
+        if isinstance(run_path, str) and run_path:
+            actual_workflow = Path(run_path).name
+            if actual_workflow != workflow:
+                raise ValueError(
+                    f"Run {run_id} belongs to {actual_workflow}, not {workflow}."
+                )
         runs = [meta]
         effective_branch = str(meta.get("head_branch") or branch)
     else:
@@ -320,6 +337,8 @@ def collect_workflow(
     failed_or_cancelled = 0
     incomplete_jobs = 0
     for run in runs:
+        if run.get("status") not in (None, "completed"):
+            continue
         if run.get(_KEY_CONCLUSION) != _CONCLUSION_SUCCESS:
             failed_or_cancelled += 1
             continue

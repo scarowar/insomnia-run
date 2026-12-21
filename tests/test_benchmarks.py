@@ -427,3 +427,122 @@ def test_collect_ci_telemetry_rejects_token_cli_flag() -> None:
         parser.parse_args(
             ["--repo", "scarowar/insomnia-run", "--workflow", "ci.yml", "--token", "x"]
         )
+
+
+def test_api_get_json_rejects_invalid_token_without_exposing_it() -> None:
+    secret = "ghp_supersecret123\n"
+    with pytest.raises(ValueError, match="Invalid token header characters.") as exc:
+        collect_ci_telemetry.api_get_json(
+            "api.github.com",
+            "/repos/scarowar/insomnia-run/actions/runs",
+            token=secret,
+        )
+    assert "ghp_supersecret123" not in str(exc.value)
+
+
+def test_fetch_run_jobs_raises_when_truncated(monkeypatch: pytest.MonkeyPatch) -> None:
+    def always_one(_host: str, _path: str, *, token: str = "") -> dict[str, Any]:
+        return {"total_count": 2000, "jobs": [{"id": 1}]}
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", always_one)
+    with pytest.raises(RuntimeError, match="truncated"):
+        collect_ci_telemetry._fetch_run_jobs(
+            "api.github.com", "", "scarowar/insomnia-run", 10, ""
+        )
+
+
+def test_collect_workflow_rejects_unfinished_or_mismatched_run_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_in_progress(_host: str, _path: str, *, token: str = "") -> dict[str, Any]:
+        return {"id": 42, "status": "in_progress", "conclusion": None}
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_in_progress)
+    with pytest.raises(ValueError, match="not completed"):
+        collect_ci_telemetry.collect_workflow(
+            repo="scarowar/insomnia-run",
+            workflow="ci.yml",
+            branch="main",
+            limit=5,
+            run_id=42,
+            host="api.github.com",
+            base_path="",
+            token="",
+        )
+
+    def fake_wrong_wf(_host: str, _path: str, *, token: str = "") -> dict[str, Any]:
+        return {
+            "id": 42,
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/release.yml",
+        }
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_wrong_wf)
+    with pytest.raises(ValueError, match="release.yml"):
+        collect_ci_telemetry.collect_workflow(
+            repo="scarowar/insomnia-run",
+            workflow="ci.yml",
+            branch="main",
+            limit=5,
+            run_id=42,
+            host="api.github.com",
+            base_path="",
+            token="",
+        )
+
+
+def test_a1_commands_disable_bytecode_with_ib_flag() -> None:
+    for _name, cmd, _need_out in run_bench._a1_commands(sys.executable, ROOT):
+        assert "-IB" in cmd
+
+
+def test_run_a4_clears_stale_parsed_and_separates_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    class _Done:
+        returncode = 0
+        stdout = "=== 2 passed in 0.10s ==="
+        stderr = ""
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> _Done:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _Done()
+        raise OSError("boom")
+
+    monkeypatch.setattr(run_bench.subprocess, "run", fake_run)
+    result = run_bench.run_a4_pytest(python_bin=sys.executable, repo_root=ROOT, runs=2)
+    assert len(result["samples_s"]) == 1
+    assert len(result["incomplete_s"]) == 1
+    assert result["errors"] == 1
+    assert result["parsed"] == {}
+
+
+def test_main_ab_mode_honors_diagnostic_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out_file = tmp_path / "ab.json"
+    monkeypatch.setattr(
+        run_bench,
+        "run_diagnostics",
+        lambda **_: {"importtime_top20": [{"cum_ms": 1.0, "self_ms": 1.0, "mod": "x"}]},
+    )
+    rc = run_bench.main(
+        [
+            "--ab-repo-b",
+            str(ROOT),
+            "--runs",
+            "1",
+            "--diagnostic",
+            "--output",
+            str(out_file),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert "diagnostics" in payload
+    assert "ab_markdown" in payload

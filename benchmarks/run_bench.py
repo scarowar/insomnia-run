@@ -229,12 +229,12 @@ def _a1_commands(python_bin: str, repo_root: Path) -> list[tuple[str, list[str],
         "assert os.path.commonpath([src, os.path.realpath(insomnia_run.__file__)]) == src"
     )
     return [
-        ("python_noop", [python_bin, "-I", "-c", "pass"], False),
+        ("python_noop", [python_bin, "-IB", "-c", "pass"], False),
         (
             "cli_help",
             [
                 python_bin,
-                "-I",
+                "-IB",
                 "-c",
                 f"{guard}; import runpy; sys.argv = ['insomnia-run', '--help']; "
                 "runpy.run_module('insomnia_run.main', run_name='__main__')",
@@ -243,17 +243,17 @@ def _a1_commands(python_bin: str, repo_root: Path) -> list[tuple[str, list[str],
         ),
         (
             "import_main",
-            [python_bin, "-I", "-c", f"{guard}; import insomnia_run.main"],
+            [python_bin, "-IB", "-c", f"{guard}; import insomnia_run.main"],
             False,
         ),
         (
             "import_action_runtime",
-            [python_bin, "-I", "-c", f"{guard}; import insomnia_run.action_runtime"],
+            [python_bin, "-IB", "-c", f"{guard}; import insomnia_run.action_runtime"],
             False,
         ),
         (
             "import_publication",
-            [python_bin, "-I", "-c", f"{guard}; import insomnia_run.publication"],
+            [python_bin, "-IB", "-c", f"{guard}; import insomnia_run.publication"],
             False,
         ),
     ]
@@ -345,12 +345,13 @@ def run_single_a2_extract(
     install_dir: Path,
     expected_payload_sha256: str,
 ) -> dict[str, Any]:
+    resolved_root = repo_root.resolve()
     env = dict(os.environ)
     env["RUNNER_TEMP"] = str(cache_dir.parent)
     env[_ENV_NO_BYTECODE] = "1"
     cmd = [
         python_bin,
-        str(repo_root / "scripts" / "verify_inso_release.py"),
+        str(resolved_root / "scripts" / "verify_inso_release.py"),
         "--asset",
         asset,
         "--inso-sha256",
@@ -363,7 +364,7 @@ def run_single_a2_extract(
     ]
     if archive_path is not None:
         cmd.extend(["--inso-archive", str(archive_path)])
-    res = _time_subprocess(cmd, cwd=repo_root, env=env, timeout=180)
+    res = _time_subprocess(cmd, cwd=resolved_root, env=env, timeout=180)
     binary = install_dir / "inso"
     sha_ok = False
     mode_ok = False
@@ -721,9 +722,11 @@ def run_a4_pytest(
     *, python_bin: str, repo_root: Path, runs: int = 1, with_cov: bool = False
 ) -> dict[str, Any]:
     samples_s: list[float] = []
+    incomplete_s: list[float] = []
     errors = 0
     last_parsed: dict[str, Any] = {}
     for idx in range(runs):
+        last_parsed = {}
         with tempfile.TemporaryDirectory(prefix=f"insomnia-bench-a4-{idx}-") as tmp:
             cmd = [
                 python_bin,
@@ -737,6 +740,7 @@ def run_a4_pytest(
             if with_cov:
                 cmd.extend(["--cov=insomnia_run", "--cov=scripts"])
             t0 = time.perf_counter()
+            completed = False
             try:
                 proc = subprocess.run(
                     cmd,
@@ -746,16 +750,27 @@ def run_a4_pytest(
                     check=False,
                     timeout=600,
                 )
+                completed = True
                 last_parsed = parse_pytest_summary(proc.stdout + "\n" + proc.stderr)
                 if proc.returncode != 0:
                     errors += 1
             except (OSError, subprocess.TimeoutExpired):
                 errors += 1
-            samples_s.append(round(time.perf_counter() - t0, 3))
+            elapsed = round(time.perf_counter() - t0, 3)
+            if completed:
+                samples_s.append(elapsed)
+            else:
+                incomplete_s.append(elapsed)
+    summary = (
+        asdict(summarize_samples(samples_s))
+        if samples_s
+        else {"n": 0, "median": 0.0, "iqr": 0.0, "min": 0.0, "max": 0.0}
+    )
     return {
         "suite": "a4",
         "samples_s": samples_s,
-        _KEY_SUMMARY: asdict(summarize_samples(samples_s)),
+        "incomplete_s": incomplete_s,
+        _KEY_SUMMARY: summary,
         _KEY_ERRORS: errors,
         "parsed": last_parsed,
     }
@@ -768,7 +783,7 @@ def run_diagnostics(*, python_bin: str, repo_root: Path) -> dict[str, Any]:
     proc = subprocess.run(
         [
             python_bin,
-            "-I",
+            "-IB",
             "-X",
             "importtime",
             "-c",
@@ -890,6 +905,36 @@ def _parse_suites(raw: str) -> set[str]:
     return suites
 
 
+def _run_a3_subprocess(
+    *, python_bin: str, repo_root: Path, runs: int, tiers: tuple[str, ...]
+) -> dict[str, Any]:
+    script = str(Path(__file__).resolve())
+    proc = subprocess.run(
+        [
+            python_bin,
+            "-IB",
+            script,
+            "--suite",
+            "a3",
+            "--runs",
+            str(runs),
+            "--a3-tiers",
+            ",".join(tiers),
+            "--repo-root",
+            str(repo_root.resolve()),
+        ],
+        cwd=repo_root.resolve(),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"A3 subprocess failed (exit {proc.returncode}).")
+    data = json.loads(proc.stdout)
+    return dict(data["suites"]["a3"])
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     suites = _parse_suites(args.suite)
@@ -897,52 +942,65 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--runs must be at least 1")
     if args.a2_size_mb < 1 or args.a2_size_mb > _MAX_A2_SIZE_MB:
         raise SystemExit(f"--a2-size-mb must be between 1 and {_MAX_A2_SIZE_MB}")
+    repo_root = args.repo_root.resolve()
     default_runs = args.runs if args.runs is not None else 5
     a4_runs = args.runs if args.runs is not None else 1
     tiers = tuple(t.strip().lower() for t in args.a3_tiers.split(",") if t.strip())
     payload: dict[str, Any] = {
-        "host": collect_host_metadata(args.repo_root, args.python),
+        "host": collect_host_metadata(repo_root, args.python),
         "suites": {},
     }
     if args.ab_python_b or args.ab_repo_b:
         py_b = args.ab_python_b or args.python
-        repo_b = args.ab_repo_b or args.repo_root
+        repo_b = (args.ab_repo_b or repo_root).resolve()
         rows, details = _run_ab_a1(
             python_a=args.python,
-            repo_a=args.repo_root,
+            repo_a=repo_root,
             python_b=py_b,
             repo_b=repo_b,
             runs=default_runs,
         )
         payload["ab_a1"] = details
         payload["ab_markdown"] = format_markdown_table(rows)
+        if args.diagnostic:
+            payload["diagnostics"] = run_diagnostics(
+                python_bin=args.python, repo_root=repo_root
+            )
         _emit_json(payload, args.output)
         return 0
     if "a1" in suites:
         payload["suites"]["a1"] = run_a1_startup(
-            python_bin=args.python, runs=default_runs, repo_root=args.repo_root
+            python_bin=args.python, runs=default_runs, repo_root=repo_root
         )
     if "a2" in suites:
         payload["suites"]["a2"] = run_a2_archive(
             python_bin=args.python,
-            repo_root=args.repo_root,
+            repo_root=repo_root,
             size_mb=args.a2_size_mb,
             runs=default_runs,
         )
     if "a3" in suites:
-        payload["suites"]["a3"] = run_a3_reports(
-            repo_root=args.repo_root, runs=default_runs, tiers=tiers
-        )
+        if Path(args.python).resolve() != Path(sys.executable).resolve():
+            payload["suites"]["a3"] = _run_a3_subprocess(
+                python_bin=args.python,
+                repo_root=repo_root,
+                runs=default_runs,
+                tiers=tiers,
+            )
+        else:
+            payload["suites"]["a3"] = run_a3_reports(
+                repo_root=repo_root, runs=default_runs, tiers=tiers
+            )
     if "a4" in suites:
         payload["suites"]["a4"] = run_a4_pytest(
             python_bin=args.python,
-            repo_root=args.repo_root,
+            repo_root=repo_root,
             runs=a4_runs,
             with_cov=args.with_cov,
         )
     if args.diagnostic:
         payload["diagnostics"] = run_diagnostics(
-            python_bin=args.python, repo_root=args.repo_root
+            python_bin=args.python, repo_root=repo_root
         )
     _emit_json(payload, args.output)
     return 0
