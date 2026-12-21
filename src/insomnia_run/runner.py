@@ -204,10 +204,23 @@ class InsoConfigurationError(ValueError):
 
 class InsoRunner:
     def __init__(
-        self, *, verified_version: str | None = None, redactor: Redactor | None = None
+        self,
+        *,
+        verified_version: str | None = None,
+        redactor: Redactor | None = None,
+        capability_probe_timeout: int = 15,
     ):
+        if (
+            type(capability_probe_timeout) is not int
+            or capability_probe_timeout <= 0
+            or capability_probe_timeout > 3600
+        ):
+            raise InsoConfigurationError(
+                "Inso capability probe timeout must be a positive integer."
+            )
         self._verified_version = verified_version
         self._redactor = redactor or Redactor()
+        self._capability_probe_timeout = capability_probe_timeout
 
     @staticmethod
     def _run_command(cmd: list[str], timeout: int):
@@ -241,7 +254,9 @@ class InsoRunner:
             return True
         try:
             # Capability discovery never runs a collection or interprets script logs.
-            result = self._run_command(["inso", "run", "collection", "--help"], 15)
+            result = self._run_command(
+                ["inso", "run", "collection", "--help"], self._capability_probe_timeout
+            )
         except _OutputLimitError as error:
             raise InsoConfigurationError(
                 "Inso capability discovery exceeded its output capture limit."
