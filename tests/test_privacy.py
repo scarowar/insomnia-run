@@ -210,6 +210,9 @@ def test_proxy_credentials_extracts_decoded_userinfo_and_ignores_invalid_urls():
         [
             "http://proxy%20user:sec%3Aret@proxy.example.test:8080",
             "http://u:p\n::error::boom@proxy.example.test:8080",
+            "http://onlyuser@proxy.example.test:8080",
+            "http://:only%3Apass@proxy.example.test:8080",
+            "//reluser:rel%3Apass@proxy.example.test:8080",
             "https://no-auth.example.test:8443",
             None,
             "",
@@ -222,4 +225,10 @@ def test_proxy_credentials_extracts_decoded_userinfo_and_ignores_invalid_urls():
         "sec:ret",
         "u",
         "p\n::error::boom",
+        "onlyuser",
+        "only%3Apass",
+        "only:pass",
+        "reluser",
+        "rel%3Apass",
+        "rel:pass",
     ]

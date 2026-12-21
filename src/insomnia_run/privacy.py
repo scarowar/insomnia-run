@@ -253,34 +253,37 @@ PROXY_ENV_VARS = (
 )
 
 
+_PROXY_USERINFO = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://([^/@]+)@")
+
+
+def _extract_proxy_parts(proxy: str) -> tuple[str | None, str | None]:
+    raw_match = _PROXY_USERINFO.match(proxy)
+    if raw_match:
+        user_raw, _, pass_raw = raw_match.group(1).partition(":")
+        return user_raw, pass_raw
+    try:
+        parsed = urlsplit(proxy)
+    except ValueError:
+        return None, None
+    return parsed.username, parsed.password
+
+
+def _append_credential_variants(secrets: list[str], value: str | None) -> None:
+    if not value:
+        return
+    secrets.append(value)
+    decoded = unquote(value)
+    if decoded and decoded != value:
+        secrets.append(decoded)
+
+
 def proxy_credentials(proxies: Iterable[str | None]) -> list[str]:
     secrets: list[str] = []
     for proxy in proxies:
         if not proxy:
             continue
-        raw_match = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://([^/@]+)@", proxy)
-        if raw_match:
-            raw_userinfo = raw_match.group(1)
-            user_raw, sep, pass_raw = raw_userinfo.partition(":")
-            for part in (user_raw, pass_raw if sep else ""):
-                if not part:
-                    continue
-                secrets.append(part)
-                decoded = unquote(part)
-                if decoded and decoded != part:
-                    secrets.append(decoded)
-            continue
-        try:
-            parsed = urlsplit(proxy)
-            for value in (parsed.username, parsed.password):
-                if not value:
-                    continue
-                secrets.append(value)
-                decoded = unquote(value)
-                if decoded and decoded != value:
-                    secrets.append(decoded)
-        except ValueError:
-            continue
+        for part in _extract_proxy_parts(proxy):
+            _append_credential_variants(secrets, part)
     return list(dict.fromkeys(secrets))
 
 
