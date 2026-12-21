@@ -491,6 +491,8 @@ def test_compliance_workflow_checks_reuse_dco_and_osps():
         if step.get("name") == "Verify scan produced evaluation output"
     )
     assert verify_step.get("continue-on-error") is not True
+    assert "-name '*.yaml' -o -name '*.yml'" in verify_step["run"]
+    assert "-size +0c" in verify_step["run"]
     upload_step = next(
         step
         for step in jobs["osps-baseline"]["steps"]

@@ -8,7 +8,7 @@ from bisect import bisect_right
 from collections.abc import Iterable, Mapping
 from enum import Enum
 from typing import Literal, TypeVar, get_origin
-from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus
 
 from pydantic import BaseModel
 
@@ -253,19 +253,21 @@ PROXY_ENV_VARS = (
 )
 
 
-_PROXY_USERINFO = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://([^/@]+)@")
+_PROXY_AUTHORITY = re.compile(r"^\s*(?:[A-Za-z][A-Za-z0-9+.-]*:)?//([^/?#]+)")
+_STRIP_URL_CTL = str.maketrans("", "", "\t\r\n")
 
 
-def _extract_proxy_parts(proxy: str) -> tuple[str | None, str | None]:
-    raw_match = _PROXY_USERINFO.match(proxy)
-    if raw_match:
-        user_raw, _, pass_raw = raw_match.group(1).partition(":")
-        return user_raw, pass_raw
-    try:
-        parsed = urlsplit(proxy)
-    except ValueError:
+def _extract_proxy_userinfo(proxy: str) -> tuple[str | None, str | None]:
+    authority_match = _PROXY_AUTHORITY.match(proxy) or _PROXY_AUTHORITY.match(
+        proxy.translate(_STRIP_URL_CTL)
+    )
+    if not authority_match:
         return None, None
-    return parsed.username, parsed.password
+    userinfo, sep, _ = authority_match.group(1).rpartition("@")
+    if not sep:
+        return None, None
+    user_raw, _, pass_raw = userinfo.partition(":")
+    return user_raw, pass_raw
 
 
 def _append_credential_variants(secrets: list[str], value: str | None) -> None:
@@ -282,7 +284,7 @@ def proxy_credentials(proxies: Iterable[str | None]) -> list[str]:
     for proxy in proxies:
         if not proxy:
             continue
-        for part in _extract_proxy_parts(proxy):
+        for part in _extract_proxy_userinfo(proxy):
             _append_credential_variants(secrets, part)
     return list(dict.fromkeys(secrets))
 

@@ -172,8 +172,12 @@ jobs:
         run: |
           set -euo pipefail
           results_dir="${RUNNER_TEMP}/pvtr/evaluation_results"
-          if [ -z "$(find "${results_dir}" -type f -size +0c -print -quit)" ]; then
-            echo "::error::OSPS Baseline scan produced no non-empty evaluation results (scan outcome: ${SCAN_OUTCOME})."
+          report_file=""
+          if [ -d "${results_dir}" ]; then
+            report_file="$(find "${results_dir}" -type f \( -name '*.yaml' -o -name '*.yml' \) -size +0c -print -quit)"
+          fi
+          if [ -z "${report_file}" ] || ! grep -q '[^[:space:]]' "${report_file}"; then
+            echo "::error::OSPS Baseline scan produced no non-empty YAML evaluation report (scan outcome: ${SCAN_OUTCOME})."
             exit 1
           fi
           if [ "${SCAN_OUTCOME}" != "success" ]; then

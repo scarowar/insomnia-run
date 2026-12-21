@@ -208,17 +208,27 @@ def test_native_surrogate_strings_become_publishable_unicode():
 def test_proxy_credentials_extracts_decoded_userinfo_and_ignores_invalid_urls():
     assert proxy_credentials(
         [
+            "http://alice:sec@omega@proxy.example.test:8080",
             "http://proxy%20user:sec%3Aret@proxy.example.test:8080",
             "http://u:p\n::error::boom@proxy.example.test:8080",
             "http://onlyuser@proxy.example.test:8080",
             "http://:only%3Apass@proxy.example.test:8080",
             "//reluser:rel%3Apass@proxy.example.test:8080",
+            "//u2:p2\r\n::error::boom@proxy.example.test:8080",
+            " http://u3:p3\r\n@proxy.example.test:8080",
+            "ht\ttp://ctluser:ctlpass@proxy.example.test:8080",
+            "http://proxy.example.test?email=a@b.com",
+            "http://proxy.example.test#a@b",
+            "http://proxy.example.test/a@b",
             "https://no-auth.example.test:8443",
+            "not-a-url",
             None,
             "",
             "http://[invalid-ipv6",
         ]
     ) == [
+        "alice",
+        "sec@omega",
         "proxy%20user",
         "proxy user",
         "sec%3Aret",
@@ -231,4 +241,16 @@ def test_proxy_credentials_extracts_decoded_userinfo_and_ignores_invalid_urls():
         "reluser",
         "rel%3Apass",
         "rel:pass",
+        "u2",
+        "p2\r\n::error::boom",
+        "u3",
+        "p3\r\n",
+        "ctluser",
+        "ctlpass",
     ]
+
+
+def test_proxy_credentials_redacts_and_masks_password_with_at_sign():
+    secrets = proxy_credentials(["http://alice:sec@omega@proxy.example.test:8080"])
+    assert Redactor(values=secrets).redact("leaked sec@omega") == "leaked [REDACTED]"
+    assert "::add-mask::sec@omega" in mask_commands(secrets)
