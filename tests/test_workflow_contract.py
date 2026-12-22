@@ -716,14 +716,17 @@ def test_ci_and_docs_workflows_build_docs_strictly():
     assert "zensical build --strict" in docs_commands
 
 
-def _extract_shell_assignment(script: str, name: str) -> str:
-    all_assignments = re.findall(rf"^\s*{name}=", script, re.MULTILINE)
-    assert len(all_assignments) == 1, (
-        f"Expected one {name} assignment, found {len(all_assignments)}"
-    )
-    matches = re.findall(rf'^\s*{name}="([^"]+)"$', script, re.MULTILINE)
-    assert len(matches) == 1, f"Expected double-quoted {name} assignment"
-    return matches[0]
+def _extract_sha256(lines: list[str], name: str) -> str:
+    prefix = f'{name}="'
+    matches = [
+        line.removeprefix(prefix).removesuffix('"')
+        for line in lines
+        if line.startswith(prefix) and line.endswith('"')
+    ]
+    assert len(matches) == 1, f"Expected one {name} assignment, found {len(matches)}"
+    digest = matches[0]
+    assert re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+    return digest
 
 
 def _pre_commit_rev(repo_url: str) -> str:
@@ -745,64 +748,65 @@ def _pre_commit_gitleaks_ci_args() -> str:
     return " ".join(args)
 
 
-def _assert_verified_tool_download(script: str, tool: str) -> None:
-    expected_lines = (
+def _verified_tool_lines(
+    tool: str,
+    version: str,
+    url: str,
+    sha256: str,
+    *,
+    remove_archive: bool = False,
+) -> list[str]:
+    lines = [
+        f'{tool}_version="{version}"',
+        f'{tool}_url="{url}"',
+        f'{tool}_sha256="{sha256}"',
         f'curl --proto \'=https\' --tlsv1.2 -fsSL "${tool}_url" -o "${{tool_dir}}/{tool}.tar.gz"',
         f'printf \'%s  %s\\n\' "${tool}_sha256" "${{tool_dir}}/{tool}.tar.gz" | sha256sum -c --strict -',
         f'tar -xzf "${{tool_dir}}/{tool}.tar.gz" -C "$tool_dir" --no-same-owner --no-same-permissions {tool}',
-        f'chmod 0755 "${{tool_dir}}/{tool}"',
-    )
-    script_lines = [line.strip() for line in script.splitlines()]
-    indices = []
-    for line in expected_lines:
-        assert script_lines.count(line) == 1, f"Missing exact line for {tool}: {line}"
-        indices.append(script_lines.index(line))
-    assert indices == sorted(indices), f"Out-of-order install lines for {tool}"
+    ]
+    if remove_archive:
+        lines.append(f'rm -f "${{tool_dir}}/{tool}.tar.gz"')
+    lines.append(f'chmod 0755 "${{tool_dir}}/{tool}"')
+    return lines
 
 
 def test_security_workflow_uses_verified_prebuilt_scanners():
     workflow = load_yaml(ROOT / ".github" / "workflows" / "security.yml")
     steps = workflow["jobs"]["deterministic-security"]["steps"]
     linters = next(step for step in steps if step.get("id") == "linters")
-    script = linters["run"]
-    script_lines = [line.strip() for line in script.splitlines()]
+    actual_lines = [
+        line.strip() for line in linters["run"].splitlines() if line.strip()
+    ]
+    gitleaks_version = _pre_commit_rev("https://github.com/gitleaks/gitleaks")
+    actionlint_version = _pre_commit_rev("https://github.com/rhysd/actionlint")
+    gitleaks_sha256 = _extract_sha256(actual_lines, "gitleaks_sha256")
+    actionlint_sha256 = _extract_sha256(actual_lines, "actionlint_sha256")
     gitleaks_args = _pre_commit_gitleaks_ci_args()
 
-    assert "pre-commit run" not in script
-    assert "GITHUB_PATH" not in script
-    assert "GITHUB_ENV" not in script
-    assert "set -euo pipefail" in script
-    assert script_lines.count("trap 'rm -rf \"$tool_dir\"' EXIT") == 1
-    assert 'mktemp -d "${RUNNER_TEMP}/' in script
-    _assert_verified_tool_download(script, "gitleaks")
-    _assert_verified_tool_download(script, "actionlint")
-    assert script_lines.count(f'"${{tool_dir}}/gitleaks" {gitleaks_args}') == 1
-    assert script_lines.count('"${tool_dir}/actionlint"') == 1
-    assert (
+    expected_lines = [
+        "set -euo pipefail",
+        'tool_dir="$(mktemp -d "${RUNNER_TEMP}/insomnia-run-security-tools.XXXXXX")"',
+        "trap 'rm -rf \"$tool_dir\"' EXIT",
+        *_verified_tool_lines(
+            "gitleaks",
+            gitleaks_version,
+            "https://github.com/gitleaks/gitleaks/releases/download/"
+            "v${gitleaks_version}/gitleaks_${gitleaks_version}_linux_x64.tar.gz",
+            gitleaks_sha256,
+        ),
+        *_verified_tool_lines(
+            "actionlint",
+            actionlint_version,
+            "https://github.com/rhysd/actionlint/releases/download/"
+            "v${actionlint_version}/actionlint_${actionlint_version}_linux_amd64.tar.gz",
+            actionlint_sha256,
+        ),
+        f'"${{tool_dir}}/gitleaks" {gitleaks_args}',
+        '"${tool_dir}/actionlint"',
         'INSOMNIA_RUN_GITLEAKS_BINARY="${tool_dir}/gitleaks" '
-        "uv run --frozen --no-sync --no-build pytest -q -rs tests/test_secret_scanning.py"
-        in script
-    )
-
-    gitleaks_version = _extract_shell_assignment(script, "gitleaks_version")
-    gitleaks_sha256 = _extract_shell_assignment(script, "gitleaks_sha256")
-    gitleaks_url = _extract_shell_assignment(script, "gitleaks_url")
-    assert gitleaks_version == _pre_commit_rev("https://github.com/gitleaks/gitleaks")
-    assert re.fullmatch(r"[0-9a-f]{64}", gitleaks_sha256) is not None
-    assert (
-        gitleaks_url == "https://github.com/gitleaks/gitleaks/releases/download/"
-        "v${gitleaks_version}/gitleaks_${gitleaks_version}_linux_x64.tar.gz"
-    )
-
-    actionlint_version = _extract_shell_assignment(script, "actionlint_version")
-    actionlint_sha256 = _extract_shell_assignment(script, "actionlint_sha256")
-    actionlint_url = _extract_shell_assignment(script, "actionlint_url")
-    assert actionlint_version == _pre_commit_rev("https://github.com/rhysd/actionlint")
-    assert re.fullmatch(r"[0-9a-f]{64}", actionlint_sha256) is not None
-    assert (
-        actionlint_url == "https://github.com/rhysd/actionlint/releases/download/"
-        "v${actionlint_version}/actionlint_${actionlint_version}_linux_amd64.tar.gz"
-    )
+        "uv run --frozen --no-sync --no-build pytest -q -rs tests/test_secret_scanning.py",
+    ]
+    assert actual_lines == expected_lines
 
 
 def test_release_validation_uses_verified_prebuilt_gitleaks():
@@ -812,35 +816,42 @@ def test_release_validation_uses_verified_prebuilt_gitleaks():
         for step in security["jobs"]["deterministic-security"]["steps"]
         if step.get("id") == "linters"
     )["run"]
+    security_lines = [
+        line.strip() for line in security_linters.splitlines() if line.strip()
+    ]
     release = load_yaml(ROOT / ".github" / "workflows" / "release-validation.yml")
     steps = release["jobs"]["validate"]["steps"]
     install = next(step for step in steps if step.get("id") == "install_tools")
-    script = install["run"]
-    script_lines = [line.strip() for line in script.splitlines()]
+    actual_lines = [
+        line.strip() for line in install["run"].splitlines() if line.strip()
+    ]
+    gitleaks_version = _pre_commit_rev("https://github.com/gitleaks/gitleaks")
+    gitleaks_sha256 = _extract_sha256(actual_lines, "gitleaks_sha256")
+    assert gitleaks_sha256 == _extract_sha256(security_lines, "gitleaks_sha256")
     gitleaks_args = _pre_commit_gitleaks_ci_args()
 
-    assert "pre-commit run" not in script
-    assert "GITHUB_PATH" not in script
-    assert "GITHUB_ENV" not in script
-    assert "set -euo pipefail" in script
-    assert 'mktemp -d "${RUNNER_TEMP}/' in script
-    _assert_verified_tool_download(script, "gitleaks")
-    assert script_lines.count(f'"${{tool_dir}}/gitleaks" {gitleaks_args}') == 1
-    assert (
-        'printf \'gitleaks=%s\\n\' "${tool_dir}/gitleaks" >> "$GITHUB_OUTPUT"' in script
-    )
-
-    gitleaks_version = _extract_shell_assignment(script, "gitleaks_version")
-    gitleaks_sha256 = _extract_shell_assignment(script, "gitleaks_sha256")
-    gitleaks_url = _extract_shell_assignment(script, "gitleaks_url")
-    assert gitleaks_version == _pre_commit_rev("https://github.com/gitleaks/gitleaks")
-    assert gitleaks_version == _extract_shell_assignment(
-        security_linters, "gitleaks_version"
-    )
-    assert gitleaks_sha256 == _extract_shell_assignment(
-        security_linters, "gitleaks_sha256"
-    )
-    assert gitleaks_url == _extract_shell_assignment(security_linters, "gitleaks_url")
+    expected_lines = [
+        "set -euo pipefail",
+        "uv sync --locked --all-groups --no-build --no-install-project",
+        "uv build --wheel --out-dir dist",
+        "requirement=\"$(python -c 'import hashlib; from pathlib import Path; "
+        'wheel, = Path("dist").glob("*.whl"); '
+        'print(f"{wheel.resolve().as_uri()} --hash=sha256:{hashlib.sha256(wheel.read_bytes()).hexdigest()}")\')"',
+        "uv pip install --no-build --no-deps --no-index --require-hashes -r <(printf '%s\\n' \"$requirement\")",
+        'tool_dir="$(mktemp -d "${RUNNER_TEMP}/insomnia-run-gitleaks.XXXXXX")"',
+        "trap '[ $? -eq 0 ] || rm -rf \"$tool_dir\"' EXIT",
+        *_verified_tool_lines(
+            "gitleaks",
+            gitleaks_version,
+            "https://github.com/gitleaks/gitleaks/releases/download/"
+            "v${gitleaks_version}/gitleaks_${gitleaks_version}_linux_x64.tar.gz",
+            gitleaks_sha256,
+            remove_archive=True,
+        ),
+        f'"${{tool_dir}}/gitleaks" {gitleaks_args}',
+        'printf \'gitleaks=%s\\n\' "${tool_dir}/gitleaks" >> "$GITHUB_OUTPUT"',
+    ]
+    assert actual_lines == expected_lines
 
     validate_step = next(
         step

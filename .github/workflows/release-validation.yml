@@ -50,6 +50,7 @@ jobs:
           requirement="$(python -c 'import hashlib; from pathlib import Path; wheel, = Path("dist").glob("*.whl"); print(f"{wheel.resolve().as_uri()} --hash=sha256:{hashlib.sha256(wheel.read_bytes()).hexdigest()}")')"
           uv pip install --no-build --no-deps --no-index --require-hashes -r <(printf '%s\n' "$requirement")
           tool_dir="$(mktemp -d "${RUNNER_TEMP}/insomnia-run-gitleaks.XXXXXX")"
+          trap '[ $? -eq 0 ] || rm -rf "$tool_dir"' EXIT
           gitleaks_version="8.30.0"
           gitleaks_url="https://github.com/gitleaks/gitleaks/releases/download/v${gitleaks_version}/gitleaks_${gitleaks_version}_linux_x64.tar.gz"
           gitleaks_sha256="79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e"
