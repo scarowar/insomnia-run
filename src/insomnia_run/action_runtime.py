@@ -5,6 +5,7 @@ from pathlib import Path
 import secrets
 import shutil
 import tempfile
+from typing import TYPE_CHECKING
 
 import typer
 from pydantic import ValidationError
@@ -12,6 +13,9 @@ from pydantic import ValidationError
 from .models import InsoCollectionOptions, InsoRunReport, InsoTestOptions
 from .native import validate_capture_headers
 from .runner import InsoRunner
+
+if TYPE_CHECKING:
+    from .main import _FinalizeResult
 
 _JSON_REPORT = "report.json"
 _MARKDOWN_REPORT = "report.md"
@@ -142,8 +146,13 @@ def _run_reports(
     env: dict[str, str],
     report_dir: Path,
     options: InsoCollectionOptions | InsoTestOptions,
-) -> int:
-    from .main import _execute_report, _finalize_report, _report_redactor
+) -> "_FinalizeResult":
+    from .main import (
+        _FinalizeResult,
+        _execute_report,
+        _finalize_report_result,
+        _report_redactor,
+    )
 
     raw = env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true"
     redactor = _report_redactor(
@@ -166,7 +175,7 @@ def _run_reports(
             progress=env.get("PROGRESS", "").lower() == "true",
             json_stderr=False,
         )
-        _finalize_report(
+        return _finalize_report_result(
             report,
             workflow_url=env.get("WORKFLOW_URL"),
             trusted_workflow_url=True,
@@ -185,11 +194,10 @@ def _run_reports(
             annotations=env.get("ANNOTATIONS", "").lower() == "true",
         )
     except typer.Exit as error:
-        return error.exit_code
+        return _FinalizeResult(error.exit_code, markdown_reusable=False)
     except typer.BadParameter as error:
         print(f"::error::{error}")
-        return 2
-    return 0
+        return _FinalizeResult(2, markdown_reusable=False)
 
 
 def _artifact_options_valid(env: dict[str, str]) -> bool:
@@ -228,9 +236,11 @@ def _read_action_report(
             code = 2
     else:
         code = code if code >= 2 else 2
-    markdown = (
-        markdown_file.read_text(encoding="utf-8") if markdown_file.is_file() else ""
-    )
+    if markdown_file.is_file():
+        with markdown_file.open(encoding="utf-8", newline="") as handle:
+            markdown = handle.read()
+    else:
+        markdown = ""
     required_files = [markdown_file]
     if env.get("JUNIT_REPORT", "true").lower() == "true":
         required_files.append(report_dir / _JUNIT_REPORT)
@@ -315,26 +325,37 @@ def _report_outputs(
     return outputs
 
 
-def _write_job_summary(env: dict[str, str], report: InsoRunReport | None) -> None:
+def _write_job_summary(
+    env: dict[str, str],
+    report: InsoRunReport | None,
+    *,
+    rendered_markdown: str | None = None,
+) -> None:
     summary_path = Path(env["GITHUB_STEP_SUMMARY"])
     remaining = max(
         0, 1024 * 1024 - (summary_path.stat().st_size if summary_path.exists() else 0)
     )
-    if remaining:
+    if not remaining:
+        return
+    if (
+        report is not None
+        and rendered_markdown is not None
+        and len(rendered_markdown.encode("utf-8")) <= remaining
+    ):
+        summary_markdown = rendered_markdown
+    elif report is not None:
         from .reporter import Reporter
 
-        summary_markdown = (
-            Reporter().generate_markdown(
-                report,
-                workflow_url=env.get("WORKFLOW_URL"),
-                include_raw_output=env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true",
-                max_bytes=remaining,
-            )
-            if report
-            else ""
+        summary_markdown = Reporter().generate_markdown(
+            report,
+            workflow_url=env.get("WORKFLOW_URL"),
+            include_raw_output=env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true",
+            max_bytes=remaining,
         )
-        with summary_path.open("a", encoding="utf-8") as summary:
-            summary.write(summary_markdown)
+    else:
+        summary_markdown = ""
+    with summary_path.open("a", encoding="utf-8", newline="") as summary:
+        summary.write(summary_markdown)
 
 
 def _configuration_diagnostics(error: ValidationError) -> str:
@@ -411,7 +432,13 @@ def run_action(env: dict[str, str]) -> int:
         shutil.rmtree(report_dir)
         print(f"::error::{error}")
         return 2
-    code = _run_reports(env, report_dir, options)
+    run_result = _run_reports(env, report_dir, options)
+    if isinstance(run_result, int):
+        code = run_result
+        markdown_reusable = False
+    else:
+        code = run_result.exit_code
+        markdown_reusable = run_result.markdown_reusable
     report, payload, markdown, code = _read_action_report(env, report_dir, code)
     json_value, omitted = convenience_json(
         payload if report else "",
@@ -426,7 +453,11 @@ def run_action(env: dict[str, str]) -> int:
         **_report_outputs(env, report_dir, report, junit),
     }
     write_outputs(Path(env["GITHUB_OUTPUT"]), outputs)
-    _write_job_summary(env, report)
+    _write_job_summary(
+        env,
+        report,
+        rendered_markdown=markdown if markdown_reusable and markdown else None,
+    )
     return 0
 
 
