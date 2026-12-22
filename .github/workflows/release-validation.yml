@@ -42,12 +42,25 @@ jobs:
           checksum: eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220
           enable-cache: false
       - name: Install the candidate wheel and locked validation tools
+        id: install_tools
         run: |
+          set -euo pipefail
           uv sync --locked --all-groups --no-build --no-install-project
           uv build --wheel --out-dir dist
           requirement="$(python -c 'import hashlib; from pathlib import Path; wheel, = Path("dist").glob("*.whl"); print(f"{wheel.resolve().as_uri()} --hash=sha256:{hashlib.sha256(wheel.read_bytes()).hexdigest()}")')"
           uv pip install --no-build --no-deps --no-index --require-hashes -r <(printf '%s\n' "$requirement")
-          uv run --frozen --no-sync --no-build pre-commit run gitleaks-ci --hook-stage manual --all-files
+          tool_dir="$(mktemp -d "${RUNNER_TEMP}/insomnia-run-gitleaks.XXXXXX")"
+          trap '[ $? -eq 0 ] || rm -rf "$tool_dir"' EXIT
+          gitleaks_version="8.30.0"
+          gitleaks_url="https://github.com/gitleaks/gitleaks/releases/download/v${gitleaks_version}/gitleaks_${gitleaks_version}_linux_x64.tar.gz"
+          gitleaks_sha256="79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e"
+          curl --proto '=https' --tlsv1.2 -fsSL "$gitleaks_url" -o "${tool_dir}/gitleaks.tar.gz"
+          printf '%s  %s\n' "$gitleaks_sha256" "${tool_dir}/gitleaks.tar.gz" | sha256sum -c --strict -
+          tar -xzf "${tool_dir}/gitleaks.tar.gz" -C "$tool_dir" --no-same-owner --no-same-permissions gitleaks
+          rm -f "${tool_dir}/gitleaks.tar.gz"
+          chmod 0755 "${tool_dir}/gitleaks"
+          "${tool_dir}/gitleaks" git --redact --verbose
+          printf 'gitleaks=%s\n' "${tool_dir}/gitleaks" >> "$GITHUB_OUTPUT"
       - name: Start API fixture
         id: fixture
         run: |
@@ -77,6 +90,7 @@ jobs:
         env:
           INSOMNIA_RUN_INSO_BINARY: ${{ runner.temp }}/insomnia-run-inso/bin/inso
           INSOMNIA_RUN_UV_BINARY: ${{ steps.uv.outputs.uv-path }}
+          INSOMNIA_RUN_GITLEAKS_BINARY: ${{ steps.install_tools.outputs.gitleaks }}
           INSOMNIA_RUN_TEST_PYTHON_DOWNLOADS: '1'
           INSOMNIA_RELEASE_TOOL_BINARY: ${{ github.workspace }}/.venv/bin/semantic-release
           GH_TOKEN: ${{ github.token }}
