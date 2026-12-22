@@ -42,30 +42,58 @@ def _gitleaks_ci_entry_args() -> list[str]:
     return entry_args[1:]
 
 
-def _find_gitleaks_binary() -> Path:
-    if "INSOMNIA_RUN_GITLEAKS_BINARY" in os.environ:
-        try:
-            return _resolve_configured_gitleaks_binary(
-                os.environ["INSOMNIA_RUN_GITLEAKS_BINARY"]
-            )
-        except ValueError as exc:
-            pytest.fail(str(exc), pytrace=False)
-
-    store_module = pytest.importorskip(
-        "pre_commit.store", reason="Secret scanning requires installed pre-commit"
-    )
-    scanner = _gitleaks_pre_commit_repo()
+def _pre_commit_gitleaks_repo_dir(scanner: dict) -> Path | None:
+    try:
+        import pre_commit.store as store_module
+    except ImportError:
+        return None
     cache = Path(store_module.Store.get_default_directory())
     database = cache / "db.db"
     if not database.is_file():
-        pytest.skip("The pinned Gitleaks pre-commit environment is not installed")
+        return None
     with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
         row = connection.execute(
             "SELECT path FROM repos WHERE repo = ? AND ref = ?",
             (scanner["repo"], scanner["rev"]),
         ).fetchone()
-    if row:
-        for path in sorted(Path(row[0]).glob("golangenv-*/bin/gitleaks")):
+    return Path(row[0]) if row else None
+
+
+def _gitleaks_local_entry_args() -> list[str]:
+    scanner = _gitleaks_pre_commit_repo()
+    local_hooks = [
+        item
+        for item in scanner["hooks"]
+        if item.get("id") == "gitleaks" and not item.get("alias")
+    ]
+    assert len(local_hooks) == 1
+    hook = local_hooks[0]
+    for override in ("entry", "args", "pass_filenames", "stages"):
+        assert override not in hook, f"Unexpected local gitleaks override: {override}"
+    repo_dir = _pre_commit_gitleaks_repo_dir(scanner)
+    if repo_dir is not None:
+        manifest = repo_dir / ".pre-commit-hooks.yaml"
+        if manifest.is_file():
+            hooks = yaml.safe_load(manifest.read_text())
+            upstream = next(item for item in hooks if item.get("id") == "gitleaks")
+            entry_args = shlex.split(upstream["entry"])
+            assert entry_args[0] == "gitleaks"
+            return entry_args[1:]
+    return ["git", "--pre-commit", "--redact", "--staged", "--verbose"]
+
+
+def _find_gitleaks_binary() -> Path:
+    if "INSOMNIA_RUN_GITLEAKS_BINARY" in os.environ:
+        return _resolve_configured_gitleaks_binary(
+            os.environ["INSOMNIA_RUN_GITLEAKS_BINARY"]
+        )
+
+    pytest.importorskip(
+        "pre_commit.store", reason="Secret scanning requires installed pre-commit"
+    )
+    repo_dir = _pre_commit_gitleaks_repo_dir(_gitleaks_pre_commit_repo())
+    if repo_dir is not None:
+        for path in sorted(repo_dir.glob("golangenv-*/bin/gitleaks")):
             if path.is_file() and os.access(path, os.X_OK):
                 return path.resolve()
     pytest.skip("The pinned Gitleaks pre-commit environment is not installed")
@@ -219,7 +247,7 @@ def test_local_hook_scans_only_staged_changes(secret_repository):
     (root / "example.txt").write_text("Another harmless change.\n")
     git("add", "example.txt")
 
-    staged_args = ("git", "--pre-commit", "--redact", "--staged", "--verbose")
+    staged_args = _gitleaks_local_entry_args()
     result = scan(*staged_args)
 
     assert result.returncode == 0, result.stdout + result.stderr
@@ -265,3 +293,54 @@ def test_configured_gitleaks_binary_accepts_executable_file(tmp_path):
     binary.chmod(0o755)
 
     assert _resolve_configured_gitleaks_binary(str(binary)) == binary.resolve()
+
+
+def test_local_gitleaks_entry_args_reads_upstream_manifest_when_available(
+    tmp_path, monkeypatch
+):
+    manifest = tmp_path / ".pre-commit-hooks.yaml"
+    manifest.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "id": "gitleaks",
+                    "entry": "gitleaks git --pre-commit --redact --staged --no-banner",
+                }
+            ]
+        )
+    )
+    monkeypatch.setitem(
+        globals(), "_pre_commit_gitleaks_repo_dir", lambda _scanner: tmp_path
+    )
+    assert _gitleaks_local_entry_args() == [
+        "git",
+        "--pre-commit",
+        "--redact",
+        "--staged",
+        "--no-banner",
+    ]
+
+    monkeypatch.setitem(
+        globals(), "_pre_commit_gitleaks_repo_dir", lambda _scanner: None
+    )
+    assert _gitleaks_local_entry_args() == [
+        "git",
+        "--pre-commit",
+        "--redact",
+        "--staged",
+        "--verbose",
+    ]
+
+    monkeypatch.setitem(
+        globals(),
+        "_gitleaks_pre_commit_repo",
+        lambda: {
+            "repo": "https://github.com/gitleaks/gitleaks",
+            "rev": "v8.30.0",
+            "hooks": [{"id": "gitleaks", "entry": "gitleaks dir"}],
+        },
+    )
+    with pytest.raises(
+        AssertionError, match="Unexpected local gitleaks override: entry"
+    ):
+        _gitleaks_local_entry_args()
