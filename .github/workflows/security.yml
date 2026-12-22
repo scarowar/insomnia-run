@@ -76,9 +76,29 @@ jobs:
         id: linters
         continue-on-error: true
         run: |
-          uv run --frozen --no-sync --no-build pre-commit run gitleaks-ci --hook-stage manual --all-files
-          uv run --frozen --no-sync --no-build pre-commit run actionlint --all-files
-          uv run --frozen --no-sync --no-build pytest -q -rs tests/test_secret_scanning.py
+          set -euo pipefail
+          tool_dir="$(mktemp -d "${RUNNER_TEMP}/insomnia-run-security-tools.XXXXXX")"
+          trap 'rm -rf "$tool_dir"' EXIT
+
+          gitleaks_version="8.30.0"
+          gitleaks_url="https://github.com/gitleaks/gitleaks/releases/download/v${gitleaks_version}/gitleaks_${gitleaks_version}_linux_x64.tar.gz"
+          gitleaks_sha256="79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e"
+          curl --proto '=https' --tlsv1.2 -fsSL "$gitleaks_url" -o "${tool_dir}/gitleaks.tar.gz"
+          printf '%s  %s\n' "$gitleaks_sha256" "${tool_dir}/gitleaks.tar.gz" | sha256sum -c --strict -
+          tar -xzf "${tool_dir}/gitleaks.tar.gz" -C "$tool_dir" --no-same-owner --no-same-permissions gitleaks
+          chmod 0755 "${tool_dir}/gitleaks"
+
+          actionlint_version="1.7.12"
+          actionlint_url="https://github.com/rhysd/actionlint/releases/download/v${actionlint_version}/actionlint_${actionlint_version}_linux_amd64.tar.gz"
+          actionlint_sha256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          curl --proto '=https' --tlsv1.2 -fsSL "$actionlint_url" -o "${tool_dir}/actionlint.tar.gz"
+          printf '%s  %s\n' "$actionlint_sha256" "${tool_dir}/actionlint.tar.gz" | sha256sum -c --strict -
+          tar -xzf "${tool_dir}/actionlint.tar.gz" -C "$tool_dir" --no-same-owner --no-same-permissions actionlint
+          chmod 0755 "${tool_dir}/actionlint"
+
+          "${tool_dir}/gitleaks" git --redact --verbose
+          "${tool_dir}/actionlint"
+          INSOMNIA_RUN_GITLEAKS_BINARY="${tool_dir}/gitleaks" uv run --frozen --no-sync --no-build pytest -q -rs tests/test_secret_scanning.py
 
       - name: Generate SBOM
         id: sbom

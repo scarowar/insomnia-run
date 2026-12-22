@@ -1,4 +1,4 @@
-"""Exercise the configured hooks with the already-installed pinned Gitleaks."""
+"""Exercise secret scanning with the configured Gitleaks binary or pre-commit store."""
 
 import os
 from pathlib import Path
@@ -6,7 +6,6 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
-import sys
 
 import pytest
 import yaml
@@ -15,17 +14,47 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture
-def secret_repository(tmp_path):
-    store_module = pytest.importorskip(
-        "pre_commit.store", reason="Secret scanning requires installed pre-commit"
-    )
+def _resolve_configured_gitleaks_binary(raw_value: str) -> Path:
+    if not raw_value or not raw_value.strip():
+        raise ValueError("INSOMNIA_RUN_GITLEAKS_BINARY must not be empty")
+    path = Path(raw_value)
+    if not path.is_file():
+        raise ValueError(f"INSOMNIA_RUN_GITLEAKS_BINARY is not a file: {path}")
+    if not os.access(path, os.X_OK):
+        raise ValueError(f"INSOMNIA_RUN_GITLEAKS_BINARY is not executable: {path}")
+    return path.resolve()
+
+
+def _gitleaks_pre_commit_repo() -> dict:
     config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
-    scanner = next(
+    return next(
         repo
         for repo in config["repos"]
         if repo["repo"] == "https://github.com/gitleaks/gitleaks"
     )
+
+
+def _gitleaks_ci_entry_args() -> list[str]:
+    scanner = _gitleaks_pre_commit_repo()
+    hook = next(item for item in scanner["hooks"] if item.get("alias") == "gitleaks-ci")
+    entry_args = shlex.split(hook["entry"])
+    assert entry_args[0] == "gitleaks"
+    return entry_args[1:]
+
+
+def _find_gitleaks_binary() -> Path:
+    if "INSOMNIA_RUN_GITLEAKS_BINARY" in os.environ:
+        try:
+            return _resolve_configured_gitleaks_binary(
+                os.environ["INSOMNIA_RUN_GITLEAKS_BINARY"]
+            )
+        except ValueError as exc:
+            pytest.fail(str(exc), pytrace=False)
+
+    store_module = pytest.importorskip(
+        "pre_commit.store", reason="Secret scanning requires installed pre-commit"
+    )
+    scanner = _gitleaks_pre_commit_repo()
     cache = Path(store_module.Store.get_default_directory())
     database = cache / "db.db"
     if not database.is_file():
@@ -35,19 +64,22 @@ def secret_repository(tmp_path):
             "SELECT path FROM repos WHERE repo = ? AND ref = ?",
             (scanner["repo"], scanner["rev"]),
         ).fetchone()
-    if not row or not any(
-        path.is_file() and os.access(path, os.X_OK)
-        for path in Path(row[0]).glob("golangenv-*/bin/gitleaks")
-    ):
-        pytest.skip("The pinned Gitleaks pre-commit environment is not installed")
+    if row:
+        for path in sorted(Path(row[0]).glob("golangenv-*/bin/gitleaks")):
+            if path.is_file() and os.access(path, os.X_OK):
+                return path.resolve()
+    pytest.skip("The pinned Gitleaks pre-commit environment is not installed")
 
+
+@pytest.fixture
+def secret_repository(tmp_path):
+    binary = _find_gitleaks_binary()
     env = {
         key: value
         for key, value in os.environ.items()
         if not key.startswith(("GIT_", "GITLEAKS_")) and key != "SKIP"
     }
     env.update(
-        PRE_COMMIT_HOME=str(cache),
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CONFIG_NOSYSTEM="1",
         GIT_AUTHOR_NAME="Scanner regression",
@@ -68,9 +100,6 @@ def secret_repository(tmp_path):
         )
 
     git("init", "--quiet")
-    (tmp_path / ".pre-commit-config.yaml").write_text(
-        yaml.safe_dump({"repos": [scanner]})
-    )
     shutil.copyfile(ROOT / ".gitleaksignore", tmp_path / ".gitleaksignore")
     (tmp_path / "example.txt").write_text("A harmless scanner fixture.\n")
     git("add", ".")
@@ -78,7 +107,7 @@ def secret_repository(tmp_path):
 
     def scan(*args, cwd=tmp_path):
         return subprocess.run(
-            [sys.executable, "-m", "pre_commit", "run", *args],
+            [str(binary), *args],
             cwd=cwd,
             env=env,
             capture_output=True,
@@ -91,21 +120,14 @@ def secret_repository(tmp_path):
 
 
 def ci_scanner_args():
+    expected_args = _gitleaks_ci_entry_args()
     workflow = yaml.safe_load((ROOT / ".github/workflows/security.yml").read_text())
     for step in workflow["jobs"]["deterministic-security"]["steps"]:
         for line in step.get("run", "").splitlines():
             args = shlex.split(line)
-            if "pre-commit" in args and any(a.startswith("gitleaks") for a in args):
-                index = args.index("pre-commit")
-                assert args[:index] == [
-                    "uv",
-                    "run",
-                    "--frozen",
-                    "--no-sync",
-                    "--no-build",
-                ]
-                assert args[index + 1] == "run"
-                return args[index + 2 :]
+            if args and "=" not in args[0] and args[0].endswith("/gitleaks"):
+                assert args[1:] == expected_args
+                return args[1:]
     pytest.fail("The security workflow must invoke the configured secret scanner")
 
 
@@ -195,9 +217,49 @@ def test_local_hook_scans_only_staged_changes(secret_repository):
     (root / "example.txt").write_text("Another harmless change.\n")
     git("add", "example.txt")
 
-    result = scan("gitleaks", "--hook-stage", "pre-commit")
+    staged_args = ("git", "--pre-commit", "--redact", "--staged", "--verbose")
+    result = scan(*staged_args)
 
     assert result.returncode == 0, result.stdout + result.stderr
     write_synthetic_key(root / "staged-key.txt")
     git("add", "staged-key.txt")
-    assert_redacted_detection(scan("gitleaks", "--hook-stage", "pre-commit"), token)
+    assert_redacted_detection(scan(*staged_args), token)
+
+
+def test_ci_scanner_args_match_pre_commit_gitleaks_ci_entry():
+    scanner_args = ci_scanner_args()
+    assert scanner_args == _gitleaks_ci_entry_args()
+    assert scanner_args == ["git", "--redact", "--verbose"]
+
+
+@pytest.mark.parametrize("bad_value", ["", "   "])
+def test_configured_gitleaks_binary_rejects_empty_value(bad_value):
+    with pytest.raises(ValueError, match="must not be empty"):
+        _resolve_configured_gitleaks_binary(bad_value)
+
+
+def test_configured_gitleaks_binary_rejects_missing_directory_and_non_executable(
+    tmp_path,
+):
+    missing = tmp_path / "does-not-exist"
+    with pytest.raises(ValueError, match="is not a file"):
+        _resolve_configured_gitleaks_binary(str(missing))
+
+    directory = tmp_path / "dir"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="is not a file"):
+        _resolve_configured_gitleaks_binary(str(directory))
+
+    non_exec = tmp_path / "gitleaks"
+    non_exec.write_text("#!/bin/sh\nexit 0\n")
+    non_exec.chmod(0o644)
+    with pytest.raises(ValueError, match="is not executable"):
+        _resolve_configured_gitleaks_binary(str(non_exec))
+
+
+def test_configured_gitleaks_binary_accepts_executable_file(tmp_path):
+    binary = tmp_path / "gitleaks"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+
+    assert _resolve_configured_gitleaks_binary(str(binary)) == binary.resolve()

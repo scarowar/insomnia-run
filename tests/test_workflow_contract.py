@@ -714,3 +714,144 @@ def test_ci_and_docs_workflows_build_docs_strictly():
     )
     assert "zensical build --strict" in ci_commands
     assert "zensical build --strict" in docs_commands
+
+
+def _extract_shell_assignment(script: str, name: str) -> str:
+    matches = re.findall(rf'^{name}="([^"]+)"$', script, re.MULTILINE)
+    assert len(matches) == 1, f"Expected one {name} assignment, found {len(matches)}"
+    return matches[0]
+
+
+def _pre_commit_rev(repo_url: str) -> str:
+    config = load_yaml(PRE_COMMIT_CONFIG)
+    entry = next(repo for repo in config["repos"] if repo["repo"] == repo_url)
+    return entry["rev"].removeprefix("v")
+
+
+def _pre_commit_gitleaks_ci_args() -> str:
+    config = load_yaml(PRE_COMMIT_CONFIG)
+    scanner = next(
+        repo
+        for repo in config["repos"]
+        if repo["repo"] == "https://github.com/gitleaks/gitleaks"
+    )
+    hook = next(item for item in scanner["hooks"] if item.get("alias") == "gitleaks-ci")
+    command, *args = shlex.split(hook["entry"])
+    assert command == "gitleaks"
+    return " ".join(args)
+
+
+def _assert_verified_tool_download(script: str, tool: str) -> None:
+    expected_lines = (
+        f'curl --proto \'=https\' --tlsv1.2 -fsSL "${tool}_url" -o "${{tool_dir}}/{tool}.tar.gz"',
+        f'printf \'%s  %s\\n\' "${tool}_sha256" "${{tool_dir}}/{tool}.tar.gz" | sha256sum -c --strict -',
+        f'tar -xzf "${{tool_dir}}/{tool}.tar.gz" -C "$tool_dir" --no-same-owner --no-same-permissions {tool}',
+        f'chmod 0755 "${{tool_dir}}/{tool}"',
+    )
+    script_lines = [line.strip() for line in script.splitlines()]
+    indices = []
+    for line in expected_lines:
+        assert script_lines.count(line) == 1, f"Missing exact line for {tool}: {line}"
+        indices.append(script_lines.index(line))
+    assert indices == sorted(indices), f"Out-of-order install lines for {tool}"
+
+
+def test_security_workflow_uses_verified_prebuilt_scanners():
+    workflow = load_yaml(ROOT / ".github" / "workflows" / "security.yml")
+    steps = workflow["jobs"]["deterministic-security"]["steps"]
+    linters = next(step for step in steps if step.get("id") == "linters")
+    script = linters["run"]
+    gitleaks_args = _pre_commit_gitleaks_ci_args()
+
+    assert "pre-commit run" not in script
+    assert "GITHUB_PATH" not in script
+    assert "GITHUB_ENV" not in script
+    assert "set -euo pipefail" in script
+    assert 'mktemp -d "${RUNNER_TEMP}/' in script
+    _assert_verified_tool_download(script, "gitleaks")
+    _assert_verified_tool_download(script, "actionlint")
+    assert f'"${{tool_dir}}/gitleaks" {gitleaks_args}' in script
+    assert '"${tool_dir}/actionlint"' in script
+    assert (
+        'INSOMNIA_RUN_GITLEAKS_BINARY="${tool_dir}/gitleaks" '
+        "uv run --frozen --no-sync --no-build pytest -q -rs tests/test_secret_scanning.py"
+        in script
+    )
+
+    gitleaks_version = _extract_shell_assignment(script, "gitleaks_version")
+    gitleaks_sha256 = _extract_shell_assignment(script, "gitleaks_sha256")
+    gitleaks_url = _extract_shell_assignment(script, "gitleaks_url")
+    assert gitleaks_version == _pre_commit_rev("https://github.com/gitleaks/gitleaks")
+    assert re.fullmatch(r"[0-9a-f]{64}", gitleaks_sha256) is not None
+    assert (
+        gitleaks_url == "https://github.com/gitleaks/gitleaks/releases/download/"
+        "v${gitleaks_version}/gitleaks_${gitleaks_version}_linux_x64.tar.gz"
+    )
+
+    actionlint_version = _extract_shell_assignment(script, "actionlint_version")
+    actionlint_sha256 = _extract_shell_assignment(script, "actionlint_sha256")
+    actionlint_url = _extract_shell_assignment(script, "actionlint_url")
+    assert actionlint_version == _pre_commit_rev("https://github.com/rhysd/actionlint")
+    assert re.fullmatch(r"[0-9a-f]{64}", actionlint_sha256) is not None
+    assert (
+        actionlint_url == "https://github.com/rhysd/actionlint/releases/download/"
+        "v${actionlint_version}/actionlint_${actionlint_version}_linux_amd64.tar.gz"
+    )
+
+
+def test_release_validation_uses_verified_prebuilt_gitleaks():
+    security = load_yaml(ROOT / ".github" / "workflows" / "security.yml")
+    security_linters = next(
+        step
+        for step in security["jobs"]["deterministic-security"]["steps"]
+        if step.get("id") == "linters"
+    )["run"]
+    release = load_yaml(ROOT / ".github" / "workflows" / "release-validation.yml")
+    steps = release["jobs"]["validate"]["steps"]
+    install = next(step for step in steps if step.get("id") == "install_tools")
+    script = install["run"]
+    gitleaks_args = _pre_commit_gitleaks_ci_args()
+
+    assert "pre-commit run" not in script
+    assert "GITHUB_PATH" not in script
+    assert "GITHUB_ENV" not in script
+    assert "set -euo pipefail" in script
+    assert 'mktemp -d "${RUNNER_TEMP}/' in script
+    _assert_verified_tool_download(script, "gitleaks")
+    assert f'"${{tool_dir}}/gitleaks" {gitleaks_args}' in script
+    assert (
+        'printf \'gitleaks=%s\\n\' "${tool_dir}/gitleaks" >> "$GITHUB_OUTPUT"' in script
+    )
+
+    gitleaks_version = _extract_shell_assignment(script, "gitleaks_version")
+    gitleaks_sha256 = _extract_shell_assignment(script, "gitleaks_sha256")
+    gitleaks_url = _extract_shell_assignment(script, "gitleaks_url")
+    assert gitleaks_version == _pre_commit_rev("https://github.com/gitleaks/gitleaks")
+    assert gitleaks_version == _extract_shell_assignment(
+        security_linters, "gitleaks_version"
+    )
+    assert gitleaks_sha256 == _extract_shell_assignment(
+        security_linters, "gitleaks_sha256"
+    )
+    assert gitleaks_url == _extract_shell_assignment(security_linters, "gitleaks_url")
+
+    validate_step = next(
+        step
+        for step in steps
+        if step.get("name")
+        == "Validate installed wheel, real integrations, and rendered reports"
+    )
+    assert (
+        validate_step["env"]["INSOMNIA_RUN_GITLEAKS_BINARY"]
+        == "${{ steps.install_tools.outputs.gitleaks }}"
+    )
+
+
+def test_compliance_workflow_keeps_pinned_reuse_action():
+    workflow = load_yaml(ROOT / ".github" / "workflows" / "compliance.yml")
+    uses = [
+        step.get("uses", "")
+        for job in workflow["jobs"].values()
+        for step in job.get("steps", [])
+    ]
+    assert "fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5" in uses
