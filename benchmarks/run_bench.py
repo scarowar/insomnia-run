@@ -909,30 +909,41 @@ def _run_a3_subprocess(
     *, python_bin: str, repo_root: Path, runs: int, tiers: tuple[str, ...]
 ) -> dict[str, Any]:
     script = str(Path(__file__).resolve())
-    proc = subprocess.run(
-        [
-            python_bin,
-            "-IB",
-            script,
-            "--suite",
-            "a3",
-            "--runs",
-            str(runs),
-            "--a3-tiers",
-            ",".join(tiers),
-            "--repo-root",
-            str(repo_root.resolve()),
-        ],
-        cwd=repo_root.resolve(),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=300,
-    )
+    timeout = max(300, runs * max(1, len(tiers)) * 30)
+    try:
+        proc = subprocess.run(
+            [
+                python_bin,
+                "-IB",
+                script,
+                "--suite",
+                "a3",
+                "--runs",
+                str(runs),
+                "--a3-tiers",
+                ",".join(tiers),
+                "--repo-root",
+                str(repo_root.resolve()),
+            ],
+            cwd=repo_root.resolve(),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": f"A3 subprocess timed out after {timeout}s."}
     if proc.returncode != 0:
         raise RuntimeError(f"A3 subprocess failed (exit {proc.returncode}).")
     data = json.loads(proc.stdout)
     return dict(data["suites"]["a3"])
+
+
+def _safe_run_diagnostics(*, python_bin: str, repo_root: Path) -> dict[str, Any]:
+    try:
+        return run_diagnostics(python_bin=python_bin, repo_root=repo_root)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return {"error": str(exc)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -963,7 +974,7 @@ def main(argv: list[str] | None = None) -> int:
         payload["ab_a1"] = details
         payload["ab_markdown"] = format_markdown_table(rows)
         if args.diagnostic:
-            payload["diagnostics"] = run_diagnostics(
+            payload["diagnostics"] = _safe_run_diagnostics(
                 python_bin=args.python, repo_root=repo_root
             )
         _emit_json(payload, args.output)
@@ -999,7 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
             with_cov=args.with_cov,
         )
     if args.diagnostic:
-        payload["diagnostics"] = run_diagnostics(
+        payload["diagnostics"] = _safe_run_diagnostics(
             python_bin=args.python, repo_root=repo_root
         )
     _emit_json(payload, args.output)

@@ -315,7 +315,7 @@ def collect_workflow(
             raise ValueError(f"Run {run_id} is not completed yet.")
         run_path = meta.get("path")
         if isinstance(run_path, str) and run_path:
-            actual_workflow = Path(run_path).name
+            actual_workflow = Path(run_path.split("@", 1)[0]).name
             if actual_workflow != workflow:
                 raise ValueError(
                     f"Run {run_id} belongs to {actual_workflow}, not {workflow}."

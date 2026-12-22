@@ -546,3 +546,123 @@ def test_main_ab_mode_honors_diagnostic_flag(
     payload = json.loads(out_file.read_text(encoding="utf-8"))
     assert "diagnostics" in payload
     assert "ab_markdown" in payload
+
+
+def test_collect_workflow_strips_ref_suffix_from_run_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_get(_host: str, path: str, *, token: str = "") -> dict[str, Any]:
+        if path.endswith("/jobs?per_page=100&page=1"):
+            return {"total_count": 0, "jobs": []}
+        return {
+            "id": 99,
+            "status": "completed",
+            "conclusion": "success",
+            "head_branch": "feat/slash",
+            "path": ".github/workflows/ci.yml@refs/heads/feat/slash",
+        }
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_get)
+    result = collect_ci_telemetry.collect_workflow(
+        repo="scarowar/insomnia-run",
+        workflow="ci.yml",
+        branch="main",
+        limit=5,
+        run_id=99,
+        host="api.github.com",
+        base_path="",
+        token="",
+    )
+    assert result["workflow"] == "ci.yml"
+    assert result["branch"] == "feat/slash"
+
+    def fake_wrong_ref(_host: str, _path: str, *, token: str = "") -> dict[str, Any]:
+        return {
+            "id": 100,
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/release.yml@refs/heads/main",
+        }
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_wrong_ref)
+    with pytest.raises(ValueError, match="release.yml"):
+        collect_ci_telemetry.collect_workflow(
+            repo="scarowar/insomnia-run",
+            workflow="ci.yml",
+            branch="main",
+            limit=5,
+            run_id=100,
+            host="api.github.com",
+            base_path="",
+            token="",
+        )
+
+
+def test_run_a3_subprocess_scales_timeout_and_returns_error_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_timeouts: list[int] = []
+
+    def fake_timeout(cmd: list[str], **kwargs: Any) -> Any:
+        timeout = kwargs["timeout"]
+        seen_timeouts.append(timeout)
+        raise run_bench.subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+    monkeypatch.setattr(run_bench.subprocess, "run", fake_timeout)
+    result = run_bench._run_a3_subprocess(
+        python_bin=sys.executable,
+        repo_root=ROOT,
+        runs=5,
+        tiers=("small", "medium", "hostile"),
+    )
+    assert seen_timeouts == [450]
+    assert "error" in result
+    assert "450s" in result["error"]
+
+
+def test_main_ab_and_normal_modes_preserve_results_when_diagnostics_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(**_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("missing typer")
+
+    monkeypatch.setattr(run_bench, "run_diagnostics", boom)
+
+    ab_out = tmp_path / "ab_fail.json"
+    ab_rc = run_bench.main(
+        [
+            "--ab-repo-b",
+            str(ROOT),
+            "--runs",
+            "1",
+            "--diagnostic",
+            "--output",
+            str(ab_out),
+        ]
+    )
+    assert ab_rc == 0
+    ab_payload = json.loads(ab_out.read_text(encoding="utf-8"))
+    assert "ab_markdown" in ab_payload
+    assert ab_payload["diagnostics"] == {"error": "missing typer"}
+
+    normal_out = tmp_path / "normal_fail.json"
+    monkeypatch.setattr(
+        run_bench,
+        "run_a1_startup",
+        lambda **_: {"python_noop": {"median_ms": 1.0}},
+    )
+    normal_rc = run_bench.main(
+        [
+            "--suite",
+            "a1",
+            "--runs",
+            "1",
+            "--diagnostic",
+            "--output",
+            str(normal_out),
+        ]
+    )
+    assert normal_rc == 0
+    normal_payload = json.loads(normal_out.read_text(encoding="utf-8"))
+    assert normal_payload["suites"]["a1"] == {"python_noop": {"median_ms": 1.0}}
+    assert normal_payload["diagnostics"] == {"error": "missing typer"}
