@@ -311,6 +311,315 @@ def test_action_summary_uses_its_own_remaining_budget(tmp_path, monkeypatch):
     assert len(summary.read_bytes()) <= 1024 * 1024
 
 
+def _parse_github_outputs(text: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        header = lines[index]
+        key, delimiter = header.split("<<", 1)
+        index += 1
+        value_lines = []
+        while lines[index] != delimiter:
+            value_lines.append(lines[index])
+            index += 1
+        parsed[key] = "\n".join(value_lines)
+        index += 1
+    return parsed
+
+
+@pytest.mark.parametrize("status", ["PASS", "FAIL"])
+def test_action_summary_reuses_untruncated_markdown_for_pass_and_fail(
+    tmp_path, monkeypatch, status
+):
+    from insomnia_run import runner as runner_module
+
+    report = InsoRunReport(
+        plan_end=1,
+        source="native",
+        executions=[
+            RequestExecution(id=1, name="GET /health", status_code=200, status="OK")
+        ],
+        results=[
+            InsoResult(
+                id=1,
+                execution_id=1,
+                status=status,
+                description="status ok",
+                message="expected 200" if status == "FAIL" else None,
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        runner_module.InsoRunner, "run_test", lambda self, options: report
+    )
+    calls = 0
+    original = Reporter._render_markdown
+
+    def counting_render(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Reporter, "_render_markdown", counting_render)
+    summary = tmp_path / "summary"
+    outputs = tmp_path / "outputs"
+    assert (
+        run_action(
+            {
+                "RUNNER_TEMP": str(tmp_path),
+                "GITHUB_OUTPUT": str(outputs),
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "WORKING_DIR": "collection.yaml",
+                "COMMAND": "test",
+            }
+        )
+        == 0
+    )
+    assert calls == 1
+    (directory,) = tmp_path.glob("insomnia-run-reports.*")
+    assert summary.read_text() == (directory / "report.md").read_text()
+    parsed = _parse_github_outputs(outputs.read_text())
+    assert parsed["exit-code"] == ("0" if status == "PASS" else "1")
+
+
+def test_action_summary_rerenders_when_untruncated_markdown_exceeds_remaining_budget(
+    tmp_path, monkeypatch
+):
+    from insomnia_run import runner as runner_module
+
+    report = InsoRunReport(
+        plan_end=1,
+        source="native",
+        executions=[
+            RequestExecution(id=1, name="GET /health", status_code=200, status="OK")
+        ],
+        results=[
+            InsoResult(
+                id=1,
+                execution_id=1,
+                status="PASS",
+                description="status ok " * 20,
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        runner_module.InsoRunner, "run_test", lambda self, options: report
+    )
+    calls = 0
+    original = Reporter._render_markdown
+
+    def counting_render(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Reporter, "_render_markdown", counting_render)
+    summary = tmp_path / "summary"
+    summary.write_text("x" * (1024 * 1024 - 120))
+    assert (
+        run_action(
+            {
+                "RUNNER_TEMP": str(tmp_path),
+                "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "WORKING_DIR": "collection.yaml",
+                "COMMAND": "test",
+            }
+        )
+        == 0
+    )
+    assert calls == 2
+    assert len(summary.read_bytes()) <= 1024 * 1024
+
+
+def test_action_summary_preserves_crlf_and_bare_cr_bytes_when_reused(
+    tmp_path, monkeypatch
+):
+    from insomnia_run import runner as runner_module
+
+    report = InsoRunReport(
+        plan_end=1,
+        source="native",
+        executions=[RequestExecution(id=1, name="GET /", status_code=200, status="OK")],
+        results=[
+            InsoResult(
+                id=1,
+                execution_id=1,
+                status="FAIL",
+                description="crlf check",
+                message="line1\r\nline2\rline3",
+            )
+        ],
+        raw_output="raw1\r\nraw2\rraw3",
+    )
+    monkeypatch.setattr(
+        runner_module.InsoRunner, "run_test", lambda self, options: report
+    )
+    summary = tmp_path / "summary"
+    assert (
+        run_action(
+            {
+                "RUNNER_TEMP": str(tmp_path),
+                "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "WORKING_DIR": "collection.yaml",
+                "COMMAND": "test",
+                "INCLUDE_RAW_OUTPUT": "true",
+            }
+        )
+        == 0
+    )
+    expected = (
+        Reporter().generate_markdown(report, include_raw_output=True).encode("utf-8")
+    )
+    assert summary.read_bytes() == expected
+    assert summary.read_bytes().count(b"\r") == expected.count(b"\r")
+
+
+def test_finalize_report_result_marks_markdown_unreusable_when_file_write_fails(
+    tmp_path,
+):
+    from insomnia_run.main import _finalize_report_result, _report_redactor
+
+    report = InsoRunReport(
+        plan_end=1,
+        source="native",
+        executions=[RequestExecution(id=1, name="GET /", status_code=200, status="OK")],
+        results=[InsoResult(id=1, execution_id=1, status="PASS", description="ok")],
+    )
+    bad_md = tmp_path / "md_dir"
+    bad_md.mkdir()
+    result = _finalize_report_result(
+        report,
+        workflow_url=None,
+        include_raw_output=False,
+        output_format=None,
+        destinations={
+            "JSON": str(tmp_path / "report.json"),
+            "Markdown": str(bad_md),
+            "JUnit": None,
+            "raw": None,
+        },
+        redactor=_report_redactor([]),
+        annotations=False,
+        emit_markdown=False,
+    )
+    assert result.exit_code == 2
+    assert result.markdown_reusable is False
+
+
+def test_action_summary_rerenders_when_generate_markdown_is_monkeypatched(
+    tmp_path, monkeypatch
+):
+    from insomnia_run import runner as runner_module
+
+    report = InsoRunReport(
+        plan_end=1,
+        source="native",
+        results=[InsoResult(id=1, status="PASS", description="ok")],
+    )
+    monkeypatch.setattr(
+        runner_module.InsoRunner, "run_test", lambda self, options: report
+    )
+    calls = 0
+    original = Reporter.generate_markdown
+
+    def wrapped(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Reporter, "generate_markdown", wrapped)
+    summary = tmp_path / "summary"
+    assert (
+        run_action(
+            {
+                "RUNNER_TEMP": str(tmp_path),
+                "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "WORKING_DIR": "collection.yaml",
+                "COMMAND": "test",
+            }
+        )
+        == 0
+    )
+    assert calls == 2
+    assert "ok" in summary.read_text()
+
+
+def test_action_summary_rerenders_when_report_markdown_was_truncated(
+    tmp_path, monkeypatch
+):
+    from insomnia_run import runner as runner_module
+
+    report = grouped_report((1,) * 600, failed=False)
+    for execution in report.executions:
+        execution.name += " long name" * 10
+    monkeypatch.setattr(
+        runner_module.InsoRunner, "run_test", lambda self, options: report
+    )
+    summary = tmp_path / "summary"
+    assert (
+        run_action(
+            {
+                "RUNNER_TEMP": str(tmp_path),
+                "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "WORKING_DIR": "collection.yaml",
+                "COMMAND": "test",
+            }
+        )
+        == 0
+    )
+    (directory,) = tmp_path.glob("insomnia-run-reports.*")
+    assert "request groups omitted" in (directory / "report.md").read_text()
+    assert "POST /request-600" in summary.read_text()
+    assert "request groups omitted" not in summary.read_text()
+
+
+def test_action_summary_does_not_reuse_markdown_placeholder_after_write_failure(
+    tmp_path, monkeypatch
+):
+    from insomnia_run import runner as runner_module
+
+    report = InsoRunReport(
+        plan_end=1,
+        source="native",
+        results=[InsoResult(id=1, status="PASS", description="ok")],
+    )
+    monkeypatch.setattr(
+        runner_module.InsoRunner, "run_test", lambda self, options: report
+    )
+    calls = 0
+    original = Reporter.generate_markdown
+
+    def fail_first(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ValueError("boom")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Reporter, "generate_markdown", fail_first)
+    summary = tmp_path / "summary"
+    assert (
+        run_action(
+            {
+                "RUNNER_TEMP": str(tmp_path),
+                "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "WORKING_DIR": "collection.yaml",
+                "COMMAND": "test",
+            }
+        )
+        == 0
+    )
+    assert calls == 2
+    assert "Unable to generate Markdown report." not in summary.read_text()
+    assert "ok" in summary.read_text()
+
+
 def test_native_message_cleanup_preserves_canonical_evidence():
     raw = "error: Error: mismatch\n1. missing item | ACTUAL: 1 | EXPECTED: 0"
     report = InsoRunReport(

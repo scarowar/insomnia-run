@@ -326,3 +326,241 @@ def test_inso_config_is_auto_detected_without_global_path_modification():
     assert "install-inso" not in action["inputs"]
     assert "GITHUB_PATH" not in ACTION_YAML.read_text()
     assert "Kong/setup-inso" not in ACTION_YAML.read_text()
+
+
+def test_verify_python_uses_single_isolated_spawn_and_rejects_invalid_executable(
+    tmp_path,
+):
+    import sys
+
+    step = step_by_name(load_action(), "Verify Python Requirements")
+    assert step["run"].count('"$python_bin" -I') == 1
+
+    calls_log = tmp_path / "calls"
+    wrapper_dir = tmp_path / "bin"
+    wrapper_dir.mkdir()
+    executable(
+        wrapper_dir,
+        "python3",
+        f'echo call >> "{calls_log}"\nexec "{sys.executable}" "$@"\n',
+    )
+    ok_result = run_step(
+        step,
+        tmp_path,
+        PATH=f"{wrapper_dir}:{os.environ['PATH']}",
+        PYTHON_VERSION="system",
+        RUNNER_TEMP=str(tmp_path),
+        OFFLINE_INSTALL="false",
+        ACTION_PATH=str(ACTION_YAML.parent),
+        RUNNER_OS="Linux",
+        RUNNER_ARCH="X64",
+    )
+    assert ok_result.returncode == 0, ok_result.stdout + ok_result.stderr
+    assert len(calls_log.read_text().splitlines()) == 1
+    out_lines = (tmp_path / "output").read_text().splitlines()
+    assert out_lines == [f"executable={sys.executable}"]
+
+    bad_version_dir = tmp_path / "bad_ver"
+    bad_version_dir.mkdir()
+    bad_ver_output = tmp_path / "bad_ver_output"
+    executable(
+        bad_version_dir,
+        "python3",
+        (
+            f'exec "{sys.executable}" -c '
+            '\'import sys; sys.version_info = (3, 9, 0, "final", 0); '
+            "exec(sys.stdin.read())'\n"
+        ),
+    )
+    bad_ver_result = run_step(
+        step,
+        tmp_path,
+        PATH=f"{bad_version_dir}:{os.environ['PATH']}",
+        GITHUB_OUTPUT=str(bad_ver_output),
+        PYTHON_VERSION="system",
+        RUNNER_TEMP=str(tmp_path),
+        OFFLINE_INSTALL="false",
+        ACTION_PATH=str(ACTION_YAML.parent),
+        RUNNER_OS="Linux",
+        RUNNER_ARCH="X64",
+    )
+    assert bad_ver_result.returncode != 0
+    assert "::error::" in bad_ver_result.stdout
+    assert not bad_ver_output.exists()
+
+    for label, bad_exe in (
+        ("empty", ""),
+        ("lf", "invalid/bad\nline"),
+        ("cr", "invalid/bad\rline"),
+    ):
+        bad_exe_dir = tmp_path / f"bad_exe_{label}"
+        bad_exe_dir.mkdir()
+        bad_exe_output = bad_exe_dir / "output"
+        executable(
+            bad_exe_dir,
+            "python3",
+            (
+                f'exec "{sys.executable}" -c '
+                '\'import os, sys; sys.executable = os.environ["FAKE_EXE"]; '
+                "exec(sys.stdin.read())'\n"
+            ),
+        )
+        bad_exe_result = run_step(
+            step,
+            tmp_path,
+            PATH=f"{bad_exe_dir}:{os.environ['PATH']}",
+            FAKE_EXE=bad_exe,
+            GITHUB_OUTPUT=str(bad_exe_output),
+            PYTHON_VERSION="system",
+            RUNNER_TEMP=str(tmp_path),
+            OFFLINE_INSTALL="false",
+            ACTION_PATH=str(ACTION_YAML.parent),
+            RUNNER_OS="Linux",
+            RUNNER_ARCH="X64",
+        )
+        assert bad_exe_result.returncode != 0
+        assert "::error::Invalid Python executable path" in bad_exe_result.stdout
+        assert not bad_exe_output.exists()
+
+
+def _fake_comment_venv(tmp_path, exit_code=99):
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    marker = tmp_path / "python_spawned"
+    executable(venv / "bin", "python", f'touch "{marker}"\nexit {exit_code}\n')
+    return venv, marker
+
+
+def _run_step_without_vars(step, tmp_path, drop_keys, **overrides):
+    env = {
+        **os.environ,
+        **{key: str(value) for key, value in step.get("env", {}).items()},
+        "HOME": str(tmp_path),
+        "RUNTIME_BUNDLE": "",
+        **overrides,
+    }
+    for key in drop_keys:
+        env.pop(key, None)
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", step["run"]],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "enabled,token",
+    [
+        (None, "tok"),
+        ("false", "tok"),
+        ("FALSE", "tok"),
+        ("", "tok"),
+        ("yes", "tok"),
+        ("true", ""),
+    ],
+)
+def test_post_pr_comment_short_circuits_in_bash_without_spawning_python(
+    tmp_path, enabled, token
+):
+    step = step_by_name(load_action(), "Post PR Comment")
+    venv, marker = _fake_comment_venv(tmp_path, exit_code=99)
+    output = tmp_path / "output"
+    overrides = {
+        "INSOMNIA_RUN_VENV": str(venv),
+        "ACTION_COMMENT_TOKEN": token,
+        "GITHUB_OUTPUT": str(output),
+    }
+    if enabled is None:
+        result = _run_step_without_vars(
+            step, tmp_path, ("ACTION_COMMENT_ENABLED",), **overrides
+        )
+    else:
+        result = run_step(step, tmp_path, ACTION_COMMENT_ENABLED=enabled, **overrides)
+
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+    assert output.read_text().splitlines() == [
+        "comment-status=skipped",
+        "comment-id=",
+    ]
+
+
+@pytest.mark.parametrize("output_path", [None, "", "missing_dir/output"])
+def test_post_pr_comment_skip_warns_without_failing_on_output_error(
+    tmp_path, output_path
+):
+    from insomnia_run.publication import COMMENT_WARNING
+
+    step = step_by_name(load_action(), "Post PR Comment")
+    venv, marker = _fake_comment_venv(tmp_path, exit_code=99)
+    if output_path is None:
+        result = _run_step_without_vars(
+            step,
+            tmp_path,
+            ("GITHUB_OUTPUT",),
+            INSOMNIA_RUN_VENV=str(venv),
+            ACTION_COMMENT_ENABLED="false",
+            ACTION_COMMENT_TOKEN="tok",
+        )
+    else:
+        target = str(tmp_path / output_path) if output_path else ""
+        result = run_step(
+            step,
+            tmp_path,
+            INSOMNIA_RUN_VENV=str(venv),
+            ACTION_COMMENT_ENABLED="false",
+            ACTION_COMMENT_TOKEN="tok",
+            GITHUB_OUTPUT=target,
+        )
+
+    assert result.returncode == 0
+    assert f"::warning::{COMMENT_WARNING}" in result.stdout
+    assert not marker.exists()
+
+
+def test_post_pr_comment_invokes_python_when_enabled_case_insensitive(tmp_path):
+    step = step_by_name(load_action(), "Post PR Comment")
+    venv, marker = _fake_comment_venv(tmp_path, exit_code=0)
+
+    result = run_step(
+        step,
+        tmp_path,
+        INSOMNIA_RUN_VENV=str(venv),
+        ACTION_COMMENT_ENABLED="TRUE",
+        ACTION_COMMENT_TOKEN="tok",
+    )
+
+    assert result.returncode == 0
+    assert marker.exists()
+
+
+def test_run_insomnia_step_isolates_github_and_download_tokens():
+    action = load_action()
+    steps = action["runs"]["steps"]
+    names = [step.get("name") for step in steps]
+    run_insomnia = step_by_name(action, "Run Insomnia")
+    env = run_insomnia.get("env", {})
+    run_body = run_insomnia.get("run", "").lower()
+    forbidden = (
+        "github-token",
+        "github_token",
+        "gh_token",
+        "github.token",
+        "github['token']",
+        "github-com-token",
+        "download-token",
+        "download_token",
+        "secrets.",
+        "action_comment_token",
+    )
+    for key, value in env.items():
+        combined = f"{key}={value}".lower()
+        for token in forbidden:
+            assert token not in combined
+    for token in forbidden:
+        assert token not in run_body
+    assert names.index("Run Insomnia") < names.index("Post PR Comment")
+    assert names.index("Upload report artifact") < names.index("Post PR Comment")
