@@ -214,7 +214,9 @@ def test_timeout_stops_descendant_processes(tmp_path, monkeypatch, capability_pr
         )
         executable.chmod(0o755)
         monkeypatch.setenv("PATH", str(tmp_path))
-    runner = InsoRunner()
+    runner = (
+        InsoRunner(capability_probe_timeout=1) if capability_probe else InsoRunner()
+    )
     try:
         if capability_probe:
             with pytest.raises(InsoConfigurationError, match="discovery timed out"):
@@ -242,3 +244,25 @@ def test_timeout_stops_descendant_processes(tmp_path, monkeypatch, capability_pr
                 os.kill(int(ready.read_text()), signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+@pytest.mark.parametrize(
+    "bad_timeout", [False, True, 0, -1, 3601, 10**400, 1.5, None, "1"]
+)
+def test_capability_probe_timeout_rejects_invalid_values(bad_timeout):
+    with pytest.raises(
+        InsoConfigurationError, match="timeout must be a positive integer"
+    ):
+        InsoRunner(capability_probe_timeout=bad_timeout)
+
+
+def test_capability_probe_timeout_defaults_to_15(monkeypatch):
+    seen_timeouts = []
+
+    def fake_run(cmd, timeout):
+        seen_timeouts.append(timeout)
+        return subprocess.CompletedProcess(cmd, 0, "  --output <path>\n", "")
+
+    monkeypatch.setattr(InsoRunner, "_run_command", staticmethod(fake_run))
+    assert InsoRunner()._supports_native_report() is True
+    assert seen_timeouts == [15]
