@@ -1,4 +1,3 @@
-import importlib.metadata
 import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -6,7 +5,7 @@ import threading
 import time
 import typer
 from typing import Optional
-from dataclasses import fields
+from dataclasses import dataclass, fields
 
 from .cli_options import CollectionCommand, ReportOptions, TestCommand
 
@@ -16,7 +15,7 @@ from .privacy import PROXY_ENV_VARS, Redactor, proxy_credentials
 from .publication import failure_annotations
 from .report_files import validate_destination, write_report_file
 from .runner import InsoConfigurationError, InsoRunner
-from .reporter import Reporter
+from .reporter import Reporter, _DEFAULT_GENERATE_MARKDOWN
 
 app = typer.Typer(
     name="insomnia-run",
@@ -29,6 +28,8 @@ _PROGRESS_INTERVAL_SECONDS = 15
 
 
 def _get_version() -> str:
+    import importlib.metadata
+
     try:
         return importlib.metadata.version("insomnia-run")
     except importlib.metadata.PackageNotFoundError:
@@ -143,7 +144,41 @@ def _report_redactor(
     return Redactor(values=secrets, env_vars=env_vars)
 
 
-def _finalize_report(
+@dataclass(frozen=True, slots=True)
+class _FinalizeResult:
+    exit_code: int
+    markdown_reusable: bool
+
+
+def _render_markdown_safely(
+    reporter: Reporter,
+    report: InsoRunReport,
+    *,
+    workflow_url: Optional[str],
+    include_raw_output: bool,
+) -> tuple[str, bool, bool]:
+    try:
+        if (
+            "generate_markdown" not in reporter.__dict__
+            and type(reporter).generate_markdown is _DEFAULT_GENERATE_MARKDOWN
+        ):
+            rendered = reporter._render_markdown(
+                report,
+                workflow_url=workflow_url,
+                include_raw_output=include_raw_output,
+            )
+            return rendered.text, rendered.truncated, False
+        markdown = reporter.generate_markdown(
+            report,
+            workflow_url=workflow_url,
+            include_raw_output=include_raw_output,
+        )
+        return markdown, True, False
+    except (OSError, ValueError):
+        return "Unable to generate Markdown report.", True, True
+
+
+def _finalize_report_result(
     report: InsoRunReport,
     *,
     workflow_url: Optional[str],
@@ -154,7 +189,7 @@ def _finalize_report(
     annotations: bool,
     emit_markdown: bool = True,
     trusted_workflow_url: bool = False,
-) -> None:
+) -> _FinalizeResult:
     reporter = Reporter()
     report = report.model_copy(update={"run_error": report.evidence_error})
     if not include_raw_output and not destinations.get("raw"):
@@ -168,18 +203,14 @@ def _finalize_report(
     _emit_machine_readable_output(
         report, output_format, include_raw_output=include_raw_output
     )
-    write_failed = False
     if workflow_url and not trusted_workflow_url:
         workflow_url = redactor.redact(workflow_url)
-    try:
-        markdown = reporter.generate_markdown(
-            report,
-            workflow_url=workflow_url,
-            include_raw_output=include_raw_output,
-        )
-    except (OSError, ValueError):
-        markdown = "Unable to generate Markdown report."
-        write_failed = True
+    markdown, truncated, write_failed = _render_markdown_safely(
+        reporter,
+        report,
+        workflow_url=workflow_url,
+        include_raw_output=include_raw_output,
+    )
     if emit_markdown:
         typer.echo(markdown, nl=False)
     serializers: dict[str, Callable[[], str]] = {
@@ -198,10 +229,38 @@ def _finalize_report(
     )
     if annotations:
         _emit_annotations(report, err=not bool(output_format))
-    if write_failed or files_failed:
-        raise typer.Exit(code=2)
-    if report.exit_code:
-        raise typer.Exit(code=report.exit_code)
+    exit_code = 2 if (write_failed or files_failed) else report.exit_code
+    return _FinalizeResult(
+        exit_code=exit_code,
+        markdown_reusable=not write_failed and not files_failed and not truncated,
+    )
+
+
+def _finalize_report(
+    report: InsoRunReport,
+    *,
+    workflow_url: Optional[str],
+    include_raw_output: bool,
+    output_format: Optional[str],
+    destinations: dict[str, Optional[str]],
+    redactor: Redactor,
+    annotations: bool,
+    emit_markdown: bool = True,
+    trusted_workflow_url: bool = False,
+) -> None:
+    result = _finalize_report_result(
+        report,
+        workflow_url=workflow_url,
+        include_raw_output=include_raw_output,
+        output_format=output_format,
+        destinations=destinations,
+        redactor=redactor,
+        annotations=annotations,
+        emit_markdown=emit_markdown,
+        trusted_workflow_url=trusted_workflow_url,
+    )
+    if result.exit_code:
+        raise typer.Exit(code=result.exit_code)
 
 
 def _write_report_files(
