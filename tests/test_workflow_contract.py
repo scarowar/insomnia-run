@@ -717,8 +717,12 @@ def test_ci_and_docs_workflows_build_docs_strictly():
 
 
 def _extract_shell_assignment(script: str, name: str) -> str:
-    matches = re.findall(rf'^{name}="([^"]+)"$', script, re.MULTILINE)
-    assert len(matches) == 1, f"Expected one {name} assignment, found {len(matches)}"
+    all_assignments = re.findall(rf"^\s*{name}=", script, re.MULTILINE)
+    assert len(all_assignments) == 1, (
+        f"Expected one {name} assignment, found {len(all_assignments)}"
+    )
+    matches = re.findall(rf'^\s*{name}="([^"]+)"$', script, re.MULTILINE)
+    assert len(matches) == 1, f"Expected double-quoted {name} assignment"
     return matches[0]
 
 
@@ -761,17 +765,19 @@ def test_security_workflow_uses_verified_prebuilt_scanners():
     steps = workflow["jobs"]["deterministic-security"]["steps"]
     linters = next(step for step in steps if step.get("id") == "linters")
     script = linters["run"]
+    script_lines = [line.strip() for line in script.splitlines()]
     gitleaks_args = _pre_commit_gitleaks_ci_args()
 
     assert "pre-commit run" not in script
     assert "GITHUB_PATH" not in script
     assert "GITHUB_ENV" not in script
     assert "set -euo pipefail" in script
+    assert script_lines.count("trap 'rm -rf \"$tool_dir\"' EXIT") == 1
     assert 'mktemp -d "${RUNNER_TEMP}/' in script
     _assert_verified_tool_download(script, "gitleaks")
     _assert_verified_tool_download(script, "actionlint")
-    assert f'"${{tool_dir}}/gitleaks" {gitleaks_args}' in script
-    assert '"${tool_dir}/actionlint"' in script
+    assert script_lines.count(f'"${{tool_dir}}/gitleaks" {gitleaks_args}') == 1
+    assert script_lines.count('"${tool_dir}/actionlint"') == 1
     assert (
         'INSOMNIA_RUN_GITLEAKS_BINARY="${tool_dir}/gitleaks" '
         "uv run --frozen --no-sync --no-build pytest -q -rs tests/test_secret_scanning.py"
@@ -810,6 +816,7 @@ def test_release_validation_uses_verified_prebuilt_gitleaks():
     steps = release["jobs"]["validate"]["steps"]
     install = next(step for step in steps if step.get("id") == "install_tools")
     script = install["run"]
+    script_lines = [line.strip() for line in script.splitlines()]
     gitleaks_args = _pre_commit_gitleaks_ci_args()
 
     assert "pre-commit run" not in script
@@ -818,7 +825,7 @@ def test_release_validation_uses_verified_prebuilt_gitleaks():
     assert "set -euo pipefail" in script
     assert 'mktemp -d "${RUNNER_TEMP}/' in script
     _assert_verified_tool_download(script, "gitleaks")
-    assert f'"${{tool_dir}}/gitleaks" {gitleaks_args}' in script
+    assert script_lines.count(f'"${{tool_dir}}/gitleaks" {gitleaks_args}') == 1
     assert (
         'printf \'gitleaks=%s\\n\' "${tool_dir}/gitleaks" >> "$GITHUB_OUTPUT"' in script
     )

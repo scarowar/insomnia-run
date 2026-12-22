@@ -122,13 +122,15 @@ def secret_repository(tmp_path):
 def ci_scanner_args():
     expected_args = _gitleaks_ci_entry_args()
     workflow = yaml.safe_load((ROOT / ".github/workflows/security.yml").read_text())
+    matches = []
     for step in workflow["jobs"]["deterministic-security"]["steps"]:
         for line in step.get("run", "").splitlines():
             args = shlex.split(line)
             if args and "=" not in args[0] and args[0].endswith("/gitleaks"):
-                assert args[1:] == expected_args
-                return args[1:]
-    pytest.fail("The security workflow must invoke the configured secret scanner")
+                matches.append(args[1:])
+    assert len(matches) == 1, f"Expected one gitleaks call, found {len(matches)}"
+    assert matches[0] == expected_args
+    return matches[0]
 
 
 def write_synthetic_key(path):
