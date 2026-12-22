@@ -222,6 +222,24 @@ def _artifact_options_valid(env: dict[str, str]) -> bool:
     return True
 
 
+def _read_raw_markdown(markdown_file: Path) -> str:
+    if not markdown_file.is_file():
+        return ""
+    with markdown_file.open(encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def _required_report_files(
+    env: dict[str, str], report_dir: Path, markdown_file: Path
+) -> list[Path]:
+    required_files = [markdown_file]
+    if env.get("JUNIT_REPORT", "true").lower() == "true":
+        required_files.append(report_dir / _JUNIT_REPORT)
+    if env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true":
+        required_files.append(report_dir / _RAW_REPORT)
+    return required_files
+
+
 def _read_action_report(
     env: dict[str, str], report_dir: Path, code: int
 ) -> tuple[InsoRunReport | None, str, str, int]:
@@ -235,19 +253,13 @@ def _read_action_report(
         except (ValueError, OSError):
             code = 2
     else:
-        code = code if code >= 2 else 2
-    if markdown_file.is_file():
-        with markdown_file.open(encoding="utf-8", newline="") as handle:
-            markdown = handle.read()
-    else:
-        markdown = ""
-    required_files = [markdown_file]
-    if env.get("JUNIT_REPORT", "true").lower() == "true":
-        required_files.append(report_dir / _JUNIT_REPORT)
-    if env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true":
-        required_files.append(report_dir / _RAW_REPORT)
-    if any(not path.is_file() for path in required_files):
-        code = code if code >= 2 else 2
+        code = max(code, 2)
+    markdown = _read_raw_markdown(markdown_file)
+    if any(
+        not path.is_file()
+        for path in _required_report_files(env, report_dir, markdown_file)
+    ):
+        code = max(code, 2)
     if report is not None and code in {0, 1} and report.exit_code != code:
         code = 2
     if report is None:
@@ -379,19 +391,30 @@ def _configuration_diagnostics(error: ValidationError) -> str:
     return "\n".join(messages)
 
 
-def run_action(env: dict[str, str]) -> int:
-    if env.get("GITHUB_ACTIONS", "").lower() == "true":
-        from .privacy import PROXY_ENV_VARS, Redactor, mask_commands, proxy_credentials
+def _emit_workflow_masks(env: dict[str, str]) -> None:
+    if env.get("GITHUB_ACTIONS", "").lower() != "true":
+        return
+    from .privacy import PROXY_ENV_VARS, Redactor, mask_commands, proxy_credentials
 
-        secrets_to_mask = Redactor(
-            values=[
-                *env.get("REDACT_VALUES", "").splitlines(),
-                *proxy_credentials(env.get(name) for name in PROXY_ENV_VARS),
-            ],
-            env_vars=env.get("ENV_VAR", "").splitlines(),
-        ).values
-        for command in mask_commands(secrets_to_mask):
-            print(command, flush=True)
+    secrets_to_mask = Redactor(
+        values=[
+            *env.get("REDACT_VALUES", "").splitlines(),
+            *proxy_credentials(env.get(name) for name in PROXY_ENV_VARS),
+        ],
+        env_vars=env.get("ENV_VAR", "").splitlines(),
+    ).values
+    for command in mask_commands(secrets_to_mask):
+        print(command, flush=True)
+
+
+def _unpack_run_result(run_result: "_FinalizeResult | int") -> tuple[int, bool]:
+    if isinstance(run_result, int):
+        return run_result, False
+    return run_result.exit_code, run_result.markdown_reusable
+
+
+def run_action(env: dict[str, str]) -> int:
+    _emit_workflow_masks(env)
     try:
         _validate_inputs(env)
         if not env.get("RUNNER_TEMP"):
@@ -432,13 +455,7 @@ def run_action(env: dict[str, str]) -> int:
         shutil.rmtree(report_dir)
         print(f"::error::{error}")
         return 2
-    run_result = _run_reports(env, report_dir, options)
-    if isinstance(run_result, int):
-        code = run_result
-        markdown_reusable = False
-    else:
-        code = run_result.exit_code
-        markdown_reusable = run_result.markdown_reusable
+    code, markdown_reusable = _unpack_run_result(_run_reports(env, report_dir, options))
     report, payload, markdown, code = _read_action_report(env, report_dir, code)
     json_value, omitted = convenience_json(
         payload if report else "",

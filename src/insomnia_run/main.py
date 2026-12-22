@@ -150,6 +150,34 @@ class _FinalizeResult:
     markdown_reusable: bool
 
 
+def _render_markdown_safely(
+    reporter: Reporter,
+    report: InsoRunReport,
+    *,
+    workflow_url: Optional[str],
+    include_raw_output: bool,
+) -> tuple[str, bool, bool]:
+    try:
+        if (
+            "generate_markdown" not in reporter.__dict__
+            and type(reporter).generate_markdown is _DEFAULT_GENERATE_MARKDOWN
+        ):
+            rendered = reporter._render_markdown(
+                report,
+                workflow_url=workflow_url,
+                include_raw_output=include_raw_output,
+            )
+            return rendered.text, rendered.truncated, False
+        markdown = reporter.generate_markdown(
+            report,
+            workflow_url=workflow_url,
+            include_raw_output=include_raw_output,
+        )
+        return markdown, True, False
+    except (OSError, ValueError):
+        return "Unable to generate Markdown report.", True, True
+
+
 def _finalize_report_result(
     report: InsoRunReport,
     *,
@@ -175,31 +203,14 @@ def _finalize_report_result(
     _emit_machine_readable_output(
         report, output_format, include_raw_output=include_raw_output
     )
-    write_failed = False
     if workflow_url and not trusted_workflow_url:
         workflow_url = redactor.redact(workflow_url)
-    try:
-        if (
-            "generate_markdown" not in reporter.__dict__
-            and type(reporter).generate_markdown is _DEFAULT_GENERATE_MARKDOWN
-        ):
-            rendered = reporter._render_markdown(
-                report,
-                workflow_url=workflow_url,
-                include_raw_output=include_raw_output,
-            )
-            markdown, truncated = rendered.text, rendered.truncated
-        else:
-            markdown = reporter.generate_markdown(
-                report,
-                workflow_url=workflow_url,
-                include_raw_output=include_raw_output,
-            )
-            truncated = True
-    except (OSError, ValueError):
-        markdown = "Unable to generate Markdown report."
-        truncated = True
-        write_failed = True
+    markdown, truncated, write_failed = _render_markdown_safely(
+        reporter,
+        report,
+        workflow_url=workflow_url,
+        include_raw_output=include_raw_output,
+    )
     if emit_markdown:
         typer.echo(markdown, nl=False)
     serializers: dict[str, Callable[[], str]] = {
