@@ -59,6 +59,26 @@ def _pre_commit_gitleaks_repo_dir(scanner: dict) -> Path | None:
     return Path(row[0]) if row else None
 
 
+_PINNED_GITLEAKS_HOOK_ARGS = {
+    "v8.30.0": ["git", "--pre-commit", "--redact", "--staged", "--verbose"],
+}
+
+
+def _upstream_gitleaks_hook_args(scanner: dict) -> list[str] | None:
+    repo_dir = _pre_commit_gitleaks_repo_dir(scanner)
+    if repo_dir is None:
+        return None
+    manifest = repo_dir / ".pre-commit-hooks.yaml"
+    if not manifest.is_file():
+        return None
+    hooks = yaml.safe_load(manifest.read_text())
+    upstream = next((item for item in hooks if item.get("id") == "gitleaks"), None)
+    assert upstream is not None, f"No gitleaks hook in {manifest}"
+    command, *args = [*shlex.split(upstream["entry"]), *upstream.get("args", [])]
+    assert command == "gitleaks", f"Unexpected gitleaks hook command: {command}"
+    return args
+
+
 def _gitleaks_local_entry_args() -> list[str]:
     scanner = _gitleaks_pre_commit_repo()
     local_hooks = [
@@ -70,16 +90,14 @@ def _gitleaks_local_entry_args() -> list[str]:
     hook = local_hooks[0]
     for override in ("entry", "args", "pass_filenames", "stages"):
         assert override not in hook, f"Unexpected local gitleaks override: {override}"
-    repo_dir = _pre_commit_gitleaks_repo_dir(scanner)
-    if repo_dir is not None:
-        manifest = repo_dir / ".pre-commit-hooks.yaml"
-        if manifest.is_file():
-            hooks = yaml.safe_load(manifest.read_text())
-            upstream = next(item for item in hooks if item.get("id") == "gitleaks")
-            entry_args = shlex.split(upstream["entry"])
-            assert entry_args[0] == "gitleaks"
-            return entry_args[1:]
-    return ["git", "--pre-commit", "--redact", "--staged", "--verbose"]
+    pinned = _PINNED_GITLEAKS_HOOK_ARGS.get(scanner["rev"])
+    assert pinned is not None, (
+        f"Record upstream gitleaks hook args for {scanner['rev']}"
+    )
+    upstream = _upstream_gitleaks_hook_args(scanner)
+    if upstream is not None:
+        assert upstream == pinned, f"Upstream gitleaks hook args changed: {upstream}"
+    return pinned
 
 
 def _find_gitleaks_binary() -> Path:
@@ -295,50 +313,74 @@ def test_configured_gitleaks_binary_accepts_executable_file(tmp_path):
     assert _resolve_configured_gitleaks_binary(str(binary)) == binary.resolve()
 
 
-def test_local_gitleaks_entry_args_reads_upstream_manifest_when_available(
+def _write_hook_manifest(tmp_path, hooks):
+    (tmp_path / ".pre-commit-hooks.yaml").write_text(yaml.safe_dump(hooks))
+
+
+def test_local_gitleaks_entry_args_match_pinned_record_and_manifest(
     tmp_path, monkeypatch
 ):
-    manifest = tmp_path / ".pre-commit-hooks.yaml"
-    manifest.write_text(
-        yaml.safe_dump(
-            [
-                {
-                    "id": "gitleaks",
-                    "entry": "gitleaks git --pre-commit --redact --staged --no-banner",
-                }
-            ]
-        )
+    pinned = ["git", "--pre-commit", "--redact", "--staged", "--verbose"]
+    monkeypatch.setitem(
+        globals(), "_pre_commit_gitleaks_repo_dir", lambda _scanner: None
     )
+    assert _gitleaks_local_entry_args() == pinned
+
     monkeypatch.setitem(
         globals(), "_pre_commit_gitleaks_repo_dir", lambda _scanner: tmp_path
     )
-    assert _gitleaks_local_entry_args() == [
-        "git",
-        "--pre-commit",
-        "--redact",
-        "--staged",
-        "--no-banner",
-    ]
+    _write_hook_manifest(
+        tmp_path,
+        [
+            {
+                "id": "gitleaks",
+                "entry": "gitleaks git --pre-commit --redact --staged",
+                "args": ["--verbose"],
+            }
+        ],
+    )
+    assert _gitleaks_local_entry_args() == pinned
+
+    _write_hook_manifest(
+        tmp_path,
+        [{"id": "gitleaks", "entry": "gitleaks git --pre-commit --no-banner"}],
+    )
+    with pytest.raises(AssertionError, match="Upstream gitleaks hook args changed"):
+        _gitleaks_local_entry_args()
+
+    _write_hook_manifest(
+        tmp_path,
+        [{"id": "gitleaks", "entry": f"zricethezav/gitleaks {' '.join(pinned)}"}],
+    )
+    with pytest.raises(AssertionError, match="Unexpected gitleaks hook command"):
+        _gitleaks_local_entry_args()
+
+    _write_hook_manifest(tmp_path, [{"id": "gitleaks-docker", "entry": "x"}])
+    with pytest.raises(AssertionError, match="No gitleaks hook in"):
+        _gitleaks_local_entry_args()
+
+
+def test_local_gitleaks_entry_args_reject_unrecorded_rev_and_overrides(monkeypatch):
+    def scanner(rev, hooks):
+        return lambda: {
+            "repo": "https://github.com/gitleaks/gitleaks",
+            "rev": rev,
+            "hooks": hooks,
+        }
 
     monkeypatch.setitem(
         globals(), "_pre_commit_gitleaks_repo_dir", lambda _scanner: None
     )
-    assert _gitleaks_local_entry_args() == [
-        "git",
-        "--pre-commit",
-        "--redact",
-        "--staged",
-        "--verbose",
-    ]
+    monkeypatch.setitem(
+        globals(), "_gitleaks_pre_commit_repo", scanner("v9.0.0", [{"id": "gitleaks"}])
+    )
+    with pytest.raises(AssertionError, match="Record upstream gitleaks hook args"):
+        _gitleaks_local_entry_args()
 
     monkeypatch.setitem(
         globals(),
         "_gitleaks_pre_commit_repo",
-        lambda: {
-            "repo": "https://github.com/gitleaks/gitleaks",
-            "rev": "v8.30.0",
-            "hooks": [{"id": "gitleaks", "entry": "gitleaks dir"}],
-        },
+        scanner("v8.30.0", [{"id": "gitleaks", "entry": "gitleaks dir"}]),
     )
     with pytest.raises(
         AssertionError, match="Unexpected local gitleaks override: entry"
