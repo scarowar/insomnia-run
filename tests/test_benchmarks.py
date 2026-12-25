@@ -1,0 +1,1180 @@
+import ast
+import importlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_benchmark_module(name: str) -> Any:
+    path = ROOT / "benchmarks" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"benchmarks.{name}", path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+run_bench = _load_benchmark_module("run_bench")
+collect_ci_telemetry = _load_benchmark_module("collect_ci_telemetry")
+
+
+def _imported_top_level_modules(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            names.add(node.module.split(".", 1)[0])
+    return names
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        ROOT / "benchmarks" / "run_bench.py",
+        ROOT / "benchmarks" / "collect_ci_telemetry.py",
+    ],
+)
+def test_benchmark_scripts_use_only_stdlib_imports(script: Path) -> None:
+    allowed = sys.stdlib_module_names | {"benchmarks", "insomnia_run"}
+    found = _imported_top_level_modules(script)
+    assert found <= allowed, f"Unexpected non-stdlib imports: {sorted(found - allowed)}"
+
+
+def test_summarize_samples_computes_median_iqr_and_range() -> None:
+    summary = run_bench.summarize_samples([10.0, 2.0, 4.0, 6.0, 8.0])
+    assert summary.n == 5
+    assert summary.median == 6.0
+    assert summary.min == 2.0
+    assert summary.max == 10.0
+    assert summary.iqr == pytest.approx(4.0)
+
+
+def test_compare_ab_verdicts_and_markdown_table() -> None:
+    base = run_bench.summarize_samples([100.0, 102.0, 98.0, 101.0, 99.0])
+    faster = run_bench.summarize_samples([70.0, 72.0, 68.0, 71.0, 69.0])
+    slower = run_bench.summarize_samples([130.0, 132.0, 128.0, 131.0, 129.0])
+    noisy = run_bench.summarize_samples([99.5, 101.5, 98.5, 100.5, 99.0])
+    small = run_bench.summarize_samples([70.0, 71.0, 69.0])
+
+    res_faster = run_bench.compare_ab(base, faster, errors_a=0, errors_b=0)
+    assert res_faster.verdict == "faster"
+    assert res_faster.delta_pct == pytest.approx(-30.0)
+
+    res_slower = run_bench.compare_ab(base, slower, errors_a=0, errors_b=0)
+    assert res_slower.verdict == "slower"
+    assert res_slower.delta_pct == pytest.approx(30.0)
+
+    res_noisy = run_bench.compare_ab(base, noisy, errors_a=0, errors_b=0)
+    assert res_noisy.verdict == "no measurable difference"
+
+    assert (
+        run_bench.compare_ab(base, small, errors_a=0, errors_b=0).verdict
+        == "inconclusive"
+    )
+    assert (
+        run_bench.compare_ab(base, faster, errors_a=0, errors_b=1).verdict
+        == "inconclusive"
+    )
+
+    table = run_bench.format_markdown_table(
+        [run_bench.TableRow("cli_help", base, faster, 0, 0, res_faster, "importtime")]
+    )
+    assert "Errors (A/B)" in table
+    assert "0 / 0" in table
+    assert "faster" in table
+
+
+def test_parse_pytest_summary_preserves_counts_skipped_only_and_durations() -> None:
+    output = "\n".join(
+        [
+            "=== slowest 3 durations ===",
+            "15.01s call     tests/test_runtime_boundaries.py::test_timeout[True]",
+            "13.03s call     tests/test_release_tools.py::test_sbom[changed]",
+            "0.50s setup     tests/test_cli.py::test_help",
+            "=== 1833 passed, 33 skipped, 2 warnings in 145.55s ===",
+            "RuntimeError: error in cleanup",
+        ]
+    )
+    parsed = run_bench.parse_pytest_summary(output)
+    assert parsed["passed"] == 1833
+    assert parsed["skipped"] == 33
+    assert parsed["failed"] == 0
+    assert parsed["errors"] == 0
+    assert len(parsed["durations"]) == 3
+
+    skipped_only = run_bench.parse_pytest_summary("33 skipped in 0.12s")
+    assert skipped_only["skipped"] == 33
+
+
+def test_run_bench_cli_rejects_invalid_inputs() -> None:
+    with pytest.raises(SystemExit):
+        run_bench.main(["--suite", "nonexistent"])
+    with pytest.raises(SystemExit):
+        run_bench.main(["--suite", "a1", "--runs", "0"])
+    with pytest.raises(SystemExit):
+        run_bench.main(["--suite", "a2", "--a2-size-mb", "0"])
+
+
+def test_run_diagnostics_raises_on_nonzero_exit(tmp_path: Path) -> None:
+    fake_py = tmp_path / "fail_py"
+    fake_py.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    with pytest.raises(RuntimeError, match="importtime diagnostic failed"):
+        run_bench.run_diagnostics(python_bin=str(fake_py), repo_root=tmp_path)
+
+
+def test_run_a1_startup_passes_cleanly() -> None:
+    result = run_bench.run_a1_startup(python_bin=sys.executable, runs=1, repo_root=ROOT)
+    assert result["benchmarks"]["python_noop"]["errors"] == 0
+    assert result["benchmarks"]["python_noop"]["samples_ms"][0] > 0
+    assert result["benchmarks"]["cli_help"]["errors"] == 0
+
+
+@pytest.mark.parametrize("fmt", ["tar.xz", "zip"])
+def test_run_a2_archive_extraction_verifies_binary_and_detects_tamper(
+    tmp_path: Path, fmt: str
+) -> None:
+    result = run_bench.run_a2_archive(
+        python_bin=sys.executable,
+        repo_root=ROOT,
+        size_mb=2,
+        runs=1,
+        formats=(fmt,),
+        work_dir=tmp_path,
+    )
+    for scenario in ("cache_miss", "cache_hit"):
+        key = f"a2_{fmt}_{scenario}"
+        assert result["benchmarks"][key]["errors"] == 0
+        assert result["benchmarks"][key]["samples_ms"][0] > 0
+        assert result["benchmarks"][key]["verified_sha256_ok"] is True
+        assert result["benchmarks"][key]["archive_bytes"] > 700_000
+
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    fixture, digest, payload_digest = run_bench.create_synthetic_inso_archive(
+        bad_dir, fmt=fmt, size_mb=1
+    )
+    tampered_error = run_bench.run_single_a2_extract(
+        python_bin=sys.executable,
+        repo_root=ROOT,
+        asset=fixture.name,
+        archive_path=fixture,
+        expected_sha256="0" * 64,
+        cache_dir=bad_dir / "cache",
+        install_dir=bad_dir / "bin",
+        expected_payload_sha256=payload_digest,
+    )
+    assert tampered_error["ok"] is False
+
+
+def test_run_a3_report_small_validates_roundtrip_and_bounds() -> None:
+    result = run_bench.run_a3_reports(repo_root=ROOT, runs=1, tiers=("small",))
+    small = result["tiers"]["small"]
+    assert small["errors"] == 0
+    assert small["comment_bytes"] <= 60_000
+    assert small["summary_bytes"] <= 1_048_576
+    assert small["junit_counts"]["tests"] == 30
+    assert small["junit_counts"]["failures"] == 2
+    assert small["junit_counts"]["errors"] == 0
+    assert small["junit_counts"]["skipped"] == 0
+
+
+@pytest.mark.parametrize("repo", ["scarowar/insomnia-run", "org-name/repo.name_1"])
+def test_validate_repo_slug_accepts_valid(repo: str) -> None:
+    assert collect_ci_telemetry.validate_repo_slug(repo) == repo
+
+
+@pytest.mark.parametrize(
+    "repo",
+    ["../evil/repo", "owner/repo/extra", "owner/repo;rm", "owner only", ""],
+)
+def test_validate_repo_slug_rejects_invalid(repo: str) -> None:
+    with pytest.raises(ValueError):
+        collect_ci_telemetry.validate_repo_slug(repo)
+
+
+def test_validate_branch_and_workflow_names() -> None:
+    assert collect_ci_telemetry.validate_workflow_name("ci.yml") == "ci.yml"
+    with pytest.raises(ValueError):
+        collect_ci_telemetry.validate_workflow_name("../ci.yml")
+    assert collect_ci_telemetry.validate_branch_name("release/1.0") == "release/1.0"
+    with pytest.raises(ValueError):
+        collect_ci_telemetry.validate_branch_name("")
+    with pytest.raises(ValueError):
+        collect_ci_telemetry.validate_branch_name("main\r\nX-Inject: 1")
+
+
+def test_resolve_api_endpoint_supports_cloud_ghe_ghes_and_rejects_hostile() -> None:
+    assert collect_ci_telemetry.resolve_api_endpoint("https://github.com", None) == (
+        "api.github.com",
+        "",
+    )
+    assert collect_ci_telemetry.resolve_api_endpoint("https://acme.ghe.com", None) == (
+        "api.acme.ghe.com",
+        "",
+    )
+    assert collect_ci_telemetry.resolve_api_endpoint(
+        "https://ghe.internal.corp", None
+    ) == ("ghe.internal.corp", "/api/v3")
+    assert collect_ci_telemetry.resolve_api_endpoint(
+        "https://ghe.internal.corp", "https://api.custom.ghe.com"
+    ) == ("api.custom.ghe.com", "")
+
+    bad_inputs = [
+        ("http://github.com", None),
+        ("https://user:pass@ghe.internal.corp", None),
+        ("https://user@api.github.com", None),
+        ("https://api.acme.ghe.com", None),
+        ("https://github.com:8443", None),
+        ("https://acme.ghe.com:8443", None),
+        ("https://ghe.internal/subpath", None),
+        ("https://ghe.internal?foo=bar", None),
+        ("https://ghe.internal\r\nX-Evil: 1", None),
+        (None, "https://api.github.com//evil.com"),
+        (None, "https://api.github.com/v3?a=1#b"),
+    ]
+    for server_url, api_url in bad_inputs:
+        with pytest.raises(ValueError):
+            collect_ci_telemetry.resolve_api_endpoint(server_url, api_url)
+
+
+def test_compute_job_metrics_self_hosted_and_summarize_runs() -> None:
+    run_meta = {"id": 100, "run_number": 7, "head_sha": "8732e328f07aa6b47d"}
+    linux_job = {
+        "name": "Lint",
+        "conclusion": "success",
+        "runner_name": "r1",
+        "labels": ["ubuntu-latest"],
+        "created_at": "2026-12-21T10:00:00Z",
+        "started_at": "2026-12-21T10:00:05Z",
+        "completed_at": "2026-12-21T10:00:26Z",
+        "steps": [
+            {
+                "name": "Run lint",
+                "conclusion": "success",
+                "started_at": "2026-12-21T10:00:10Z",
+                "completed_at": "2026-12-21T10:00:15Z",
+            }
+        ],
+    }
+    mac_job = {
+        "name": "E2E (macos-26)",
+        "conclusion": "success",
+        "runner_name": "m1",
+        "labels": ["macos-26"],
+        "created_at": "2026-12-21T10:00:00Z",
+        "started_at": "2026-12-21T10:00:02Z",
+        "completed_at": "2026-12-21T10:01:35Z",
+        "steps": [],
+    }
+    self_hosted_mac = {**mac_job, "labels": ["self-hosted", "macos-26"]}
+    linux_rec = collect_ci_telemetry.compute_job_metrics(run_meta, linux_job)
+    mac_rec = collect_ci_telemetry.compute_job_metrics(run_meta, mac_job)
+    sh_rec = collect_ci_telemetry.compute_job_metrics(run_meta, self_hosted_mac)
+
+    assert linux_rec["queue_s"] == 5.0
+    assert linux_rec["exec_s"] == 21.0
+    assert linux_rec["billed_min_norm"] == 1
+    assert mac_rec["billed_min_norm"] == 20
+    assert sh_rec["billed_min_norm"] == 2
+
+    summary = collect_ci_telemetry.summarize_runs(
+        [linux_rec, mac_rec], failed_runs=1, failed_jobs=2, incomplete_jobs=1
+    )
+    assert summary["total_job_seconds"] == 114.0
+    assert summary["failed_runs"] == 1
+    assert summary["failed_jobs"] == 2
+    assert summary["incomplete_jobs"] == 1
+
+
+class _FakeResponse:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self._body = body
+        self.closed = False
+
+    def read(self, amt: int | None = None) -> bytes:
+        if amt is None:
+            return self._body
+        return self._body[:amt]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeConnection:
+    def __init__(self, response: _FakeResponse) -> None:
+        self._response = response
+        self.requests: list[tuple[str, str, dict[str, str]]] = []
+        self.closed = False
+
+    def request(
+        self, method: str, path: str, headers: dict[str, str] | None = None
+    ) -> None:
+        self.requests.append((method, path, dict(headers or {})))
+
+    def getresponse(self) -> _FakeResponse:
+        return self._response
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_api_get_json_security_and_non_object_rejection() -> None:
+    resp_302 = _FakeResponse(302, b"")
+    conn_302 = _FakeConnection(resp_302)
+    with pytest.raises(RuntimeError, match="redirect"):
+        collect_ci_telemetry.api_get_json(
+            "api.github.com",
+            "/repos/scarowar/insomnia-run/actions/runs",
+            token="tok",
+            connection_factory=lambda _host, **_: conn_302,
+        )
+    assert conn_302.closed is True
+    assert resp_302.closed is True
+
+    resp_list = _FakeResponse(200, b"[1, 2, 3]")
+    conn_list = _FakeConnection(resp_list)
+    with pytest.raises(RuntimeError, match="JSON object"):
+        collect_ci_telemetry.api_get_json(
+            "api.github.com",
+            "/repos/scarowar/insomnia-run/actions/runs",
+            connection_factory=lambda _host, **_: conn_list,
+        )
+
+    payload: dict[str, Any] = {"workflow_runs": []}
+    resp_ok = _FakeResponse(200, json.dumps(payload).encode("utf-8"))
+    conn_ok = _FakeConnection(resp_ok)
+    data = collect_ci_telemetry.api_get_json(
+        "api.github.com",
+        "/repos/scarowar/insomnia-run/actions/runs",
+        token="secret-token",
+        connection_factory=lambda _host, **_: conn_ok,
+    )
+    assert data == payload
+    assert conn_ok.requests[0][2]["Authorization"] == "Bearer secret-token"
+
+
+def test_collect_workflow_url_encodes_branch_and_paginates_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_paths: list[str] = []
+
+    def fake_get(_host: str, path: str, *, token: str = "") -> dict[str, Any]:
+        seen_paths.append(path)
+        if "/workflows/" in path:
+            return {
+                "workflow_runs": [{"id": 99, "conclusion": "success", "head_sha": None}]
+            }
+        if "&page=1" in path:
+            return {
+                "total_count": 2,
+                "jobs": [
+                    {
+                        "name": "J1",
+                        "conclusion": "success",
+                        "labels": ["ubuntu-latest"],
+                        "created_at": "2026-12-21T10:00:00Z",
+                        "started_at": "2026-12-21T10:00:01Z",
+                        "completed_at": "2026-12-21T10:00:05Z",
+                    }
+                ],
+            }
+        return {
+            "total_count": 2,
+            "jobs": [
+                {
+                    "name": "J2",
+                    "conclusion": "neutral",
+                    "labels": ["ubuntu-latest"],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_get)
+    data = collect_ci_telemetry.collect_workflow(
+        repo="scarowar/insomnia-run",
+        workflow="ci.yml",
+        branch="main&per_page=100#frag",
+        limit=5,
+        run_id=None,
+        host="api.github.com",
+        base_path="",
+        token="",
+    )
+    assert (
+        "branch=main%26per_page%3D100%23frag&status=completed&per_page=5"
+        in seen_paths[0]
+    )
+    assert len(data["jobs"]) == 1
+    assert data["jobs"][0]["head_sha"] == ""
+    assert data["summary"]["failed_runs"] == 0
+    assert data["summary"]["failed_jobs"] == 0
+    assert any("page=2" in p for p in seen_paths)
+
+
+def test_collect_ci_telemetry_rejects_token_cli_flag() -> None:
+    parser = collect_ci_telemetry.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["--repo", "scarowar/insomnia-run", "--workflow", "ci.yml", "--token", "x"]
+        )
+
+
+def test_api_get_json_rejects_invalid_token_without_exposing_it() -> None:
+    secret = "ghp_supersecret123\n"
+    with pytest.raises(ValueError, match="Invalid token header characters.") as exc:
+        collect_ci_telemetry.api_get_json(
+            "api.github.com",
+            "/repos/scarowar/insomnia-run/actions/runs",
+            token=secret,
+        )
+    assert "ghp_supersecret123" not in str(exc.value)
+
+
+def test_fetch_run_jobs_raises_when_truncated(monkeypatch: pytest.MonkeyPatch) -> None:
+    def always_one(_host: str, _path: str, *, token: str = "") -> dict[str, Any]:
+        return {"total_count": 2000, "jobs": [{"id": 1}]}
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", always_one)
+    with pytest.raises(RuntimeError, match="truncated"):
+        collect_ci_telemetry._fetch_run_jobs(
+            "api.github.com", "", "scarowar/insomnia-run", 10, ""
+        )
+
+
+def test_collect_workflow_rejects_unfinished_or_mismatched_run_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_in_progress(_host: str, _path: str, *, token: str = "") -> dict[str, Any]:
+        return {"id": 42, "status": "in_progress", "conclusion": None}
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_in_progress)
+    with pytest.raises(ValueError, match="not completed"):
+        collect_ci_telemetry.collect_workflow(
+            repo="scarowar/insomnia-run",
+            workflow="ci.yml",
+            branch="main",
+            limit=5,
+            run_id=42,
+            host="api.github.com",
+            base_path="",
+            token="",
+        )
+
+    def fake_wrong_wf(_host: str, _path: str, *, token: str = "") -> dict[str, Any]:
+        return {
+            "id": 42,
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/release.yml",
+        }
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_wrong_wf)
+    with pytest.raises(ValueError, match="release.yml"):
+        collect_ci_telemetry.collect_workflow(
+            repo="scarowar/insomnia-run",
+            workflow="ci.yml",
+            branch="main",
+            limit=5,
+            run_id=42,
+            host="api.github.com",
+            base_path="",
+            token="",
+        )
+
+
+def test_a1_commands_disable_bytecode_with_ib_flag() -> None:
+    for _name, cmd, _need_out in run_bench._a1_commands(sys.executable, ROOT):
+        assert "-IB" in cmd
+
+
+def test_run_a4_clears_stale_parsed_and_separates_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    class _Done:
+        returncode = 0
+        stdout = "=== 2 passed in 0.10s ==="
+        stderr = ""
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> _Done:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _Done()
+        raise OSError("boom")
+
+    monkeypatch.setattr(run_bench.subprocess, "run", fake_run)
+    result = run_bench.run_a4_pytest(python_bin=sys.executable, repo_root=ROOT, runs=2)
+    assert len(result["samples_s"]) == 1
+    assert len(result["incomplete_s"]) == 1
+    assert result["errors"] == 1
+    assert result["parsed"] == {}
+
+
+def test_main_ab_mode_honors_diagnostic_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out_file = tmp_path / "ab.json"
+    monkeypatch.setattr(
+        run_bench,
+        "run_diagnostics",
+        lambda **_: {"importtime_top20": [{"cum_ms": 1.0, "self_ms": 1.0, "mod": "x"}]},
+    )
+    rc = run_bench.main(
+        [
+            "--ab-repo-b",
+            str(ROOT),
+            "--runs",
+            "1",
+            "--diagnostic",
+            "--output",
+            str(out_file),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert "diagnostics" in payload
+    assert "ab_markdown" in payload
+
+
+def test_collect_workflow_strips_ref_suffix_from_run_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_get(_host: str, path: str, *, token: str = "") -> dict[str, Any]:
+        if path.endswith("/jobs?per_page=100&page=1"):
+            return {"total_count": 0, "jobs": []}
+        return {
+            "id": 99,
+            "status": "completed",
+            "conclusion": "success",
+            "head_branch": "feat/slash",
+            "path": ".github/workflows/ci.yml@refs/heads/feat/slash",
+        }
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_get)
+    result = collect_ci_telemetry.collect_workflow(
+        repo="scarowar/insomnia-run",
+        workflow="ci.yml",
+        branch="main",
+        limit=5,
+        run_id=99,
+        host="api.github.com",
+        base_path="",
+        token="",
+    )
+    assert result["workflow"] == "ci.yml"
+    assert result["branch"] == "feat/slash"
+
+    def fake_wrong_ref(_host: str, _path: str, *, token: str = "") -> dict[str, Any]:
+        return {
+            "id": 100,
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/release.yml@refs/heads/main",
+        }
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_wrong_ref)
+    with pytest.raises(ValueError, match="release.yml"):
+        collect_ci_telemetry.collect_workflow(
+            repo="scarowar/insomnia-run",
+            workflow="ci.yml",
+            branch="main",
+            limit=5,
+            run_id=100,
+            host="api.github.com",
+            base_path="",
+            token="",
+        )
+
+
+def test_run_a3_subprocess_scales_timeout_and_returns_error_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_timeouts: list[int] = []
+
+    def fake_timeout(cmd: list[str], **kwargs: Any) -> Any:
+        timeout = kwargs["timeout"]
+        seen_timeouts.append(timeout)
+        raise run_bench.subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+    monkeypatch.setattr(run_bench.subprocess, "run", fake_timeout)
+    result = run_bench._run_a3_subprocess(
+        python_bin=sys.executable,
+        repo_root=ROOT,
+        runs=5,
+        tiers=("small", "medium", "hostile"),
+    )
+    assert seen_timeouts == [450]
+    assert "error" in result
+    assert "450s" in result["error"]
+
+
+def test_main_ab_and_normal_modes_preserve_results_when_diagnostics_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(**_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("missing typer")
+
+    monkeypatch.setattr(run_bench, "run_diagnostics", boom)
+
+    ab_out = tmp_path / "ab_fail.json"
+    ab_rc = run_bench.main(
+        [
+            "--ab-repo-b",
+            str(ROOT),
+            "--runs",
+            "1",
+            "--diagnostic",
+            "--output",
+            str(ab_out),
+        ]
+    )
+    assert ab_rc == 0
+    ab_payload = json.loads(ab_out.read_text(encoding="utf-8"))
+    assert "ab_markdown" in ab_payload
+    assert ab_payload["diagnostics"] == {"error": "missing typer"}
+
+    normal_out = tmp_path / "normal_fail.json"
+    monkeypatch.setattr(
+        run_bench,
+        "run_a1_startup",
+        lambda **_: {"python_noop": {"median_ms": 1.0}},
+    )
+    normal_rc = run_bench.main(
+        [
+            "--suite",
+            "a1",
+            "--runs",
+            "1",
+            "--diagnostic",
+            "--output",
+            str(normal_out),
+        ]
+    )
+    assert normal_rc == 0
+    normal_payload = json.loads(normal_out.read_text(encoding="utf-8"))
+    assert normal_payload["suites"]["a1"] == {"python_noop": {"median_ms": 1.0}}
+    assert normal_payload["diagnostics"] == {"error": "missing typer"}
+
+
+def test_compare_ab_enforces_min_delta_pct_when_iqr_is_zero() -> None:
+    base = run_bench.summarize_samples([100.0] * 5)
+    tiny = run_bench.summarize_samples([99.99] * 5)
+    res = run_bench.compare_ab(base, tiny)
+    assert res.delta_pct == pytest.approx(-0.01)
+    assert res.verdict == "no measurable difference"
+
+
+def test_run_a1_startup_excludes_failed_timings_from_samples(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def fake_time(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"elapsed_ms": 1.0, "ok": False, "returncode": 1, "stdout_bytes": 0}
+        return {"elapsed_ms": 50.0, "ok": True, "returncode": 0, "stdout_bytes": 4}
+
+    monkeypatch.setattr(run_bench, "_time_subprocess", fake_time)
+    result = run_bench.run_a1_startup(python_bin=sys.executable, runs=1, repo_root=ROOT)
+    noop = result["benchmarks"]["python_noop"]
+    assert noop["errors"] == 1
+    assert noop["samples_ms"] == []
+    assert noop["summary"]["n"] == 0
+
+
+def test_main_ab_rejects_non_a1_suites_and_empty_a3_tiers() -> None:
+    with pytest.raises(SystemExit):
+        run_bench.main(["--suite", "a2", "--ab-repo-b", str(ROOT), "--runs", "1"])
+    with pytest.raises(SystemExit):
+        run_bench.main(["--suite", "a3", "--a3-tiers", ",,,", "--runs", "1"])
+    with pytest.raises(SystemExit):
+        run_bench.main(["--suite", "a3", "--a3-tiers", "bogus", "--runs", "1"])
+
+
+def test_main_a3_uses_subprocess_for_venv_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alias = tmp_path / "python-venv-alias"
+    alias.symlink_to(sys.executable)
+    sub_called = False
+
+    def fake_sub(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal sub_called
+        sub_called = True
+        return {"suite": "a3", "tiers": {}}
+
+    monkeypatch.setattr(run_bench, "_run_a3_subprocess", fake_sub)
+    out = tmp_path / "a3.json"
+    rc = run_bench.main(
+        [
+            "--suite",
+            "a3",
+            "--python",
+            str(alias),
+            "--runs",
+            "1",
+            "--a3-tiers",
+            "small",
+            "--output",
+            str(out),
+        ]
+    )
+    assert rc == 0
+    assert sub_called is True
+
+
+def test_main_a3_avoids_subprocess_for_bare_command_matching_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inproc_called = False
+
+    def fake_inproc(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal inproc_called
+        inproc_called = True
+        return {"suite": "a3", "tiers": {}}
+
+    monkeypatch.setattr(run_bench.shutil, "which", lambda _cmd: sys.executable)
+    monkeypatch.setattr(run_bench, "run_a3_reports", fake_inproc)
+    monkeypatch.setattr(
+        run_bench,
+        "_run_a3_subprocess",
+        lambda **_: (_ for _ in ()).throw(AssertionError("unexpected subprocess")),
+    )
+    out = tmp_path / "a3_bare.json"
+    rc = run_bench.main(
+        [
+            "--suite",
+            "a3",
+            "--python",
+            "python3",
+            "--runs",
+            "1",
+            "--a3-tiers",
+            "small",
+            "--output",
+            str(out),
+        ]
+    )
+    assert rc == 0
+    assert inproc_called is True
+
+
+def test_run_a3_subprocess_returns_error_on_nonzero_and_bad_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Proc:
+        def __init__(self, returncode: int, stdout: str) -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = ""
+
+    monkeypatch.setattr(run_bench.subprocess, "run", lambda *_, **__: _Proc(2, ""))
+    res_rc = run_bench._run_a3_subprocess(
+        python_bin=sys.executable, repo_root=ROOT, runs=1, tiers=("small",)
+    )
+    assert "error" in res_rc
+    assert "exit 2" in res_rc["error"]
+
+    monkeypatch.setattr(
+        run_bench.subprocess, "run", lambda *_, **__: _Proc(0, "not json")
+    )
+    res_json = run_bench._run_a3_subprocess(
+        python_bin=sys.executable, repo_root=ROOT, runs=1, tiers=("small",)
+    )
+    assert "error" in res_json
+    assert "invalid JSON" in res_json["error"]
+
+    for bad_a3 in (["a", "b"], "str", [], [["k", "v"]]):
+        monkeypatch.setattr(
+            run_bench.subprocess,
+            "run",
+            lambda *_a, _v=bad_a3, **_kw: _Proc(0, json.dumps({"suites": {"a3": _v}})),
+        )
+        res_shape = run_bench._run_a3_subprocess(
+            python_bin=sys.executable, repo_root=ROOT, runs=1, tiers=("small",)
+        )
+        assert "error" in res_shape
+        assert "expected object suites.a3" in res_shape["error"]
+
+
+def test_run_a3_reports_rejects_stale_sys_modules(tmp_path: Path) -> None:
+    importlib.import_module("insomnia_run")
+
+    other_repo = tmp_path / "other"
+    other_repo.mkdir()
+    with pytest.raises(RuntimeError, match="already loaded from"):
+        run_bench.run_a3_reports(repo_root=other_repo, runs=1, tiers=("small",))
+
+
+def test_ensure_repo_module_origin_allows_repo_venv_and_rejects_other_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _FakeMod:
+        def __init__(self, path: Path) -> None:
+            self.__file__ = str(path)
+
+    repo = tmp_path / "repo"
+    repo_venv_init = (
+        repo
+        / ".venv"
+        / "lib"
+        / "python3.12"
+        / "site-packages"
+        / "insomnia_run"
+        / "__init__.py"
+    )
+    repo_venv_init.parent.mkdir(parents=True)
+    repo_venv_init.write_text("", encoding="utf-8")
+
+    other_venv_init = (
+        tmp_path
+        / "other"
+        / ".venv"
+        / "lib"
+        / "python3.12"
+        / "site-packages"
+        / "insomnia_run"
+        / "__init__.py"
+    )
+    other_venv_init.parent.mkdir(parents=True)
+    other_venv_init.write_text("", encoding="utf-8")
+
+    monkeypatch.setitem(sys.modules, "insomnia_run", _FakeMod(repo_venv_init))
+    run_bench._ensure_repo_module_origin(repo)
+
+    monkeypatch.setitem(sys.modules, "insomnia_run", _FakeMod(other_venv_init))
+    with pytest.raises(RuntimeError, match="already loaded from"):
+        run_bench._ensure_repo_module_origin(repo)
+
+
+def test_fetch_run_jobs_pins_run_attempt_when_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def fake_get(_host: str, path: str, *, token: str = "") -> dict[str, Any]:
+        seen.append(path)
+        return {"total_count": 0, "jobs": []}
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_get)
+    collect_ci_telemetry._fetch_run_jobs(
+        "api.github.com", "", "scarowar/insomnia-run", 42, "", run_attempt=2
+    )
+    assert "/actions/runs/42/attempts/2/jobs?per_page=100&page=1" in seen[0]
+
+
+def test_collect_run_jobs_excludes_skipped_and_neutral_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        collect_ci_telemetry,
+        "_fetch_run_jobs",
+        lambda *_a, **_kw: [],
+    )
+    runs = [
+        {"id": 1, "status": "completed", "conclusion": "skipped"},
+        {"id": 2, "status": "completed", "conclusion": "neutral"},
+        {"id": 3, "status": "completed", "conclusion": "failure"},
+        {"id": 4, "status": "completed", "conclusion": "cancelled"},
+    ]
+    _jobs, failed_runs, failed_jobs, _incomplete = (
+        collect_ci_telemetry._collect_run_jobs(
+            runs=runs, host="api.github.com", base_path="", repo="o/r", token=""
+        )
+    )
+    assert failed_runs == 2
+    assert failed_jobs == 0
+
+
+def test_compare_ab_applies_min_delta_pct_before_rounding() -> None:
+    base = run_bench.summarize_samples([100.0] * 5)
+    almost_one_pct = run_bench.summarize_samples([100.999] * 5)
+    res = run_bench.compare_ab(base, almost_one_pct)
+    assert res.delta_pct == pytest.approx(1.0)
+    assert res.verdict == "no measurable difference"
+
+    base_ten = run_bench.summarize_samples([10.0] * 5)
+    assert (
+        run_bench.compare_ab(base_ten, run_bench.summarize_samples([10.1] * 5)).verdict
+        == "slower"
+    )
+    assert (
+        run_bench.compare_ab(base_ten, run_bench.summarize_samples([9.9] * 5)).verdict
+        == "faster"
+    )
+
+
+def test_run_a2_archive_excludes_failed_attempts_from_samples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    def fake_extract(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {
+            "elapsed_ms": 1.0,
+            "ok": False,
+            "returncode": 1,
+            "verified_sha256_ok": False,
+            "archive_bytes": 100,
+        }
+
+    monkeypatch.setattr(run_bench, "run_single_a2_extract", fake_extract)
+    res = run_bench.run_a2_archive(
+        python_bin=sys.executable,
+        repo_root=ROOT,
+        size_mb=1,
+        runs=1,
+        formats=("zip",),
+        work_dir=tmp_path,
+    )
+    assert calls == 2
+    for scenario in ("cache_miss", "cache_hit"):
+        bucket = res["benchmarks"][f"a2_zip_{scenario}"]
+        assert bucket["errors"] == 1
+        assert bucket["samples_ms"] == []
+        assert bucket["summary"]["n"] == 0
+
+
+def test_run_selected_suites_catches_inproc_a3_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(**_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("stale origin")
+
+    monkeypatch.setattr(run_bench, "_is_same_python", lambda _py: True)
+    monkeypatch.setattr(run_bench, "run_a3_reports", boom)
+    args = run_bench.build_parser().parse_args(["--suite", "a3"])
+    results = run_bench._run_selected_suites(
+        suites={"a3"},
+        args=args,
+        repo_root=ROOT,
+        default_runs=1,
+        a4_runs=1,
+        tiers=("small",),
+    )
+    assert results["a3"] == {"error": "stale origin"}
+
+
+def test_run_a3_reports_excludes_timings_when_validation_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        run_bench,
+        "_validate_a3_outputs",
+        lambda *_a, **_kw: ({}, 0, 0, False),
+    )
+    res = run_bench.run_a3_reports(repo_root=ROOT, runs=1, tiers=("small",))
+    small = res["tiers"]["small"]
+    assert small["errors"] == 1
+    for metric in small["metrics"].values():
+        assert metric["samples_ms"] == []
+        assert metric["summary"]["n"] == 0
+
+
+def test_run_a4_pytest_excludes_nonzero_exit_timings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Fail:
+        returncode = 1
+        stdout = "=== 1 failed in 0.10s ==="
+        stderr = ""
+
+    monkeypatch.setattr(run_bench.subprocess, "run", lambda *_, **__: _Fail())
+    res = run_bench.run_a4_pytest(python_bin=sys.executable, repo_root=ROOT, runs=1)
+    assert res["errors"] == 1
+    assert res["samples_s"] == []
+    assert len(res["incomplete_s"]) == 1
+    assert res["summary"]["n"] == 0
+
+
+def test_run_a3_subprocess_returns_error_on_launch_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(*_a: Any, **_kw: Any) -> Any:
+        raise FileNotFoundError("no such python")
+
+    monkeypatch.setattr(run_bench.subprocess, "run", missing)
+    res = run_bench._run_a3_subprocess(
+        python_bin="/nonexistent/python",
+        repo_root=ROOT,
+        runs=1,
+        tiers=("small",),
+    )
+    assert "error" in res
+    assert "launch failed" in res["error"]
+
+
+def test_collect_workflow_rejects_bad_run_path_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for bad_path in ("evil/other/ci.yml@refs/heads/main", "", None):
+        monkeypatch.setattr(
+            collect_ci_telemetry,
+            "api_get_json",
+            lambda *_a, _p=bad_path, **_kw: {
+                "id": 7,
+                "status": "completed",
+                "conclusion": "success",
+                "path": _p,
+            },
+        )
+        with pytest.raises(ValueError, match=r"\.github/workflows/"):
+            collect_ci_telemetry.collect_workflow(
+                repo="scarowar/insomnia-run",
+                workflow="ci.yml",
+                branch="main",
+                limit=5,
+                run_id=7,
+                host="api.github.com",
+                base_path="",
+                token="",
+            )
+
+
+def test_resolve_api_endpoint_normalizes_trailing_dot_and_blocks_dot_segments() -> None:
+    assert collect_ci_telemetry.resolve_api_endpoint("https://acme.ghe.com.", None) == (
+        "api.acme.ghe.com",
+        "",
+    )
+    assert collect_ci_telemetry.resolve_api_endpoint(
+        "https://api.github.com", None
+    ) == (
+        "api.github.com",
+        "",
+    )
+    for bad_api in (
+        "https://api.github.com/./v3",
+        "https://api.github.com/%2e%2e/x",
+        "https://api.github.com/%2525252e%2525252e/x",
+        "https://api.github.com/%2525255c/x",
+        "https://api.github.com/v3/.",
+    ):
+        with pytest.raises(ValueError):
+            collect_ci_telemetry.resolve_api_endpoint(None, bad_api)
+    assert collect_ci_telemetry.resolve_api_endpoint("https://github.com..", None) == (
+        "github.com..",
+        "/api/v3",
+    )
+    assert collect_ci_telemetry.resolve_api_endpoint(
+        "https://acme.ghe.com..", None
+    ) == ("acme.ghe.com..", "/api/v3")
+
+
+def test_fetch_run_jobs_rejects_invalid_total_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for bad_total in (None, "notanint", True, -1):
+        monkeypatch.setattr(
+            collect_ci_telemetry,
+            "api_get_json",
+            lambda *_a, _t=bad_total, **_kw: {"total_count": _t, "jobs": []},
+        )
+        with pytest.raises(RuntimeError, match="invalid total_count"):
+            collect_ci_telemetry._fetch_run_jobs(
+                "api.github.com", "", "scarowar/insomnia-run", 10, ""
+            )
+
+
+def test_collect_run_jobs_separates_run_and_job_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        collect_ci_telemetry,
+        "_fetch_run_jobs",
+        lambda *_a, **_kw: [
+            {"name": "A", "conclusion": "failure"},
+            {"name": "B", "conclusion": "cancelled"},
+        ],
+    )
+    runs = [
+        {"id": 1, "status": "completed", "conclusion": "failure"},
+        {"id": 2, "status": "completed", "conclusion": "success"},
+    ]
+    _jobs, failed_runs, failed_jobs, _incomplete = (
+        collect_ci_telemetry._collect_run_jobs(
+            runs=runs, host="api.github.com", base_path="", repo="o/r", token=""
+        )
+    )
+    assert failed_runs == 1
+    assert failed_jobs == 2
+
+
+def test_missing_collection_fields_rejected_and_empty_lists_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for bad_jobs in ({}, {"jobs": "nope", "total_count": 0}, {"jobs": []}):
+        monkeypatch.setattr(
+            collect_ci_telemetry,
+            "api_get_json",
+            lambda *_a, _p=bad_jobs, **_kw: _p,
+        )
+        with pytest.raises(RuntimeError):
+            collect_ci_telemetry._fetch_run_jobs(
+                "api.github.com", "", "scarowar/insomnia-run", 10, ""
+            )
+
+    monkeypatch.setattr(
+        collect_ci_telemetry,
+        "api_get_json",
+        lambda *_a, **_kw: {"jobs": [], "total_count": 0},
+    )
+    assert (
+        collect_ci_telemetry._fetch_run_jobs(
+            "api.github.com", "", "scarowar/insomnia-run", 10, ""
+        )
+        == []
+    )
+
+    for bad_listing in ({}, {"workflow_runs": "nope"}):
+        monkeypatch.setattr(
+            collect_ci_telemetry,
+            "api_get_json",
+            lambda *_a, _p=bad_listing, **_kw: _p,
+        )
+        with pytest.raises(RuntimeError, match="workflow_runs"):
+            collect_ci_telemetry.collect_workflow(
+                repo="scarowar/insomnia-run",
+                workflow="ci.yml",
+                branch="main",
+                limit=5,
+                run_id=None,
+                host="api.github.com",
+                base_path="",
+                token="",
+            )
+
+    monkeypatch.setattr(
+        collect_ci_telemetry,
+        "api_get_json",
+        lambda *_a, **_kw: {"workflow_runs": []},
+    )
+    empty = collect_ci_telemetry.collect_workflow(
+        repo="scarowar/insomnia-run",
+        workflow="ci.yml",
+        branch="main",
+        limit=5,
+        run_id=None,
+        host="api.github.com",
+        base_path="",
+        token="",
+    )
+    assert empty["runs_inspected"] == 0

@@ -118,13 +118,13 @@ jobs:
           uv pip install --no-build --no-deps --no-index --require-hashes -r <(printf '%s\n' "$requirement")
 
       - name: Run ruff check
-        run: uv run --frozen --no-sync --no-build ruff check src/ tests/ scripts/
+        run: uv run --frozen --no-sync --no-build ruff check src/ tests/ scripts/ benchmarks/
 
       - name: Run ruff format check
-        run: uv run --frozen --no-sync --no-build ruff format --check src/ tests/ scripts/
+        run: uv run --frozen --no-sync --no-build ruff format --check src/ tests/ scripts/ benchmarks/
 
       - name: Run type checking
-        run: uv run --frozen --no-sync --no-build mypy src/insomnia_run scripts --ignore-missing-imports --cache-dir=/tmp/mypy-cache
+        run: uv run --frozen --no-sync --no-build mypy src/insomnia_run scripts benchmarks --ignore-missing-imports --cache-dir=/tmp/mypy-cache
 
       - name: Build documentation
         run: uv run --frozen --no-sync --no-build zensical build --strict
