@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import closing, contextmanager, nullcontext
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -13,7 +14,7 @@ import sysconfig
 import tempfile
 import tarfile
 import time
-from typing import BinaryIO, Iterator
+from typing import Any, BinaryIO, Callable, Iterator
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -28,7 +29,6 @@ from runtime_bundle import (
     require_digest,
     runner_path,
     verify_bundle,
-    sha256_file,
     tool_environment,
 )
 
@@ -96,7 +96,12 @@ def _remaining_download_time(deadline: float) -> float:
 
 
 def _copy_download(
-    source: BinaryIO, output: BinaryIO, max_bytes: int, *, deadline: float | None = None
+    source: BinaryIO,
+    output: BinaryIO,
+    max_bytes: int,
+    *,
+    deadline: float | None = None,
+    digest: Any = None,
 ) -> None:
     total = 0
     read = getattr(source, "read1", source.read)
@@ -111,6 +116,8 @@ def _copy_download(
         total += len(block)
         if total > max_bytes:
             raise ValueError("Download size limit exceeded")
+        if digest is not None:
+            digest.update(block)
         output.write(block)
 
 
@@ -163,6 +170,8 @@ def _download_https(
     allowed_origin: tuple[str, int] | None,
     max_bytes: int,
     download_origins: tuple[str, ...] = (),
+    *,
+    digest: Any = None,
 ) -> None:
     with _download_deadline() as deadline:
         _download_https_transfer(
@@ -173,6 +182,7 @@ def _download_https(
             max_bytes,
             download_origins,
             deadline=deadline,
+            digest=digest,
         )
 
 
@@ -185,6 +195,7 @@ def _download_https_transfer(
     download_origins: tuple[str, ...] = (),
     *,
     deadline: float,
+    digest: Any = None,
 ) -> None:
     permitted = {
         ("github.com", 443),
@@ -214,7 +225,9 @@ def _download_https_transfer(
                 raise ValueError(
                     f"Archive download requires HTTP 200 (received {response.status})"
                 )
-            _copy_download(response, output, max_bytes, deadline=deadline)
+            _copy_download(
+                response, output, max_bytes, deadline=deadline, digest=digest
+            )
         break
 
 
@@ -276,21 +289,26 @@ def _copy_archive_source(
     allowed_origin: tuple[str, int] | None,
     max_bytes: int,
     download_origins: tuple[str, ...],
+    digest: Any = None,
 ) -> None:
     if _split_url(location).scheme:
         _download_https(
-            location, output, token, allowed_origin, max_bytes, download_origins
+            location,
+            output,
+            token,
+            allowed_origin,
+            max_bytes,
+            download_origins,
+            digest=digest,
         )
     else:
         with regular_file(Path(location)) as source:
-            _copy_download(source, output, max_bytes)
+            _copy_download(source, output, max_bytes, digest=digest)
 
 
 def _publish_download(
-    staged: Path, destination: Path, parent: int, *, expected_sha256: str, replace: bool
+    staged: Path, destination: Path, parent: int, *, replace: bool
 ) -> None:
-    if expected_sha256 and sha256_file(staged, dir_fd=parent) != expected_sha256:
-        raise ValueError("Inso archive failed SHA-256 verification")
     require_directory_identity(destination.parent, parent)
     if replace:
         os.replace(staged, destination.name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -302,6 +320,32 @@ def _publish_download(
             dst_dir_fd=parent,
             follow_symlinks=False,
         )
+
+
+def _validate_download_options(
+    location: str,
+    token: str,
+    origin: str,
+    offline: bool,
+    download_origins: tuple[str, ...],
+    expected_sha256: str,
+    replace: bool,
+    on_verified_stream: Callable[[BinaryIO], None] | None,
+) -> tuple[tuple[str, int] | None, str]:
+    allowed_origin = _download_token_origin(token, origin)
+    for value in download_origins:
+        download_origin(value)
+    digest = require_digest(expected_sha256) if expected_sha256 else ""
+    if replace and not digest:
+        raise ValueError("Replacing a cached archive requires a trusted digest")
+    if on_verified_stream is not None and not digest:
+        raise ValueError("Verified stream callback requires a trusted digest")
+    parsed = _split_url(location)
+    if parsed.scheme:
+        _https_url(location)
+    if parsed.scheme and offline:
+        raise ValueError("Installer network access is disabled by offline-install")
+    return allowed_origin, digest
 
 
 def download_archive(
@@ -316,20 +360,19 @@ def download_archive(
     expected_sha256: str = "",
     replace: bool = False,
     dir_fd: int | None = None,
+    on_verified_stream: Callable[[BinaryIO], None] | None = None,
 ) -> None:
     """Copy a local archive or fetch HTTPS with origin-scoped authentication."""
-    allowed_origin = _download_token_origin(token, origin)
-    for value in download_origins:
-        download_origin(value)
-    if expected_sha256:
-        expected_sha256 = require_digest(expected_sha256)
-    if replace and not expected_sha256:
-        raise ValueError("Replacing a cached archive requires a trusted digest")
-    parsed = _split_url(location)
-    if parsed.scheme:
-        _https_url(location)
-    if parsed.scheme and offline:
-        raise ValueError("Installer network access is disabled by offline-install")
+    allowed_origin, expected_sha256 = _validate_download_options(
+        location,
+        token,
+        origin,
+        offline,
+        download_origins,
+        expected_sha256,
+        replace,
+        on_verified_stream,
+    )
     with (
         open_directory(destination.parent, create=True)
         if dir_fd is None
@@ -337,12 +380,12 @@ def download_archive(
     ) as parent:
         _check_download_destination(destination, parent, replace)
         staged = Path(".insomnia-download-" + secrets.token_hex(12))
-        descriptor = os.open(
-            staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent
-        )
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(staged, flags, 0o600, dir_fd=parent)
         try:
-            with os.fdopen(descriptor, "wb") as output:
+            with os.fdopen(descriptor, "w+b") as output:
                 os.fchmod(output.fileno(), 0o600)
+                digest = hashlib.sha256() if expected_sha256 else None
                 _copy_archive_source(
                     location,
                     output,
@@ -350,16 +393,15 @@ def download_archive(
                     allowed_origin=allowed_origin,
                     max_bytes=max_bytes,
                     download_origins=download_origins,
+                    digest=digest,
                 )
+                if digest is not None and digest.hexdigest() != expected_sha256:
+                    raise ValueError("Inso archive failed SHA-256 verification")
                 output.flush()
-                os.fsync(output.fileno())
-            _publish_download(
-                staged,
-                destination,
-                parent,
-                expected_sha256=expected_sha256,
-                replace=replace,
-            )
+                if on_verified_stream is not None:
+                    output.seek(0)
+                    on_verified_stream(output)
+            _publish_download(staged, destination, parent, replace=replace)
         finally:
             try:
                 os.unlink(staged, dir_fd=parent)

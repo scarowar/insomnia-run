@@ -1,27 +1,25 @@
 """Install an Inso binary only from an explicitly verified release archive."""
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import secrets
-import shutil
-import stat
 import tarfile
-import tempfile
 import zipfile
 
 from install_runtime import download_archive
 from runtime_bundle import (
-    extract_verified,
+    extract_single_binary_from_stream,
     require_digest,
     runner_path,
     sha256_file,
     open_directory,
     regular_file,
     require_directory_identity,
+    snapshot_verified_stream,
 )
 
 MANIFEST = Path(__file__).resolve().parents[1] / "inso-checksums.json"
@@ -66,44 +64,10 @@ def install_inso(
     # Explicit archives always take precedence over preinstalled executables.
     if destination.is_symlink():
         raise ValueError("Inso destination must not be a symlink")
-    with (
-        open_directory(destination, create=True) as parent,
-        tempfile.TemporaryDirectory(prefix=".inso-") as scratch,
-    ):
-        extracted = Path(scratch) / "contents"
-        extract_verified(archive, digest, extracted, archive_dir_fd=archive_dir_fd)
-        binaries = list(extracted.rglob("inso"))
-        binaries = [path for path in binaries if path.is_file()]
-        if len(binaries) != 1:
-            raise ValueError("Verified archive must contain exactly one inso binary")
-        target = destination / "inso"
-        try:
-            existing = os.stat("inso", dir_fd=parent, follow_symlinks=False)
-        except FileNotFoundError:
-            existing = None
-        if existing is not None and not stat.S_ISREG(existing.st_mode):
-            raise ValueError("Inso destination must be a regular file, not a symlink")
-        staged = ".inso-" + secrets.token_hex(12)
-        descriptor = os.open(
-            staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700, dir_fd=parent
-        )
-        try:
-            with (
-                os.fdopen(descriptor, "wb") as output,
-                regular_file(binaries[0]) as source,
-            ):
-                os.fchmod(output.fileno(), 0o700)
-                shutil.copyfileobj(source, output)
-                output.flush()
-                os.fsync(output.fileno())
-            require_directory_identity(destination, parent)
-            os.replace(staged, "inso", src_dir_fd=parent, dst_dir_fd=parent)
-        finally:
-            try:
-                os.unlink(staged, dir_fd=parent)
-            except FileNotFoundError:
-                pass
-        return target
+    with snapshot_verified_stream(
+        archive, digest, archive_dir_fd=archive_dir_fd
+    ) as stream:
+        return extract_single_binary_from_stream(stream, destination)
 
 
 def _check_runner_paths(archive_path: Path, install_dir: Path | None) -> None:
@@ -114,32 +78,62 @@ def _check_runner_paths(archive_path: Path, install_dir: Path | None) -> None:
             runner_path(install_dir, root)
 
 
+def _try_install_from_cache(
+    parent: int, args: argparse.Namespace, digest: str
+) -> bool | None:
+    archive = Path("archive")
+    if args.install_dir is None:
+        try:
+            cached = sha256_file(archive, dir_fd=parent)
+        except FileNotFoundError:
+            return False
+        if cached == digest:
+            require_directory_identity(args.cache_directory, parent)
+            return None
+        return True
+    with ExitStack() as stack:
+        try:
+            stream = stack.enter_context(
+                snapshot_verified_stream(archive, digest, archive_dir_fd=parent)
+            )
+        except FileNotFoundError:
+            return False
+        except ValueError as error:
+            if str(error) != "Archive failed SHA-256 verification":
+                raise
+            return True
+        require_directory_identity(args.cache_directory, parent)
+        extract_single_binary_from_stream(stream, args.install_dir)
+        return None
+
+
 def _install_cached_release(
     args: argparse.Namespace, location: str, digest: str
 ) -> None:
     with open_directory(args.cache_directory, create=True) as parent:
-        archive = Path("archive")
-        try:
-            cached = sha256_file(archive, dir_fd=parent)
-        except FileNotFoundError:
-            cached = None
-        if cached != digest:
-            if cached is not None and args.offline_install:
-                raise ValueError("Inso archive failed SHA-256 verification")
-            download_archive(
-                location,
-                args.cache_directory / "archive",
-                token=os.environ.get("INSOMNIA_RUN_DOWNLOAD_TOKEN", ""),
-                origin=args.download_token_origin,
-                offline=args.offline_install,
-                download_origins=tuple(args.download_origin),
-                expected_sha256=digest,
-                replace=cached is not None,
-                dir_fd=parent,
-            )
+        cache_exists = _try_install_from_cache(parent, args, digest)
+        if cache_exists is None:
+            return
+        if cache_exists and args.offline_install:
+            raise ValueError("Inso archive failed SHA-256 verification")
+        callback = (
+            (lambda stream: extract_single_binary_from_stream(stream, args.install_dir))
+            if args.install_dir
+            else None
+        )
+        download_archive(
+            location,
+            args.cache_directory / "archive",
+            token=os.environ.get("INSOMNIA_RUN_DOWNLOAD_TOKEN", ""),
+            origin=args.download_token_origin,
+            offline=args.offline_install,
+            download_origins=tuple(args.download_origin),
+            expected_sha256=digest,
+            replace=cache_exists,
+            dir_fd=parent,
+            on_verified_stream=callback,
+        )
         require_directory_identity(args.cache_directory, parent)
-        if args.install_dir:
-            install_inso(archive, digest, args.install_dir, archive_dir_fd=parent)
 
 
 def main() -> None:

@@ -4,11 +4,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import gzip
+import io
 import json
 from itertools import chain
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shutil
 import stat
 import subprocess  # nosec B404 # bundle builds invoke the selected uv executable
@@ -23,6 +25,7 @@ from urllib.parse import unquote, urlsplit
 
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 10_000
+_SNAPSHOT_MEMORY_LIMIT = 64 * 1024 * 1024
 MANIFEST_NAME = "manifest.json"
 LOCK_NAME = "uv.lock"
 REQUIREMENTS_NAME = "requirements.txt"
@@ -163,25 +166,44 @@ def _member_path(name: str) -> PurePosixPath:
     return path
 
 
+def _write_stream_to_fd(stream: IO[bytes], output: IO[bytes], size: int) -> None:
+    remaining = size
+    while remaining:
+        block = stream.read(min(remaining, 1024 * 1024))
+        if not block:
+            raise ValueError("Archive member is shorter than its declared size")
+        output.write(block)
+        remaining -= len(block)
+    if stream.read(1):
+        raise ValueError("Archive member exceeds its declared size")
+
+
+def _drain_stream(stream: IO[bytes], size: int) -> None:
+    remaining = size
+    while remaining:
+        block = stream.read(min(remaining, 1024 * 1024))
+        if not block:
+            raise ValueError("Archive member is shorter than its declared size")
+        remaining -= len(block)
+    if stream.read(1):
+        raise ValueError("Archive member exceeds its declared size")
+
+
 def _write_member(stream: IO[bytes], destination: Path, size: int) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with destination.open("xb") as output:
         os.chmod(destination, 0o600)
-        remaining = size
-        while remaining:
-            block = stream.read(min(remaining, 1024 * 1024))
-            if not block:
-                raise ValueError("Archive member is shorter than its declared size")
-            output.write(block)
-            remaining -= len(block)
-        if stream.read(1):
-            raise ValueError("Archive member exceeds its declared size")
+        _write_stream_to_fd(stream, output, size)
 
 
-def _extract_zip(
-    archive: Path, target: Callable[[str, int, bool], Path], max_members: int
+def _walk_zip_stream(
+    stream: BinaryIO,
+    register: Callable[[str, int, bool], PurePosixPath],
+    on_dir: Callable[[PurePosixPath], None],
+    on_file: Callable[[PurePosixPath, IO[bytes], int], None],
+    max_members: int,
 ) -> None:
-    with zipfile.ZipFile(archive) as source:
+    with zipfile.ZipFile(stream) as source:
         for count, member in enumerate(source.infolist(), 1):
             if count > max_members:
                 raise ValueError("Archive member limit exceeded")
@@ -192,45 +214,60 @@ def _extract_zip(
                 raise ValueError(
                     "Archives may contain only directories and regular files"
                 )
-            output = target(member.filename, member.file_size, member.is_dir())
+            path = register(member.filename, member.file_size, member.is_dir())
             if member.is_dir():
-                output.mkdir(parents=True, exist_ok=True, mode=0o700)
+                on_dir(path)
             else:
-                with source.open(member) as stream:
-                    _write_member(stream, output, member.file_size)
+                with source.open(member) as member_stream:
+                    on_file(path, member_stream, member.file_size)
 
 
-def _extract_tar(
-    archive: Path, target: Callable[[str, int, bool], Path], max_members: int
+def _validate_tar_member(member: tarfile.TarInfo) -> bool:
+    if member.isdir() and member.name in (".", "./"):
+        return True
+    if not member.isdir() and not member.isfile():
+        raise ValueError("Archives may contain only directories and regular files")
+    if member.sparse is not None:
+        raise ValueError("Sparse archive members are not supported")
+    return False
+
+
+def _walk_tar_stream(
+    stream: BinaryIO,
+    register: Callable[[str, int, bool], PurePosixPath],
+    on_dir: Callable[[PurePosixPath], None],
+    on_file: Callable[[PurePosixPath, IO[bytes], int], None],
+    max_members: int,
 ) -> None:
-    with tarfile.open(archive, "r|*") as source:
+    with tarfile.open(fileobj=stream, mode="r|*") as source:
         for count, member in enumerate(source, 1):
             if count > max_members:
                 raise ValueError("Archive member limit exceeded")
-            if member.isdir() and member.name in (".", "./"):
+            if _validate_tar_member(member):
                 continue
-            if not member.isdir() and not member.isfile():
-                raise ValueError(
-                    "Archives may contain only directories and regular files"
-                )
-            if member.sparse is not None:
-                raise ValueError("Sparse archive members are not supported")
-            output = target(member.name, member.size, member.isdir())
+            path = register(member.name, member.size, member.isdir())
             if member.isdir():
-                output.mkdir(parents=True, exist_ok=True, mode=0o700)
+                on_dir(path)
                 continue
-            stream = source.extractfile(member)
-            if stream is None:
+            member_stream = source.extractfile(member)
+            if member_stream is None:
                 raise ValueError("Missing archive member data")
-            with stream:
-                _write_member(stream, output, member.size)
+            with member_stream:
+                on_file(path, member_stream, member.size)
 
 
-def _extract(archive: Path, root: Path, max_bytes: int, max_members: int) -> None:
+def _walk_archive_stream(
+    stream: BinaryIO,
+    *,
+    max_bytes: int,
+    max_members: int,
+    on_dir: Callable[[PurePosixPath], None],
+    on_file: Callable[[PurePosixPath, IO[bytes], int], None],
+) -> None:
     seen: dict[str, bool] = {}
     total = 0
 
-    def target(name: str, size: int, directory: bool) -> Path:
+    def register(name: str, size: int, directory: bool) -> PurePosixPath:
         nonlocal total
         path = _member_path(name)
         key = path.as_posix().casefold()
@@ -246,12 +283,182 @@ def _extract(archive: Path, root: Path, max_bytes: int, max_members: int) -> Non
         total += size
         if size < 0 or total > max_bytes:
             raise ValueError("Archive size or member limit exceeded")
-        return root.joinpath(*path.parts)
+        return path
 
-    if zipfile.is_zipfile(archive):
-        _extract_zip(archive, target, max_members)
+    stream.seek(0)
+    is_zip = zipfile.is_zipfile(stream)
+    stream.seek(0)
+    if is_zip:
+        _walk_zip_stream(stream, register, on_dir, on_file, max_members)
     else:
-        _extract_tar(archive, target, max_members)
+        _walk_tar_stream(stream, register, on_dir, on_file, max_members)
+
+
+def _extract(archive: Path, root: Path, max_bytes: int, max_members: int) -> None:
+    def on_dir(path: PurePosixPath) -> None:
+        root.joinpath(*path.parts).mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def on_file(path: PurePosixPath, member_stream: IO[bytes], size: int) -> None:
+        _write_member(member_stream, root.joinpath(*path.parts), size)
+
+    with regular_file(archive) as stream:
+        _walk_archive_stream(
+            stream,
+            max_bytes=max_bytes,
+            max_members=max_members,
+            on_dir=on_dir,
+            on_file=on_file,
+        )
+
+
+def _check_existing_binary(parent: int, binary_name: str) -> None:
+    try:
+        existing = os.stat(binary_name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(existing.st_mode):
+        raise ValueError("Inso destination must be a regular file, not a symlink")
+
+
+def _stage_binary_file(
+    parent: int, staged: str, member_stream: IO[bytes], size: int
+) -> int:
+    descriptor = os.open(
+        staged,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+        dir_fd=parent,
+    )
+    try:
+        with os.fdopen(descriptor, "wb", closefd=False) as output:
+            os.fchmod(descriptor, 0o600)
+            _write_stream_to_fd(member_stream, output, size)
+            output.flush()
+    except Exception:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def extract_single_binary_from_stream(
+    stream: BinaryIO,
+    destination: Path,
+    *,
+    binary_name: str = "inso",
+    max_bytes: int = MAX_ARCHIVE_BYTES,
+    max_members: int = MAX_ARCHIVE_MEMBERS,
+) -> Path:
+    """Validate an entire archive stream and atomically install one binary."""
+    if PurePosixPath(binary_name).name != binary_name or binary_name in (
+        "",
+        ".",
+        "..",
+    ):
+        raise ValueError("Binary name must be a single filename")
+    if destination.is_symlink():
+        raise ValueError("Inso destination must not be a symlink")
+    staged = f".{binary_name}-{secrets.token_hex(12)}"
+    with open_directory(destination, create=True) as parent:
+        _check_existing_binary(parent, binary_name)
+        staged_fd: int | None = None
+
+        def on_file(path: PurePosixPath, member_stream: IO[bytes], size: int) -> None:
+            nonlocal staged_fd
+            if path.name != binary_name:
+                _drain_stream(member_stream, size)
+                return
+            if staged_fd is not None:
+                raise ValueError(
+                    "Verified archive must contain exactly one inso binary"
+                )
+            staged_fd = _stage_binary_file(parent, staged, member_stream, size)
+
+        try:
+            _walk_archive_stream(
+                stream,
+                max_bytes=max_bytes,
+                max_members=max_members,
+                on_dir=lambda _path: None,
+                on_file=on_file,
+            )
+            if staged_fd is None:
+                raise ValueError(
+                    "Verified archive must contain exactly one inso binary"
+                )
+            os.fchmod(staged_fd, 0o700)
+            os.close(staged_fd)
+            staged_fd = None
+            require_directory_identity(destination, parent)
+            os.replace(staged, binary_name, src_dir_fd=parent, dst_dir_fd=parent)
+        finally:
+            if staged_fd is not None:
+                os.close(staged_fd)
+            try:
+                os.unlink(staged, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+    return destination / binary_name
+
+
+def _open_snapshot_file(
+    scratch_dir: Path | None,
+) -> tuple[tempfile.TemporaryDirectory[str], BinaryIO]:
+    scratch = tempfile.TemporaryDirectory(prefix=".insomnia-verify-", dir=scratch_dir)
+    output: BinaryIO | None = None
+    try:
+        snapshot = Path(scratch.name) / "archive"
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(snapshot, flags, 0o600)
+        output = os.fdopen(descriptor, "w+b")
+        os.fchmod(output.fileno(), 0o600)
+        return scratch, output
+    except Exception:
+        if output is not None:
+            output.close()
+        scratch.cleanup()
+        raise
+
+
+@contextmanager
+def snapshot_verified_stream(
+    archive: Path,
+    checksum: str,
+    *,
+    scratch_dir: Path | None = None,
+    max_bytes: int = MAX_ARCHIVE_BYTES,
+    archive_dir_fd: int | None = None,
+    memory_limit: int = _SNAPSHOT_MEMORY_LIMIT,
+) -> Iterator[BinaryIO]:
+    """Buffer or spill a regular archive, verify SHA-256, and yield at offset 0."""
+    expected = require_digest(checksum)
+    scratch: tempfile.TemporaryDirectory[str] | None = None
+    memory_buf: io.BytesIO | None = io.BytesIO()
+    output: BinaryIO = memory_buf
+    try:
+        with regular_file(archive, dir_fd=archive_dir_fd) as source:
+            digest = hashlib.sha256()
+            size = 0
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                size += len(block)
+                if size > max_bytes:
+                    raise ValueError("Archive size limit exceeded")
+                if memory_buf is not None and size > memory_limit:
+                    scratch, disk_output = _open_snapshot_file(scratch_dir)
+                    disk_output.write(memory_buf.getvalue())
+                    memory_buf.close()
+                    memory_buf = None
+                    output = disk_output
+                digest.update(block)
+                output.write(block)
+        if digest.hexdigest() != expected:
+            raise ValueError("Archive failed SHA-256 verification")
+        output.flush()
+        output.seek(0)
+        yield output
+    finally:
+        output.close()
+        if scratch is not None:
+            scratch.cleanup()
 
 
 def extract_verified(
