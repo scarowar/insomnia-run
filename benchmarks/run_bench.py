@@ -28,6 +28,7 @@ _COMMENT_MAX_BYTES = 60_000
 _SUMMARY_MAX_BYTES = 1_048_576
 _MAX_A2_SIZE_MB = 512
 _VALID_SUITES = frozenset({"a1", "a2", "a3", "a4"})
+_VALID_A3_TIERS = frozenset({"small", "medium", "hostile"})
 _KEY_SAMPLES_MS = "samples_ms"
 _KEY_ERRORS = "errors"
 _KEY_ELAPSED_MS = "elapsed_ms"
@@ -101,6 +102,21 @@ def summarize_samples(samples: list[float]) -> SampleSummary:
     )
 
 
+def _empty_summary() -> SampleSummary:
+    return SampleSummary(n=0, median=0.0, iqr=0.0, min=0.0, max=0.0)
+
+
+def _summarize_or_empty(samples: list[float]) -> SampleSummary:
+    return summarize_samples(samples) if samples else _empty_summary()
+
+
+def _record_a1_sample(samples: list[float], errors: int, res: dict[str, Any]) -> int:
+    if res["ok"]:
+        samples.append(res[_KEY_ELAPSED_MS])
+        return errors
+    return errors + 1
+
+
 def compare_ab(
     base: SampleSummary,
     candidate: SampleSummary,
@@ -108,6 +124,7 @@ def compare_ab(
     errors_a: int = 0,
     errors_b: int = 0,
     min_runs: int = 5,
+    min_delta_pct: float = 1.0,
 ) -> ComparisonResult:
     if errors_a > 0 or errors_b > 0 or base.n < min_runs or candidate.n < min_runs:
         return ComparisonResult(delta_pct=0.0, verdict="inconclusive")
@@ -115,7 +132,10 @@ def compare_ab(
         return ComparisonResult(delta_pct=0.0, verdict="inconclusive")
     delta_pct = round(((candidate.median - base.median) / base.median) * 100.0, 2)
     noise_floor = max(base.iqr, candidate.iqr)
-    if abs(candidate.median - base.median) <= noise_floor:
+    if (
+        abs(candidate.median - base.median) <= noise_floor
+        or abs(delta_pct) < min_delta_pct
+    ):
         return ComparisonResult(delta_pct=delta_pct, verdict="no measurable difference")
     verdict: Verdict = "faster" if candidate.median < base.median else "slower"
     return ComparisonResult(delta_pct=delta_pct, verdict=verdict)
@@ -269,11 +289,11 @@ def run_a1_startup(*, python_bin: str, runs: int, repo_root: Path) -> dict[str, 
     for _ in range(runs):
         for name, cmd, need_out in commands:
             res = _time_subprocess(cmd, cwd=repo_root, env=env, require_stdout=need_out)
-            buckets[name][_KEY_SAMPLES_MS].append(res[_KEY_ELAPSED_MS])
-            if not res["ok"]:
-                buckets[name][_KEY_ERRORS] += 1
+            buckets[name][_KEY_ERRORS] = _record_a1_sample(
+                buckets[name][_KEY_SAMPLES_MS], buckets[name][_KEY_ERRORS], res
+            )
     for bucket in buckets.values():
-        bucket[_KEY_SUMMARY] = asdict(summarize_samples(bucket[_KEY_SAMPLES_MS]))
+        bucket[_KEY_SUMMARY] = asdict(_summarize_or_empty(bucket[_KEY_SAMPLES_MS]))
     return {"suite": "a1", "benchmarks": buckets}
 
 
@@ -606,12 +626,26 @@ def _time_call(bucket: dict[str, Any], fn: Callable[[], Any]) -> Any:
     return value
 
 
+def _ensure_repo_module_origin(repo_root: Path) -> None:
+    existing = sys.modules.get("insomnia_run")
+    if existing is None:
+        return
+    mod_file = getattr(existing, "__file__", None)
+    expected_dir = (repo_root / "src" / "insomnia_run").resolve()
+    if mod_file and Path(mod_file).resolve().is_relative_to(expected_dir):
+        return
+    raise RuntimeError(
+        f"insomnia_run is already loaded from {mod_file}; run A3 via subprocess for {repo_root}."
+    )
+
+
 def run_a3_reports(
     *,
     repo_root: Path,
     runs: int = 5,
     tiers: tuple[str, ...] = ("small", "medium", "hostile"),
 ) -> dict[str, Any]:
+    _ensure_repo_module_origin(repo_root)
     src_path = str(repo_root / "src")
     if src_path not in sys.path:
         sys.path.insert(0, src_path)
@@ -842,18 +876,14 @@ def _run_ab_a1(
     for _ in range(runs):
         for (name, ca, need_out), (_, cb, _) in zip(cmds_a, cmds_b):
             ra = _time_subprocess(ca, cwd=repo_a, env=env, require_stdout=need_out)
-            samples_a[name].append(ra[_KEY_ELAPSED_MS])
-            if not ra["ok"]:
-                errs_a[name] += 1
+            errs_a[name] = _record_a1_sample(samples_a[name], errs_a[name], ra)
             rb = _time_subprocess(cb, cwd=repo_b, env=env, require_stdout=need_out)
-            samples_b[name].append(rb[_KEY_ELAPSED_MS])
-            if not rb["ok"]:
-                errs_b[name] += 1
+            errs_b[name] = _record_a1_sample(samples_b[name], errs_b[name], rb)
     rows: list[TableRow] = []
     details: dict[str, Any] = {}
     for name in samples_a:
-        sa = summarize_samples(samples_a[name])
-        sb = summarize_samples(samples_b[name])
+        sa = _summarize_or_empty(samples_a[name])
+        sb = _summarize_or_empty(samples_b[name])
         comp = compare_ab(sa, sb, errors_a=errs_a[name], errors_b=errs_b[name])
         rows.append(
             TableRow(name, sa, sb, errs_a[name], errs_b[name], comp, "importtime")
@@ -881,7 +911,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Local benchmark harness for insomnia-run"
     )
-    parser.add_argument("--suite", default="a1,a2,a3")
+    parser.add_argument("--suite", default=None)
     parser.add_argument("--runs", type=int)
     parser.add_argument("--a2-size-mb", type=int, default=60)
     parser.add_argument("--a3-tiers", default="small,medium,hostile")
@@ -903,6 +933,22 @@ def _parse_suites(raw: str) -> set[str]:
     if not suites or unknown:
         raise SystemExit(f"Invalid --suite value: {raw}")
     return suites
+
+
+def _parse_a3_tiers(raw: str) -> tuple[str, ...]:
+    tiers = tuple(t.strip().lower() for t in raw.split(",") if t.strip())
+    unknown = [t for t in tiers if t not in _VALID_A3_TIERS]
+    if not tiers or unknown:
+        raise SystemExit(f"Invalid --a3-tiers value: {raw}")
+    return tiers
+
+
+def _is_same_python(python_bin: str) -> bool:
+    has_sep = os.sep in python_bin or bool(os.altsep and os.altsep in python_bin)
+    resolved = python_bin if has_sep else shutil.which(python_bin)
+    if resolved is None:
+        return False
+    return os.path.abspath(resolved) == os.path.abspath(sys.executable)
 
 
 def _run_a3_subprocess(
@@ -934,9 +980,18 @@ def _run_a3_subprocess(
     except subprocess.TimeoutExpired:
         return {"error": f"A3 subprocess timed out after {timeout}s."}
     if proc.returncode != 0:
-        raise RuntimeError(f"A3 subprocess failed (exit {proc.returncode}).")
-    data = json.loads(proc.stdout)
-    return dict(data["suites"]["a3"])
+        return {"error": f"A3 subprocess failed (exit {proc.returncode})."}
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return {"error": f"A3 subprocess returned invalid JSON: {exc}"}
+    suites_obj = data.get("suites") if isinstance(data, dict) else None
+    a3_obj = suites_obj.get("a3") if isinstance(suites_obj, dict) else None
+    if not isinstance(a3_obj, dict):
+        return {
+            "error": "A3 subprocess returned invalid JSON: expected object suites.a3"
+        }
+    return dict(a3_obj)
 
 
 def _safe_run_diagnostics(*, python_bin: str, repo_root: Path) -> dict[str, Any]:
@@ -946,68 +1001,94 @@ def _safe_run_diagnostics(*, python_bin: str, repo_root: Path) -> dict[str, Any]
         return {"error": str(exc)}
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    suites = _parse_suites(args.suite)
+def _resolve_cli_options(
+    args: argparse.Namespace,
+) -> tuple[bool, set[str], int, int, tuple[str, ...]]:
+    is_ab = bool(args.ab_python_b or args.ab_repo_b)
+    default_suites = {"a1"} if is_ab else {"a1", "a2", "a3"}
+    suites = default_suites if args.suite is None else _parse_suites(args.suite)
+    if is_ab and suites != {"a1"}:
+        raise SystemExit("A/B mode supports only --suite a1")
     if args.runs is not None and args.runs < 1:
         raise SystemExit("--runs must be at least 1")
     if args.a2_size_mb < 1 or args.a2_size_mb > _MAX_A2_SIZE_MB:
         raise SystemExit(f"--a2-size-mb must be between 1 and {_MAX_A2_SIZE_MB}")
-    repo_root = args.repo_root.resolve()
-    default_runs = args.runs if args.runs is not None else 5
-    a4_runs = args.runs if args.runs is not None else 1
-    tiers = tuple(t.strip().lower() for t in args.a3_tiers.split(",") if t.strip())
-    payload: dict[str, Any] = {
-        "host": collect_host_metadata(repo_root, args.python),
-        "suites": {},
-    }
-    if args.ab_python_b or args.ab_repo_b:
-        py_b = args.ab_python_b or args.python
-        repo_b = (args.ab_repo_b or repo_root).resolve()
-        rows, details = _run_ab_a1(
-            python_a=args.python,
-            repo_a=repo_root,
-            python_b=py_b,
-            repo_b=repo_b,
-            runs=default_runs,
-        )
-        payload["ab_a1"] = details
-        payload["ab_markdown"] = format_markdown_table(rows)
-        if args.diagnostic:
-            payload["diagnostics"] = _safe_run_diagnostics(
-                python_bin=args.python, repo_root=repo_root
-            )
-        _emit_json(payload, args.output)
-        return 0
+    default_runs = 5 if args.runs is None else args.runs
+    a4_runs = 1 if args.runs is None else args.runs
+    tiers = _parse_a3_tiers(args.a3_tiers) if "a3" in suites else ()
+    return is_ab, suites, default_runs, a4_runs, tiers
+
+
+def _run_selected_suites(
+    *,
+    suites: set[str],
+    args: argparse.Namespace,
+    repo_root: Path,
+    default_runs: int,
+    a4_runs: int,
+    tiers: tuple[str, ...],
+) -> dict[str, Any]:
+    results: dict[str, Any] = {}
     if "a1" in suites:
-        payload["suites"]["a1"] = run_a1_startup(
+        results["a1"] = run_a1_startup(
             python_bin=args.python, runs=default_runs, repo_root=repo_root
         )
     if "a2" in suites:
-        payload["suites"]["a2"] = run_a2_archive(
+        results["a2"] = run_a2_archive(
             python_bin=args.python,
             repo_root=repo_root,
             size_mb=args.a2_size_mb,
             runs=default_runs,
         )
     if "a3" in suites:
-        if Path(args.python).resolve() != Path(sys.executable).resolve():
-            payload["suites"]["a3"] = _run_a3_subprocess(
+        runner = run_a3_reports if _is_same_python(args.python) else _run_a3_subprocess
+        if runner is run_a3_reports:
+            results["a3"] = run_a3_reports(
+                repo_root=repo_root, runs=default_runs, tiers=tiers
+            )
+        else:
+            results["a3"] = _run_a3_subprocess(
                 python_bin=args.python,
                 repo_root=repo_root,
                 runs=default_runs,
                 tiers=tiers,
             )
-        else:
-            payload["suites"]["a3"] = run_a3_reports(
-                repo_root=repo_root, runs=default_runs, tiers=tiers
-            )
     if "a4" in suites:
-        payload["suites"]["a4"] = run_a4_pytest(
+        results["a4"] = run_a4_pytest(
             python_bin=args.python,
             repo_root=repo_root,
             runs=a4_runs,
             with_cov=args.with_cov,
+        )
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    is_ab, suites, default_runs, a4_runs, tiers = _resolve_cli_options(args)
+    repo_root = args.repo_root.resolve()
+    payload: dict[str, Any] = {
+        "host": collect_host_metadata(repo_root, args.python),
+        "suites": {},
+    }
+    if is_ab:
+        rows, details = _run_ab_a1(
+            python_a=args.python,
+            repo_a=repo_root,
+            python_b=args.ab_python_b or args.python,
+            repo_b=(args.ab_repo_b or repo_root).resolve(),
+            runs=default_runs,
+        )
+        payload["ab_a1"] = details
+        payload["ab_markdown"] = format_markdown_table(rows)
+    else:
+        payload["suites"] = _run_selected_suites(
+            suites=suites,
+            args=args,
+            repo_root=repo_root,
+            default_runs=default_runs,
+            a4_runs=a4_runs,
+            tiers=tiers,
         )
     if args.diagnostic:
         payload["diagnostics"] = _safe_run_diagnostics(

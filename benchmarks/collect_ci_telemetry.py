@@ -14,7 +14,7 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _WORKFLOW_RE = re.compile(r"^[A-Za-z0-9_.-]+\.ya?ml$")
@@ -69,28 +69,41 @@ def _validate_https_url(raw: str, label: str) -> tuple[str, str, str, int | None
     return parsed.netloc, parsed.hostname.lower(), parsed.path.rstrip("/"), port
 
 
+def _has_invalid_api_path(path: str) -> bool:
+    if "//" in path:
+        return True
+    decoded = path
+    while (next_decoded := unquote(decoded)) != decoded:
+        decoded = next_decoded
+    if "\\" in decoded or "//" in decoded:
+        return True
+    segments = decoded.split("/")
+    return "." in segments or ".." in segments
+
+
 def resolve_api_endpoint(
     server_url: str | None = None, api_url: str | None = None
 ) -> tuple[str, str]:
     if api_url:
         netloc, _hostname, path, _port = _validate_https_url(api_url, "GITHUB_API_URL")
-        if "//" in path or "/.." in path or path == "..":
-            raise ValueError("GITHUB_API_URL path must not contain '//' or '..'.")
+        if _has_invalid_api_path(path):
+            raise ValueError("GITHUB_API_URL path must not contain invalid segments.")
         return netloc, path
     origin = server_url or "https://github.com"
     netloc, hostname, path, port = _validate_https_url(origin, "GITHUB_SERVER_URL")
     if path:
         raise ValueError("GITHUB_SERVER_URL must not include a path.")
-    if hostname == "github.com":
+    normalized_host = hostname.removesuffix(".")
+    if normalized_host in ("github.com", "api.github.com"):
         if port not in (None, 443):
             raise ValueError("GITHUB_SERVER_URL for github.com must not override port.")
         return "api.github.com", ""
-    if hostname.endswith(".ghe.com"):
-        if hostname.startswith("api."):
+    if normalized_host.endswith(".ghe.com"):
+        if normalized_host.startswith("api."):
             raise ValueError("GITHUB_SERVER_URL must be the tenant host, not api.*.")
         if port not in (None, 443):
             raise ValueError("GITHUB_SERVER_URL for *.ghe.com must not override port.")
-        return f"api.{hostname}", ""
+        return f"api.{normalized_host}", ""
     return netloc, "/api/v3"
 
 
@@ -246,6 +259,21 @@ def api_get_json(
         conn.close()
 
 
+def _parse_total_count(raw_total: Any, fallback: int, run_id: int) -> int:
+    if raw_total is None:
+        return fallback
+    err_msg = f"Run {run_id} returned invalid total_count: {raw_total!r}."
+    if isinstance(raw_total, bool) or not isinstance(raw_total, (int, str)):
+        raise RuntimeError(err_msg)
+    try:
+        total = int(raw_total)
+    except ValueError:
+        raise RuntimeError(err_msg) from None
+    if total < 0:
+        raise RuntimeError(err_msg)
+    return total
+
+
 def _fetch_run_jobs(
     host: str, base_path: str, repo: str, run_id: int, token: str
 ) -> list[dict[str, Any]]:
@@ -260,7 +288,7 @@ def _fetch_run_jobs(
         )
         batch = list(payload.get("jobs") or [])
         collected.extend(batch)
-        total = int(payload.get("total_count") or len(collected))
+        total = _parse_total_count(payload.get("total_count"), len(collected), run_id)
         expected_total = total
         if not batch or len(collected) >= total:
             break
@@ -288,6 +316,47 @@ def _classify_job(
     return None, 1, 0
 
 
+def _validate_run_meta(meta: dict[str, Any], run_id: int, workflow: str) -> None:
+    if meta.get("status") != "completed":
+        raise ValueError(f"Run {run_id} is not completed yet.")
+    run_path = meta.get("path")
+    if not isinstance(run_path, str) or not run_path.startswith(".github/workflows/"):
+        raise ValueError(
+            f"Run {run_id} path must start with .github/workflows/: {run_path!r}."
+        )
+    raw_workflow_path = run_path.split("@", 1)[0]
+    if raw_workflow_path != f".github/workflows/{workflow}":
+        raise ValueError(
+            f"Run {run_id} belongs to {raw_workflow_path}, not {workflow}."
+        )
+
+
+def _collect_run_jobs(
+    *,
+    runs: list[dict[str, Any]],
+    host: str,
+    base_path: str,
+    repo: str,
+    token: str,
+) -> tuple[list[dict[str, Any]], int, int]:
+    job_records: list[dict[str, Any]] = []
+    failed_or_cancelled = 0
+    incomplete_jobs = 0
+    for run in runs:
+        if run.get("status") not in (None, "completed"):
+            continue
+        if run.get(_KEY_CONCLUSION) != _CONCLUSION_SUCCESS:
+            failed_or_cancelled += 1
+            continue
+        for job in _fetch_run_jobs(host, base_path, repo, int(run["id"]), token):
+            record, failed_inc, incomplete_inc = _classify_job(run, job)
+            if record is not None:
+                job_records.append(record)
+            failed_or_cancelled += failed_inc
+            incomplete_jobs += incomplete_inc
+    return job_records, failed_or_cancelled, incomplete_jobs
+
+
 def collect_workflow(
     *,
     repo: str,
@@ -311,15 +380,7 @@ def collect_workflow(
         meta = api_get_json(
             host, f"{base_path}{_REPOS_PREFIX}{repo}/actions/runs/{run_id}", token=token
         )
-        if meta.get("status") != "completed":
-            raise ValueError(f"Run {run_id} is not completed yet.")
-        run_path = meta.get("path")
-        if isinstance(run_path, str) and run_path:
-            actual_workflow = Path(run_path.split("@", 1)[0]).name
-            if actual_workflow != workflow:
-                raise ValueError(
-                    f"Run {run_id} belongs to {actual_workflow}, not {workflow}."
-                )
+        _validate_run_meta(meta, run_id, workflow)
         runs = [meta]
         effective_branch = str(meta.get("head_branch") or branch)
     else:
@@ -333,21 +394,9 @@ def collect_workflow(
         runs = list(listing.get("workflow_runs") or [])[:limit]
         effective_branch = branch
 
-    job_records: list[dict[str, Any]] = []
-    failed_or_cancelled = 0
-    incomplete_jobs = 0
-    for run in runs:
-        if run.get("status") not in (None, "completed"):
-            continue
-        if run.get(_KEY_CONCLUSION) != _CONCLUSION_SUCCESS:
-            failed_or_cancelled += 1
-            continue
-        for job in _fetch_run_jobs(host, base_path, repo, int(run["id"]), token):
-            record, failed_inc, incomplete_inc = _classify_job(run, job)
-            if record is not None:
-                job_records.append(record)
-            failed_or_cancelled += failed_inc
-            incomplete_jobs += incomplete_inc
+    job_records, failed_or_cancelled, incomplete_jobs = _collect_run_jobs(
+        runs=runs, host=host, base_path=base_path, repo=repo, token=token
+    )
     return {
         "repo": repo,
         "workflow": workflow,
