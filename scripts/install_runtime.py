@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing, contextmanager, nullcontext
 import hashlib
+import io
 import os
 from pathlib import Path
 import secrets
@@ -14,7 +15,7 @@ import sysconfig
 import tempfile
 import tarfile
 import time
-from typing import Any, BinaryIO, Callable, Iterator
+from typing import Any, BinaryIO, Callable, Iterator, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -22,12 +23,14 @@ import zipfile
 
 from runtime_bundle import (
     MAX_ARCHIVE_BYTES,
+    SNAPSHOT_MEMORY_LIMIT,
     extract_verified,
     regular_file,
     open_directory,
     require_directory_identity,
     require_digest,
     runner_path,
+    snapshot_verified_fileobj,
     verify_bundle,
     tool_environment,
 )
@@ -95,9 +98,64 @@ def _remaining_download_time(deadline: float) -> float:
     return remaining
 
 
+class _ByteWriter(Protocol):
+    def write(self, data: bytes) -> int: ...
+
+
+class _SealableBytesIO(io.BytesIO):
+    def __init__(self) -> None:
+        super().__init__()
+        self._sealed = False
+
+    def seal(self) -> None:
+        self._sealed = True
+        self.seek(0)
+
+    def writable(self) -> bool:
+        return not self._sealed
+
+    def write(self, buffer: Any) -> int:
+        if self._sealed:
+            raise io.UnsupportedOperation("not writable")
+        return super().write(buffer)
+
+    def writelines(self, lines: Any) -> None:
+        if self._sealed:
+            raise io.UnsupportedOperation("not writable")
+        super().writelines(lines)
+
+    def truncate(self, size: int | None = None) -> int:
+        if self._sealed:
+            raise io.UnsupportedOperation("not writable")
+        return super().truncate(size)
+
+
+class _TeeMemoryWriter:
+    def __init__(self, output: BinaryIO, memory_limit: int) -> None:
+        self._output = output
+        self._memory_limit = memory_limit
+        self._size = 0
+        self.buffer: _SealableBytesIO | None = _SealableBytesIO()
+
+    def write(self, data: bytes) -> int:
+        if self.buffer is not None:
+            self._size += len(data)
+            if self._size <= self._memory_limit:
+                self.buffer.write(data)
+            else:
+                self.buffer.close()
+                self.buffer = None
+        return self._output.write(data)
+
+    def close_buffer(self) -> None:
+        if self.buffer is not None:
+            self.buffer.close()
+            self.buffer = None
+
+
 def _copy_download(
     source: BinaryIO,
-    output: BinaryIO,
+    output: _ByteWriter,
     max_bytes: int,
     *,
     deadline: float | None = None,
@@ -165,7 +223,7 @@ def _download_deadline() -> Iterator[float]:
 
 def _download_https(
     location: str,
-    output: BinaryIO,
+    output: _ByteWriter,
     token: str,
     allowed_origin: tuple[str, int] | None,
     max_bytes: int,
@@ -188,7 +246,7 @@ def _download_https(
 
 def _download_https_transfer(
     location: str,
-    output: BinaryIO,
+    output: _ByteWriter,
     token: str,
     allowed_origin: tuple[str, int] | None,
     max_bytes: int,
@@ -283,7 +341,7 @@ def _download_token_origin(token: str, origin: str) -> tuple[str, int] | None:
 
 def _copy_archive_source(
     location: str,
-    output: BinaryIO,
+    output: _ByteWriter,
     *,
     token: str,
     allowed_origin: tuple[str, int] | None,
@@ -348,6 +406,35 @@ def _validate_download_options(
     return allowed_origin, digest
 
 
+def _invoke_verified_callback(
+    staged: Path,
+    parent: int,
+    output_fd: int,
+    expected_sha256: str,
+    memory_buf: _SealableBytesIO | None,
+    on_verified_stream: Callable[[BinaryIO], None],
+) -> None:
+    if memory_buf is not None:
+        memory_buf.seal()
+        on_verified_stream(memory_buf)
+        return
+    ro_fd = os.open(
+        staged,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        dir_fd=parent,
+    )
+    try:
+        if not os.path.samestat(os.fstat(ro_fd), os.fstat(output_fd)):
+            raise ValueError("Download staging file changed before extraction")
+        with (
+            os.fdopen(ro_fd, "rb", closefd=False) as ro_stream,
+            snapshot_verified_fileobj(ro_stream, expected_sha256) as verified_stream,
+        ):
+            on_verified_stream(verified_stream)
+    finally:
+        os.close(ro_fd)
+
+
 def download_archive(
     location: str,
     destination: Path,
@@ -380,15 +467,20 @@ def download_archive(
     ) as parent:
         _check_download_destination(destination, parent, replace)
         staged = Path(".insomnia-download-" + secrets.token_hex(12))
-        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(staged, flags, 0o600, dir_fd=parent)
+        tee: _TeeMemoryWriter | None = None
         try:
-            with os.fdopen(descriptor, "w+b") as output:
+            with os.fdopen(descriptor, "wb") as output:
                 os.fchmod(output.fileno(), 0o600)
                 digest = hashlib.sha256() if expected_sha256 else None
+                writer: _ByteWriter = output
+                if on_verified_stream is not None:
+                    tee = _TeeMemoryWriter(output, SNAPSHOT_MEMORY_LIMIT)
+                    writer = tee
                 _copy_archive_source(
                     location,
-                    output,
+                    writer,
                     token=token,
                     allowed_origin=allowed_origin,
                     max_bytes=max_bytes,
@@ -398,27 +490,19 @@ def download_archive(
                 if digest is not None and digest.hexdigest() != expected_sha256:
                     raise ValueError("Inso archive failed SHA-256 verification")
                 output.flush()
-                if on_verified_stream is not None:
-                    ro_fd = os.open(
+                if on_verified_stream is not None and tee is not None:
+                    _invoke_verified_callback(
                         staged,
-                        os.O_RDONLY
-                        | getattr(os, "O_NOFOLLOW", 0)
-                        | getattr(os, "O_NONBLOCK", 0),
-                        dir_fd=parent,
+                        parent,
+                        output.fileno(),
+                        expected_sha256,
+                        tee.buffer,
+                        on_verified_stream,
                     )
-                    try:
-                        if not os.path.samestat(
-                            os.fstat(ro_fd), os.fstat(output.fileno())
-                        ):
-                            raise ValueError(
-                                "Download staging file changed before extraction"
-                            )
-                        with os.fdopen(ro_fd, "rb", closefd=False) as ro_stream:
-                            on_verified_stream(ro_stream)
-                    finally:
-                        os.close(ro_fd)
             _publish_download(staged, destination, parent, replace=replace)
         finally:
+            if tee is not None:
+                tee.close_buffer()
             try:
                 os.unlink(staged, dir_fd=parent)
             except FileNotFoundError:

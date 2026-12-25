@@ -848,6 +848,7 @@ def test_download_archive_rejects_replaced_staging_file(tmp_path, monkeypatch):
     def unexpected_callback(_stream):
         pytest.fail("must not invoke callback")
 
+    monkeypatch.setattr(install_runtime, "SNAPSHOT_MEMORY_LIMIT", 4)
     monkeypatch.setattr(install_runtime.os.path, "samestat", lambda *args: False)
     with pytest.raises(ValueError, match="staging file changed"):
         install_runtime.download_archive(
@@ -856,6 +857,86 @@ def test_download_archive_rejects_replaced_staging_file(tmp_path, monkeypatch):
             expected_sha256=digest,
             on_verified_stream=unexpected_callback,
         )
+
+
+def test_download_archive_callback_uses_sealed_memory_stream_despite_disk_rewrite(
+    tmp_path, monkeypatch
+):
+    payload = b"verified-bytes"
+    source = tmp_path / "src.bin"
+    source.write_bytes(payload)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    dest = cache_dir / "archive"
+    digest = hashlib.sha256(payload).hexdigest()
+    orig_invoke = install_runtime._invoke_verified_callback
+
+    def rewrite_then_invoke(*args, **kwargs):
+        staged = next(cache_dir.glob(".insomnia-download-*"))
+        with staged.open("r+b") as handle:
+            handle.write(b"tampered-bytes")
+            handle.flush()
+        return orig_invoke(*args, **kwargs)
+
+    observed = {}
+
+    def on_stream(stream):
+        observed["writable"] = stream.writable()
+        observed["data"] = stream.read()
+        with pytest.raises(io.UnsupportedOperation):
+            stream.write(b"x")
+        with pytest.raises(io.UnsupportedOperation):
+            stream.writelines([b"x"])
+        with pytest.raises(io.UnsupportedOperation):
+            stream.truncate(0)
+
+    monkeypatch.setattr(
+        install_runtime, "_invoke_verified_callback", rewrite_then_invoke
+    )
+    install_runtime.download_archive(
+        str(source),
+        dest,
+        expected_sha256=digest,
+        on_verified_stream=on_stream,
+    )
+    assert observed == {"writable": False, "data": payload}
+
+
+def test_download_archive_overflow_callback_rejects_in_place_staging_rewrite(
+    tmp_path, monkeypatch
+):
+    payload = b"verified-bytes"
+    source = tmp_path / "src.bin"
+    source.write_bytes(payload)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    dest = cache_dir / "archive"
+    location = str(source)
+    digest = hashlib.sha256(payload).hexdigest()
+    orig_invoke = install_runtime._invoke_verified_callback
+
+    def rewrite_then_invoke(*args, **kwargs):
+        staged = next(cache_dir.glob(".insomnia-download-*"))
+        with staged.open("r+b") as handle:
+            handle.write(b"tampered-bytes")
+            handle.flush()
+        return orig_invoke(*args, **kwargs)
+
+    def unexpected_callback(_stream):
+        pytest.fail("must not invoke callback on rewritten staging file")
+
+    monkeypatch.setattr(install_runtime, "SNAPSHOT_MEMORY_LIMIT", 4)
+    monkeypatch.setattr(
+        install_runtime, "_invoke_verified_callback", rewrite_then_invoke
+    )
+    with pytest.raises(ValueError, match="SHA-256"):
+        install_runtime.download_archive(
+            location,
+            dest,
+            expected_sha256=digest,
+            on_verified_stream=unexpected_callback,
+        )
+    assert not dest.exists()
 
 
 @pytest.mark.parametrize("kind", ["symlink", "dir", "fifo"])
