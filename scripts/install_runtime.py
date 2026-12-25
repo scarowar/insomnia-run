@@ -114,19 +114,20 @@ class _SealableBytesIO(io.BytesIO):
     def writable(self) -> bool:
         return not self._sealed
 
-    def write(self, buffer: Any) -> int:
+    def _require_writable(self) -> None:
         if self._sealed:
             raise io.UnsupportedOperation("not writable")
+
+    def write(self, buffer: Any) -> int:
+        self._require_writable()
         return super().write(buffer)
 
     def writelines(self, lines: Any) -> None:
-        if self._sealed:
-            raise io.UnsupportedOperation("not writable")
+        self._require_writable()
         super().writelines(lines)
 
     def truncate(self, size: int | None = None) -> int:
-        if self._sealed:
-            raise io.UnsupportedOperation("not writable")
+        self._require_writable()
         return super().truncate(size)
 
 
