@@ -395,6 +395,8 @@ def staged_single_binary_from_stream(
                     "Verified archive must contain exactly one inso binary"
                 )
             os.fchmod(staged_fd, 0o700)
+            if not os.environ.get("RUNNER_TEMP"):
+                os.fsync(staged_fd)
             fd = staged_fd
             staged_fd = None
             os.close(fd)

@@ -15,7 +15,7 @@ import sysconfig
 import tempfile
 import tarfile
 import time
-from typing import Any, BinaryIO, Callable, Iterator, Protocol
+from typing import Any, BinaryIO, Callable, Iterator, Protocol, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -30,6 +30,7 @@ from runtime_bundle import (
     require_directory_identity,
     require_digest,
     runner_path,
+    sha256_file,
     snapshot_verified_fileobj,
     verify_bundle,
     tool_environment,
@@ -102,6 +103,29 @@ class _ByteWriter(Protocol):
     def write(self, data: bytes) -> int: ...
 
 
+_NOT_WRITABLE = "not writable"
+
+
+class _ReadOnlyStream:
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def writable(self) -> bool:
+        return False
+
+    def write(self, buffer: Any) -> int:
+        raise io.UnsupportedOperation(_NOT_WRITABLE)
+
+    def writelines(self, lines: Any) -> None:
+        raise io.UnsupportedOperation(_NOT_WRITABLE)
+
+    def truncate(self, size: int | None = None) -> int:
+        raise io.UnsupportedOperation(_NOT_WRITABLE)
+
+
 class _SealableBytesIO(io.BytesIO):
     def __init__(self) -> None:
         super().__init__()
@@ -116,7 +140,7 @@ class _SealableBytesIO(io.BytesIO):
 
     def _require_writable(self) -> None:
         if self._sealed:
-            raise io.UnsupportedOperation("not writable")
+            raise io.UnsupportedOperation(_NOT_WRITABLE)
 
     def write(self, buffer: Any) -> int:
         self._require_writable()
@@ -431,7 +455,7 @@ def _invoke_verified_callback(
             os.fdopen(ro_fd, "rb", closefd=False) as ro_stream,
             snapshot_verified_fileobj(ro_stream, expected_sha256) as verified_stream,
         ):
-            on_verified_stream(verified_stream)
+            on_verified_stream(cast(BinaryIO, _ReadOnlyStream(verified_stream)))
     finally:
         os.close(ro_fd)
 
@@ -500,6 +524,11 @@ def download_archive(
                         tee.buffer,
                         on_verified_stream,
                     )
+            if (
+                expected_sha256
+                and sha256_file(staged, dir_fd=parent) != expected_sha256
+            ):
+                raise ValueError("Inso archive failed SHA-256 verification")
             _publish_download(staged, destination, parent, replace=replace)
         finally:
             if tee is not None:

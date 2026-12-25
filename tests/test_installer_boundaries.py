@@ -893,6 +893,39 @@ def test_download_archive_callback_uses_sealed_memory_stream_despite_disk_rewrit
     monkeypatch.setattr(
         install_runtime, "_invoke_verified_callback", rewrite_then_invoke
     )
+    location = str(source)
+    with pytest.raises(ValueError, match="SHA-256"):
+        install_runtime.download_archive(
+            location,
+            dest,
+            expected_sha256=digest,
+            on_verified_stream=on_stream,
+        )
+    assert observed == {"writable": False, "data": payload}
+    assert not dest.exists()
+
+
+def test_download_archive_overflow_callback_receives_read_only_stream(
+    tmp_path, monkeypatch
+):
+    payload = b"verified-bytes"
+    source = tmp_path / "src.bin"
+    source.write_bytes(payload)
+    dest = tmp_path / "cache" / "archive"
+    digest = hashlib.sha256(payload).hexdigest()
+    observed = {}
+
+    def on_stream(stream):
+        observed["writable"] = stream.writable()
+        observed["data"] = stream.read()
+        with pytest.raises(io.UnsupportedOperation):
+            stream.write(b"x")
+        with pytest.raises(io.UnsupportedOperation):
+            stream.writelines([b"x"])
+        with pytest.raises(io.UnsupportedOperation):
+            stream.truncate(0)
+
+    monkeypatch.setattr(install_runtime, "SNAPSHOT_MEMORY_LIMIT", 4)
     install_runtime.download_archive(
         str(source),
         dest,
@@ -900,6 +933,7 @@ def test_download_archive_callback_uses_sealed_memory_stream_despite_disk_rewrit
         on_verified_stream=on_stream,
     )
     assert observed == {"writable": False, "data": payload}
+    assert dest.read_bytes() == payload
 
 
 def test_download_archive_overflow_callback_rejects_in_place_staging_rewrite(
