@@ -334,7 +334,7 @@ def _stage_binary_file(
             os.fchmod(descriptor, 0o600)
             _write_stream_to_fd(member_stream, output, size)
             output.flush()
-    except Exception:
+    except BaseException:
         os.close(descriptor)
         raise
     return descriptor
@@ -349,10 +349,12 @@ def extract_single_binary_from_stream(
     max_members: int = MAX_ARCHIVE_MEMBERS,
 ) -> Path:
     """Validate an entire archive stream and atomically install one binary."""
-    if PurePosixPath(binary_name).name != binary_name or binary_name in (
-        "",
-        ".",
-        "..",
+    if (
+        PurePosixPath(binary_name).name != binary_name
+        or binary_name in ("", ".", "..")
+        or "\\" in binary_name
+        or ":" in binary_name
+        or any(ord(char) < 32 or ord(char) == 127 for char in binary_name)
     ):
         raise ValueError("Binary name must be a single filename")
     if destination.is_symlink():
@@ -386,8 +388,9 @@ def extract_single_binary_from_stream(
                     "Verified archive must contain exactly one inso binary"
                 )
             os.fchmod(staged_fd, 0o700)
-            os.close(staged_fd)
+            fd = staged_fd
             staged_fd = None
+            os.close(fd)
             require_directory_identity(destination, parent)
             os.replace(staged, binary_name, src_dir_fd=parent, dst_dir_fd=parent)
         finally:
@@ -404,19 +407,68 @@ def _open_snapshot_file(
     scratch_dir: Path | None,
 ) -> tuple[tempfile.TemporaryDirectory[str], BinaryIO]:
     scratch = tempfile.TemporaryDirectory(prefix=".insomnia-verify-", dir=scratch_dir)
+    descriptor: int | None = None
     output: BinaryIO | None = None
     try:
         snapshot = Path(scratch.name) / "archive"
         flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(snapshot, flags, 0o600)
         output = os.fdopen(descriptor, "w+b")
+        descriptor = None
         os.fchmod(output.fileno(), 0o600)
         return scratch, output
-    except Exception:
+    except BaseException:
         if output is not None:
             output.close()
+        elif descriptor is not None:
+            os.close(descriptor)
         scratch.cleanup()
         raise
+
+
+@contextmanager
+def snapshot_verified_fileobj(
+    source: BinaryIO,
+    checksum: str,
+    *,
+    scratch_dir: Path | None = None,
+    max_bytes: int = MAX_ARCHIVE_BYTES,
+    memory_limit: int = _SNAPSHOT_MEMORY_LIMIT,
+) -> Iterator[BinaryIO]:
+    """Buffer or spill an open archive stream, verify SHA-256, and yield at offset 0."""
+    expected = require_digest(checksum)
+    scratch: tempfile.TemporaryDirectory[str] | None = None
+    initial_buf = io.BytesIO()
+    memory_buf: io.BytesIO | None = initial_buf
+    output: BinaryIO = initial_buf
+    try:
+        digest = hashlib.sha256()
+        size = 0
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            size += len(block)
+            if size > max_bytes:
+                raise ValueError("Archive size limit exceeded")
+            if memory_buf is not None and size > memory_limit:
+                scratch, disk_output = _open_snapshot_file(scratch_dir)
+                old_buf = memory_buf
+                memory_buf = None
+                output = disk_output
+                try:
+                    with old_buf.getbuffer() as view:
+                        disk_output.write(view)
+                finally:
+                    old_buf.close()
+            digest.update(block)
+            output.write(block)
+        if digest.hexdigest() != expected:
+            raise ValueError("Archive failed SHA-256 verification")
+        output.flush()
+        output.seek(0)
+        yield output
+    finally:
+        output.close()
+        if scratch is not None:
+            scratch.cleanup()
 
 
 @contextmanager
@@ -430,35 +482,18 @@ def snapshot_verified_stream(
     memory_limit: int = _SNAPSHOT_MEMORY_LIMIT,
 ) -> Iterator[BinaryIO]:
     """Buffer or spill a regular archive, verify SHA-256, and yield at offset 0."""
-    expected = require_digest(checksum)
-    scratch: tempfile.TemporaryDirectory[str] | None = None
-    memory_buf: io.BytesIO | None = io.BytesIO()
-    output: BinaryIO = memory_buf
-    try:
-        with regular_file(archive, dir_fd=archive_dir_fd) as source:
-            digest = hashlib.sha256()
-            size = 0
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                size += len(block)
-                if size > max_bytes:
-                    raise ValueError("Archive size limit exceeded")
-                if memory_buf is not None and size > memory_limit:
-                    scratch, disk_output = _open_snapshot_file(scratch_dir)
-                    disk_output.write(memory_buf.getvalue())
-                    memory_buf.close()
-                    memory_buf = None
-                    output = disk_output
-                digest.update(block)
-                output.write(block)
-        if digest.hexdigest() != expected:
-            raise ValueError("Archive failed SHA-256 verification")
-        output.flush()
-        output.seek(0)
-        yield output
-    finally:
-        output.close()
-        if scratch is not None:
-            scratch.cleanup()
+    require_digest(checksum)
+    with (
+        regular_file(archive, dir_fd=archive_dir_fd) as source,
+        snapshot_verified_fileobj(
+            source,
+            checksum,
+            scratch_dir=scratch_dir,
+            max_bytes=max_bytes,
+            memory_limit=memory_limit,
+        ) as stream,
+    ):
+        yield stream
 
 
 def extract_verified(

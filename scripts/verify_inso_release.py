@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import tarfile
+from typing import BinaryIO, Callable
 import zipfile
 
 from install_runtime import download_archive
@@ -19,6 +20,7 @@ from runtime_bundle import (
     open_directory,
     regular_file,
     require_directory_identity,
+    snapshot_verified_fileobj,
     snapshot_verified_stream,
 )
 
@@ -93,13 +95,16 @@ def _try_install_from_cache(
         return True
     with ExitStack() as stack:
         try:
-            stream = stack.enter_context(
-                snapshot_verified_stream(archive, digest, archive_dir_fd=parent)
-            )
+            source = stack.enter_context(regular_file(archive, dir_fd=parent))
         except FileNotFoundError:
             return False
+        try:
+            stream = stack.enter_context(snapshot_verified_fileobj(source, digest))
         except ValueError as error:
-            if str(error) != "Archive failed SHA-256 verification":
+            if str(error) not in (
+                "Archive failed SHA-256 verification",
+                "Archive size limit exceeded",
+            ):
                 raise
             return True
         require_directory_identity(args.cache_directory, parent)
@@ -116,11 +121,14 @@ def _install_cached_release(
             return
         if cache_exists and args.offline_install:
             raise ValueError("Inso archive failed SHA-256 verification")
-        callback = (
-            (lambda stream: extract_single_binary_from_stream(stream, args.install_dir))
-            if args.install_dir
-            else None
-        )
+        callback: Callable[[BinaryIO], None] | None = None
+        if args.install_dir:
+            install_dir = args.install_dir
+
+            def _extract_callback(stream: BinaryIO) -> None:
+                extract_single_binary_from_stream(stream, install_dir)
+
+            callback = _extract_callback
         download_archive(
             location,
             args.cache_directory / "archive",

@@ -399,8 +399,24 @@ def download_archive(
                     raise ValueError("Inso archive failed SHA-256 verification")
                 output.flush()
                 if on_verified_stream is not None:
-                    output.seek(0)
-                    on_verified_stream(output)
+                    ro_fd = os.open(
+                        staged,
+                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=parent,
+                    )
+                    try:
+                        if not os.path.samestat(
+                            os.fstat(ro_fd), os.fstat(output.fileno())
+                        ):
+                            raise ValueError(
+                                "Download staging file changed before extraction"
+                            )
+                        ro_stream = os.fdopen(ro_fd, "rb")
+                    except BaseException:
+                        os.close(ro_fd)
+                        raise
+                    with ro_stream:
+                        on_verified_stream(ro_stream)
             _publish_download(staged, destination, parent, replace=replace)
         finally:
             try:

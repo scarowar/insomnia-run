@@ -256,7 +256,7 @@ def test_cache_parent_swap_cannot_delete_outside_file(tmp_path, monkeypatch):
     outside.mkdir()
     sentinel = outside / "archive"
     sentinel.write_bytes(b"outside sentinel")
-    original_snapshot = verify_inso_release.snapshot_verified_stream
+    original_snapshot = verify_inso_release.snapshot_verified_fileobj
 
     def snapshot_then_swap(*args, **kwargs):
         ctx = original_snapshot(*args, **kwargs)
@@ -269,7 +269,7 @@ def test_cache_parent_swap_cannot_delete_outside_file(tmp_path, monkeypatch):
 
     monkeypatch.setenv("RUNNER_TEMP", str(runner))
     monkeypatch.setattr(
-        verify_inso_release, "snapshot_verified_stream", snapshot_then_swap
+        verify_inso_release, "snapshot_verified_fileobj", snapshot_then_swap
     )
     monkeypatch.setattr(verify_inso_release, "expected_digest", lambda *args: "a" * 64)
     monkeypatch.setattr(verify_inso_release, "download_archive", stop)
@@ -282,11 +282,14 @@ def test_cache_parent_swap_cannot_delete_outside_file(tmp_path, monkeypatch):
             "inso-linux-x64-13.3.1.tar.xz",
             "--cache-directory",
             str(cached.parent),
+            "--install-dir",
+            str(runner / "bin"),
         ],
     )
     with pytest.raises(SystemExit) as excinfo:
         verify_inso_release.main()
     assert excinfo.value.code == 1
+    assert (runner / "previous").exists()
     assert sentinel.read_bytes() == b"outside sentinel"
 
 
@@ -652,25 +655,37 @@ def test_download_archive_verifies_sha256_before_callback_and_publish(
         return orig_publish(*args, **kwargs)
 
     monkeypatch.setattr(install_runtime, "_publish_download", record_publish)
+    location = str(source)
+    dest = tmp_path / "cache" / "archive"
+
+    def record_callback(_stream):
+        events.append("callback")
+
     with pytest.raises(ValueError, match="SHA-256"):
         install_runtime.download_archive(
-            str(source),
-            tmp_path / "cache" / "archive",
+            location,
+            dest,
             expected_sha256="a" * 64,
-            on_verified_stream=lambda _s: events.append("callback"),
+            on_verified_stream=record_callback,
         )
     assert events == []
-    assert not (tmp_path / "cache" / "archive").exists()
+    assert not dest.exists()
 
 
 def test_download_archive_requires_digest_for_verified_stream_callback(tmp_path):
     source = tmp_path / "src.bin"
     source.write_bytes(b"payload")
+    location = str(source)
+    dest = tmp_path / "cache" / "archive"
+
+    def noop(_stream):
+        return None
+
     with pytest.raises(ValueError, match="trusted digest"):
         install_runtime.download_archive(
-            str(source),
-            tmp_path / "cache" / "archive",
-            on_verified_stream=lambda _s: None,
+            location,
+            dest,
+            on_verified_stream=noop,
         )
 
 
@@ -689,13 +704,111 @@ def test_snapshot_verified_stream_spills_to_disk_and_cleans_up(tmp_path):
     assert list(scratch_root.iterdir()) == []
 
 
-@pytest.mark.parametrize("binary_name", ["../inso", "a/inso", "", ".", ".."])
+def test_snapshot_verified_fileobj_closes_spill_fd_on_write_error(
+    tmp_path, monkeypatch
+):
+    closed = []
+    cleaned = []
+
+    class FakeScratch:
+        def cleanup(self):
+            cleaned.append(True)
+
+    class FailingDisk:
+        def write(self, _data):
+            raise OSError(28, "No space left on device")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(
+        runtime_bundle,
+        "_open_snapshot_file",
+        lambda _scratch_dir: (FakeScratch(), FailingDisk()),
+    )
+    payload_stream = io.BytesIO(b"0123456789abcdef")
+    digest = "a" * 64
+    stream_ctx = runtime_bundle.snapshot_verified_fileobj(
+        payload_stream, digest, memory_limit=4
+    )
+    with pytest.raises(OSError, match="No space left on device"):
+        with stream_ctx:
+            pass
+    assert closed == [True]
+    assert cleaned == [True]
+
+
+@pytest.mark.parametrize(
+    "binary_name",
+    ["../inso", "a/inso", "", ".", "..", "inso\\x", "a:b", "inso\n", "a\x00b"],
+)
 def test_extract_single_binary_rejects_invalid_binary_name(tmp_path, binary_name):
     stream = _make_tar_stream([("inso", b"ok", "file")])
+    dest = tmp_path / "bin"
     with pytest.raises(ValueError, match="single filename"):
         runtime_bundle.extract_single_binary_from_stream(
-            stream, tmp_path / "bin", binary_name=binary_name
+            stream, dest, binary_name=binary_name
         )
+
+
+def test_cached_release_spill_file_not_found_does_not_download(tmp_path, monkeypatch):
+    import argparse
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    (cache_dir / "archive").write_bytes(b"present-archive")
+
+    def missing_tmpdir(*args, **kwargs):
+        raise FileNotFoundError("missing TMPDIR")
+
+    monkeypatch.setattr(
+        verify_inso_release, "snapshot_verified_fileobj", missing_tmpdir
+    )
+    monkeypatch.setattr(
+        verify_inso_release,
+        "download_archive",
+        lambda *args, **kwargs: pytest.fail("spill ENOENT must not trigger download"),
+    )
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=tmp_path / "bin",
+        download_token_origin="",
+        download_origin=[],
+        offline_install=False,
+    )
+    location = str(tmp_path / "src")
+    digest = "a" * 64
+    with pytest.raises(FileNotFoundError, match="missing TMPDIR"):
+        verify_inso_release._install_cached_release(args, location, digest)
+
+
+def test_cached_release_oversized_corrupt_cache_recovers_online(tmp_path, monkeypatch):
+    import argparse
+
+    tar_buf = _make_tar_stream([("inso", b"recovered", "file")])
+    raw = tar_buf.getvalue()
+    digest = hashlib.sha256(raw).hexdigest()
+    source = tmp_path / "source.tar.xz"
+    source.write_bytes(raw)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    (cache_dir / "archive").write_bytes(b"corrupt")
+    install_dir = tmp_path / "bin"
+
+    def oversized(*args, **kwargs):
+        raise ValueError("Archive size limit exceeded")
+
+    monkeypatch.setattr(verify_inso_release, "snapshot_verified_fileobj", oversized)
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=install_dir,
+        download_token_origin="",
+        download_origin=[],
+        offline_install=False,
+    )
+    verify_inso_release._install_cached_release(args, str(source), digest)
+    assert (install_dir / "inso").read_bytes() == b"recovered"
+    assert (cache_dir / "archive").read_bytes() == raw
 
 
 def test_download_archive_invokes_callback_with_verified_stream(tmp_path):
@@ -707,6 +820,7 @@ def test_download_archive_invokes_callback_with_verified_stream(tmp_path):
 
     def on_stream(stream):
         seen.append(dest.exists())
+        seen.append(stream.writable())
         seen.append(stream.read())
 
     install_runtime.download_archive(
@@ -715,8 +829,29 @@ def test_download_archive_invokes_callback_with_verified_stream(tmp_path):
         expected_sha256=hashlib.sha256(payload).hexdigest(),
         on_verified_stream=on_stream,
     )
-    assert seen == [False, payload]
+    assert seen == [False, False, payload]
     assert dest.read_bytes() == payload
+
+
+def test_download_archive_rejects_replaced_staging_file(tmp_path, monkeypatch):
+    payload = b"verified-bytes"
+    source = tmp_path / "src.bin"
+    source.write_bytes(payload)
+    location = str(source)
+    dest = tmp_path / "cache" / "archive"
+    digest = hashlib.sha256(payload).hexdigest()
+
+    def unexpected_callback(_stream):
+        pytest.fail("must not invoke callback")
+
+    monkeypatch.setattr(install_runtime.os.path, "samestat", lambda *args: False)
+    with pytest.raises(ValueError, match="staging file changed"):
+        install_runtime.download_archive(
+            location,
+            dest,
+            expected_sha256=digest,
+            on_verified_stream=unexpected_callback,
+        )
 
 
 @pytest.mark.parametrize("kind", ["symlink", "dir", "fifo"])
@@ -749,10 +884,10 @@ def test_cached_release_rejects_non_regular_cache_without_download(
         download_origin=[],
         offline_install=False,
     )
+    location = str(tmp_path / "src")
+    digest = "a" * 64
     with pytest.raises((ValueError, OSError)):
-        verify_inso_release._install_cached_release(
-            args, str(tmp_path / "src"), "a" * 64
-        )
+        verify_inso_release._install_cached_release(args, location, digest)
 
 
 def test_cached_release_cache_hit_without_install_dir_skips_snapshot(
@@ -815,8 +950,9 @@ def test_cached_release_extract_file_not_found_does_not_download(tmp_path, monke
         download_origin=[],
         offline_install=False,
     )
+    location = str(tmp_path / "src")
     with pytest.raises(FileNotFoundError, match="destination missing"):
-        verify_inso_release._install_cached_release(args, str(tmp_path / "src"), digest)
+        verify_inso_release._install_cached_release(args, location, digest)
 
 
 @pytest.mark.parametrize("content", ["[]", '{"asset": 123}'])
@@ -850,8 +986,11 @@ def test_cached_release_corrupt_offline_fails_online_recovers_single_pass(
         download_origin=[],
         offline_install=True,
     )
+    source_location = str(source)
     with pytest.raises(ValueError, match="SHA-256"):
-        verify_inso_release._install_cached_release(offline_args, str(source), digest)
+        verify_inso_release._install_cached_release(
+            offline_args, source_location, digest
+        )
 
     monkeypatch.setattr(
         verify_inso_release,
