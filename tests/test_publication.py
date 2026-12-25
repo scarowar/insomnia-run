@@ -884,38 +884,53 @@ def test_mutation_replies_require_numeric_comment_identity(
     assert publish(context, scope, transport).status == "warning"
 
 
-class HttpResponse:
-    def __init__(self, status=200, payload=b"{}"):
+class FakeClientResponse:
+    def __init__(self, status=200, payload=b"{}", *, will_close=False):
         self.status = status
         self.payload = payload
         self.read_sizes = []
         self.closed = False
+        self.will_close = will_close
+
+    def isclosed(self):
+        return self.closed
 
     def read(self, size):
         self.read_sizes.append(size)
+        if len(self.payload) <= size:
+            self.closed = True
         return self.payload[:size]
 
     def close(self):
         self.closed = True
 
 
-class HttpOpener:
-    def __init__(self, response, error=None):
-        self.response = response
+class FakeConnection:
+    def __init__(self, responses, *, error=None):
+        self.responses = list(responses)
         self.error = error
         self.requests = []
+        self.closed = False
+        self.sock = None
 
-    def open(self, request, *, timeout):
-        from urllib.error import HTTPError
+    def connect(self):
+        return None
 
-        self.requests.append((request, timeout))
-        if self.error:
+    def set_tunnel(self, host, port=None, headers=None):
+        return None
+
+    def request(self, method, target, body=None, headers=None):
+        self.requests.append((method, target, body, dict(headers or {})))
+        if self.error is not None:
             raise self.error
-        if self.response.status not in {200, 201}:
-            raise HTTPError(
-                request.full_url, self.response.status, "denied", {}, self.response
-            )
-        return self.response
+
+    def getresponse(self):
+        if not self.responses:
+            raise RuntimeError("No fake responses left")
+        return self.responses.pop(0)
+
+    def close(self):
+        self.closed = True
 
 
 @pytest.mark.parametrize(
@@ -925,34 +940,43 @@ class HttpOpener:
         (201, b'{"id":2}'),
         (302, b"private redirect"),
         (403, b"private error"),
+        (500, b"server error"),
     ],
 )
 def test_https_adapter_is_bounded_and_does_not_follow_redirects(
     monkeypatch, status, payload
 ):
-    response = HttpResponse(status, payload)
-    opener = HttpOpener(response)
-    constructors = []
+    response = FakeClientResponse(status, payload)
+    conn = FakeConnection([response])
+    captured = []
 
-    def build(handler):
-        constructors.append(handler)
-        return opener
+    def make_conn(target, proxy, cert_file=None, cert_dir=None):
+        captured.append((target, proxy))
+        return conn
 
-    monkeypatch.setattr(publication, "build_opener", build)
-    result = publication._https_transport(
-        "GET",
-        "https://api.acme.ghe.com/repos/a/b?per_page=100&page=1",
-        {"Authorization": "Bearer synthetic"},
-        None,
-    )
-    assert len(constructors) == 1
-    assert constructors[0].redirect_request(None, None, None, None, None, None) is None
-    assert len(opener.requests) == 1
-    request, timeout = opener.requests[0]
-    assert timeout == 15
-    assert request.full_url == "https://api.acme.ghe.com/repos/a/b?per_page=100&page=1"
-    assert request.get_header("Authorization") == "Bearer synthetic"
+    pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(pool, "_open_connection", make_conn)
+    with pool:
+        result = pool(
+            "GET",
+            "https://api.acme.ghe.com/repos/a/b?per_page=100&page=1",
+            {
+                "Authorization": "Bearer synthetic",
+                "Proxy-Authorization": "Basic leak",
+            },
+            None,
+        )
+    assert len(captured) == 1
+    assert captured[0][0].path_and_query == "/repos/a/b?per_page=100&page=1"
+    assert len(conn.requests) == 1
+    method, target, _body, headers = conn.requests[0]
+    assert method == "GET"
+    assert target == "/repos/a/b?per_page=100&page=1"
+    assert headers["Authorization"] == "Bearer synthetic"
+    assert "Proxy-Authorization" not in headers
+    assert "Accept-Encoding" not in headers
     assert response.closed
+    assert conn.closed
     assert result.status == status
     if status in {200, 201}:
         assert result.data == json.loads(payload)
@@ -968,20 +992,277 @@ def test_https_adapter_is_bounded_and_does_not_follow_redirects(
     ids=["invalid-json", "oversized-json"],
 )
 def test_https_adapter_closes_after_bad_or_excessive_response(monkeypatch, payload):
-    response = HttpResponse(payload=payload)
-    opener = HttpOpener(response)
-    monkeypatch.setattr(publication, "build_opener", lambda *args: opener)
-    with pytest.raises(ValueError):
-        publication._https_transport("GET", "https://api.github.com/user", {}, None)
+    response = FakeClientResponse(payload=payload)
+    conn = FakeConnection([response])
+    pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(pool, "_open_connection", lambda target, proxy, *_: conn)
+    with pool:
+        with pytest.raises(ValueError):
+            pool("GET", "https://api.github.com/user", {}, None)
     assert response.closed
+    assert conn.closed
 
 
 def test_https_adapter_propagates_connection_failure(monkeypatch):
-    opener = HttpOpener(HttpResponse(), OSError("private payload"))
-    monkeypatch.setattr(publication, "build_opener", lambda *args: opener)
-    with pytest.raises(OSError):
-        publication._https_transport("GET", "https://api.github.com/user", {}, None)
-    assert len(opener.requests) == 1
+    conn = FakeConnection([], error=OSError("private payload"))
+    pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(pool, "_open_connection", lambda target, proxy, *_: conn)
+    with pool:
+        with pytest.raises(OSError):
+            pool("GET", "https://api.github.com/user", {}, None)
+    assert len(conn.requests) == 1
+    assert conn.closed
+
+
+def test_pool_reuses_keep_alive_connections_and_discards_non_reusable(monkeypatch):
+    resp_ok_1 = FakeClientResponse(200, b'{"step":1}', will_close=False)
+    resp_ok_2 = FakeClientResponse(201, b'{"step":2}', will_close=False)
+    resp_close = FakeClientResponse(200, b'{"step":3}', will_close=True)
+    resp_err = FakeClientResponse(500, b"boom", will_close=False)
+    conn_1 = FakeConnection([resp_ok_1, resp_ok_2, resp_close])
+    conn_2 = FakeConnection([resp_err])
+    created = [conn_1, conn_2]
+    pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(
+        pool, "_open_connection", lambda target, proxy, *_: created.pop(0)
+    )
+    with pool:
+        first = pool("GET", "https://api.github.com/one", {}, None)
+        second = pool("POST", "https://api.github.com/two", {}, b"{}")
+        third = pool("GET", "https://api.github.com/three", {}, None)
+        fourth = pool("GET", "https://api.github.com/four", {}, None)
+    assert first.status == 200
+    assert second.status == 201
+    assert third.status == 200
+    assert fourth.status == 500
+    assert len(conn_1.requests) == 3
+    assert len(conn_2.requests) == 1
+    assert conn_1.closed
+    assert conn_2.closed
+
+
+def test_pool_closes_all_connections_on_exit_and_has_no_module_global(monkeypatch):
+    assert not hasattr(publication, "_GLOBAL_POOL")
+    resp = FakeClientResponse(200, b'{"ok":true}', will_close=False)
+    conn = FakeConnection([resp])
+    pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(pool, "_open_connection", lambda target, proxy, *_: conn)
+    with pytest.raises(RuntimeError):
+        with pool:
+            pool("GET", "https://api.github.com/one", {}, None)
+            assert not conn.closed
+            raise RuntimeError("boom")
+    assert conn.closed
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_pool_retries_once_on_dropped_reused_idempotent_request(monkeypatch, method):
+    first_conn = FakeConnection([FakeClientResponse(200, b'{"ok":true}')])
+    fresh_conn = FakeConnection([FakeClientResponse(200, b'{"retried":true}')])
+    created = [first_conn, fresh_conn]
+    pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(
+        pool, "_open_connection", lambda target, proxy, *_: created.pop(0)
+    )
+    with pool:
+        pool("GET", "https://api.github.com/warm", {}, None)
+        first_conn.error = ConnectionResetError("stale pipe dropped")
+        result = pool(method, "https://api.github.com/read", {}, None)
+    assert result.data == {"retried": True}
+    assert first_conn.closed
+    assert fresh_conn.closed
+    assert len(fresh_conn.requests) == 1
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+def test_pool_never_retries_dropped_reused_write_request(monkeypatch, method):
+    first_conn = FakeConnection([FakeClientResponse(200, b'{"ok":true}')])
+    calls = []
+
+    def make_conn(target, proxy, cert_file=None, cert_dir=None):
+        calls.append(target)
+        return first_conn
+
+    pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(pool, "_open_connection", make_conn)
+    with pool:
+        pool("GET", "https://api.github.com/warm", {}, None)
+        first_conn.error = ConnectionResetError("dropped after write")
+        with pytest.raises(ConnectionResetError):
+            pool(method, "https://api.github.com/write", {}, b'{"body":"hi"}')
+    assert len(calls) == 1
+    assert first_conn.closed
+
+
+def test_pool_never_retries_fresh_connection_get_failure(monkeypatch):
+    conn = FakeConnection([], error=ConnectionResetError("fresh failure"))
+    calls = []
+
+    def make_conn(target, proxy, cert_file=None, cert_dir=None):
+        calls.append(target)
+        return conn
+
+    pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(pool, "_open_connection", make_conn)
+    with pool:
+        with pytest.raises(ConnectionResetError):
+            pool("GET", "https://api.github.com/read", {}, None)
+    assert len(calls) == 1
+    assert conn.closed
+
+
+def test_pool_never_retries_timeout_on_reused_get(monkeypatch):
+    first_conn = FakeConnection([FakeClientResponse(200, b'{"ok":true}')])
+    calls = []
+
+    def make_conn(target, proxy, cert_file=None, cert_dir=None):
+        calls.append(target)
+        return first_conn
+
+    pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(pool, "_open_connection", make_conn)
+    with pool:
+        pool("GET", "https://api.github.com/warm", {}, None)
+        first_conn.error = TimeoutError("stalled read")
+        with pytest.raises(TimeoutError):
+            pool("GET", "https://api.github.com/slow", {}, None)
+    assert len(calls) == 1
+    assert first_conn.closed
+
+
+def test_publish_pr_comment_reuses_single_tls_handshake_on_loopback(
+    context, scope, tmp_path, monkeypatch
+):
+    import shutil
+    import socket
+    import ssl
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        pytest.skip("openssl is required to generate ephemeral loopback TLS cert")
+
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    subprocess.run(
+        [
+            openssl_bin,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    server_ctx.load_cert_chain(str(cert), str(key))
+    handshakes = []
+    requests_seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            return None
+
+        def _send_json(self, status, payload):
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            requests_seen.append(("GET", self.path))
+            if "/pulls/" in self.path:
+                self._send_json(200, context.event["pull_request"])
+            else:
+                self._send_json(200, [])
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            requests_seen.append(("POST", self.path))
+            if self.path.endswith("/graphql"):
+                self._send_json(
+                    200, {"data": {"viewer": {"databaseId": 77, "login": "bot"}}}
+                )
+            else:
+                self._send_json(201, {"id": 999})
+
+    class CountingTLSServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+        def get_request(self):
+            newsock, addr = super().get_request()
+            try:
+                newsock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                tls_sock = server_ctx.wrap_socket(newsock, server_side=True)
+            except Exception:
+                newsock.close()
+                raise
+            handshakes.append(1)
+            return tls_sock, addr
+
+    with CountingTLSServer(("127.0.0.1", 0), Handler) as server:
+        port = server.server_address[1]
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+            monkeypatch.delenv("no_proxy", raising=False)
+            monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+            monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+            monkeypatch.setattr(
+                publication,
+                "github_api_url",
+                lambda _url: f"https://127.0.0.1:{port}",
+            )
+            untrusted = publication.publish_pr_comment(
+                context=context,
+                scope=scope,
+                generation=CommentGeneration(1, 1),
+                redacted_body="report",
+                token="synthetic",
+            )
+            assert untrusted.status == "warning"
+            requests_seen.clear()
+            handshakes.clear()
+
+            monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+            result = publication.publish_pr_comment(
+                context=context,
+                scope=scope,
+                generation=CommentGeneration(1, 1),
+                redacted_body="report",
+                token="synthetic",
+            )
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)
+
+    assert result.status == "created"
+    assert result.comment_id == "999"
+    assert len(requests_seen) == 4
+    assert len(handshakes) == 1
 
 
 @pytest.fixture

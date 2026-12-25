@@ -1,20 +1,22 @@
 """Optional GitHub publication; callers supply already-redacted report content."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import closing
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeGuard
-from urllib.parse import urlsplit
-from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard
+from urllib.parse import unquote, urlsplit
 
 from .privacy import escape_workflow_command
+
+if TYPE_CHECKING:
+    import ssl
 
 
 COMMENT_WARNING = (
@@ -26,6 +28,11 @@ _MAX_COMMENT_BYTES = 65_000
 _MAX_COMMENT_PAGES = 100
 _GHES_API_PATH = "/api/v3"
 _INVALID_PR_NUMBER = "Invalid pull request number."
+_REQUEST_TIMEOUT_SECONDS = 15.0
+_HTTPS_SCHEME = "https"
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_PROXY_ENV_VARS = ("https_proxy", "HTTPS_PROXY")
 _GENERATION = re.compile(
     r"<!-- insomnia-run:generation:v1:([1-9]\d{0,19}):([1-9]\d{0,19}) -->",
     re.ASCII,
@@ -146,28 +153,413 @@ def comment_marker(scope: CommentScope) -> str:
     return f"<!-- insomnia-run:comment:v1:{digest} -->"
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+@dataclass(frozen=True)
+class _RequestTarget:
+    scheme: str
+    host: str
+    port: int
+    path_and_query: str
+
+
+@dataclass(frozen=True)
+class _ProxySpec:
+    host: str
+    port: int
+    auth_header: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class _PoolKey:
+    scheme: str
+    host: str
+    port: int
+    proxy_host: str | None
+    proxy_port: int | None
+    proxy_auth_digest: str
+    cert_file: str | None
+    cert_dir: str | None
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(c) < 32 or ord(c) == 127 for c in value)
+
+
+def _has_whitespace_or_control_chars(value: str) -> bool:
+    return any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)
+
+
+def _is_loopback_host(host: str) -> bool:
+    return host.lower().removesuffix(".") in _LOOPBACK_HOSTS
+
+
+def _is_valid_ascii_port(raw: str) -> bool:
+    return raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 65535
+
+
+def _parse_request_target(url: str) -> _RequestTarget:
+    if _has_whitespace_or_control_chars(url) or "#" in url:
+        raise ValueError("Invalid GitHub API URL.")
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if (
+        not host
+        or "\\" in parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("Invalid GitHub API URL.")
+    if parsed.scheme != _HTTPS_SCHEME and not (
+        parsed.scheme == "http" and _is_loopback_host(host)
+    ):
+        raise ValueError("GitHub API URL must use https.")
+    default_port = 443 if parsed.scheme == _HTTPS_SCHEME else 80
+    port = parsed.port if parsed.port is not None else default_port
+    if not (1 <= port <= 65535):
+        raise ValueError("Invalid GitHub API port.")
+    path = parsed.path or "/"
+    path_and_query = f"{path}?{parsed.query}" if parsed.query else path
+    return _RequestTarget(parsed.scheme, host, port, path_and_query)
+
+
+def _split_host_and_port(entry: str) -> tuple[str, int | None]:
+    if entry.startswith("["):
+        end = entry.find("]")
+        if end == -1:
+            return entry, None
+        host = entry[1:end]
+        rest = entry[end + 1 :]
+        if not rest:
+            return host, None
+        if rest.startswith(":") and _is_valid_ascii_port(rest[1:]):
+            return host, int(rest[1:])
+        return entry, None
+    if entry.count(":") == 1:
+        host, maybe_port = entry.rsplit(":", 1)
+        if _is_valid_ascii_port(maybe_port):
+            return host, int(maybe_port)
+    return entry, None
+
+
+def _matches_no_proxy_entry(host: str, port: int, raw_entry: str) -> bool:
+    entry = raw_entry.strip().lower()
+    if not entry:
+        return False
+    if entry == "*":
+        return True
+    if "/" in entry:
+        import ipaddress
+
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return address in network
+    pattern_host, pattern_port = _split_host_and_port(entry)
+    if pattern_port is not None and pattern_port != port:
+        return False
+    norm_pattern = pattern_host.lstrip(".").removesuffix(".")
+    norm_host = host.lower().removesuffix(".")
+    if not norm_pattern:
+        return False
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(norm_host) == ipaddress.ip_address(norm_pattern)
+    except ValueError:
+        return norm_host == norm_pattern or norm_host.endswith("." + norm_pattern)
+
+
+def _matches_no_proxy(host: str, port: int) -> bool:
+    raw = (
+        os.environ.get("no_proxy", "").strip() or os.environ.get("NO_PROXY", "").strip()
+    )
+    return any(_matches_no_proxy_entry(host, port, item) for item in raw.split(","))
+
+
+def _encode_proxy_auth(
+    raw_netloc: str, username: str | None, password: str | None
+) -> str | None:
+    if "@" in raw_netloc:
+        raw_userinfo = raw_netloc.rsplit("@", 1)[0]
+        if _has_control_chars(raw_userinfo) or _has_control_chars(
+            unquote(raw_userinfo)
+        ):
+            raise ValueError("Invalid proxy credentials.")
+    if username is None and password is None:
         return None
+    user = unquote(username or "")
+    secret = unquote(password or "")
+    if _has_control_chars(user) or _has_control_chars(secret):
+        raise ValueError("Invalid proxy credentials.")
+    if not user and not secret:
+        return None
+    import base64
+
+    encoded = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
+    return "Basic " + encoded
 
 
-def _https_transport(
+def _resolve_proxy(target: _RequestTarget) -> _ProxySpec | None:
+    if target.scheme == "http" and _is_loopback_host(target.host):
+        return None
+    if _matches_no_proxy(target.host, target.port):
+        return None
+    raw_proxy = next(
+        (
+            os.environ[key].strip()
+            for key in _PROXY_ENV_VARS
+            if os.environ.get(key, "").strip()
+        ),
+        "",
+    )
+    if not raw_proxy:
+        return None
+    if (
+        _has_whitespace_or_control_chars(raw_proxy)
+        or "?" in raw_proxy
+        or "#" in raw_proxy
+    ):
+        raise ValueError("Invalid proxy URL.")
+    parsed = urlsplit(raw_proxy)
+    if parsed.scheme != "http" or not parsed.hostname or "\\" in parsed.netloc:
+        raise ValueError("Unsupported proxy scheme; only http:// proxies are allowed.")
+    if parsed.path not in {"", "/"}:
+        raise ValueError("Invalid proxy URL.")
+    port = parsed.port if parsed.port is not None else 80
+    if not (1 <= port <= 65535):
+        raise ValueError("Invalid proxy port.")
+    auth_header = _encode_proxy_auth(parsed.netloc, parsed.username, parsed.password)
+    return _ProxySpec(parsed.hostname, port, auth_header)
+
+
+def _normalize_ssl_env(name: str) -> str | None:
+    value = (os.environ.get(name) or "").strip()
+    if not value:
+        return None
+    if _has_control_chars(value):
+        raise ValueError(f"Invalid {name} environment value.")
+    return value
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    import ssl
+
+    # Let OpenSSL load SSL_CERT_FILE/SSL_CERT_DIR (including multi-dir paths)
+    # together with the complementary default CA store.
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    return context
+
+
+def _sanitize_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    clean: dict[str, str] = {}
+    for key, value in headers.items():
+        if _has_control_chars(key) or _has_control_chars(value):
+            raise ValueError("Invalid HTTP header.")
+        if key.lower() == "proxy-authorization":
+            continue
+        clean[key] = value
+    return clean
+
+
+class _PooledHttpsTransport:
+    """Per-invocation keep-alive HTTP/HTTPS transport scoped to one publish call."""
+
+    def __init__(self, *, timeout: float = _REQUEST_TIMEOUT_SECONDS) -> None:
+        self._timeout = timeout
+        self._conns: dict[_PoolKey, Any] = {}
+        self._ssl_context: ssl.SSLContext | None = None
+        self._ssl_key: tuple[str | None, str | None] | None = None
+
+    def __enter__(self) -> _PooledHttpsTransport:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        while self._conns:
+            _, conn = self._conns.popitem()
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _get_ssl_context(
+        self, cert_file: str | None, cert_dir: str | None
+    ) -> ssl.SSLContext:
+        key = (cert_file, cert_dir)
+        if self._ssl_context is None or self._ssl_key != key:
+            self._ssl_context = _build_ssl_context()
+            self._ssl_key = key
+        return self._ssl_context
+
+    def _open_connection(
+        self,
+        target: _RequestTarget,
+        proxy: _ProxySpec | None,
+        cert_file: str | None = None,
+        cert_dir: str | None = None,
+    ) -> Any:
+        import http.client
+        import socket
+
+        if target.scheme == "http":
+            conn: Any = http.client.HTTPConnection(
+                target.host, target.port, timeout=self._timeout
+            )
+        else:
+            ssl_context = self._get_ssl_context(cert_file, cert_dir)
+            if proxy is not None:
+                conn = http.client.HTTPSConnection(
+                    proxy.host, proxy.port, timeout=self._timeout, context=ssl_context
+                )
+                tunnel_headers = (
+                    {"Proxy-Authorization": proxy.auth_header}
+                    if proxy.auth_header
+                    else None
+                )
+                conn.set_tunnel(target.host, target.port, headers=tunnel_headers)
+            else:
+                conn = http.client.HTTPSConnection(
+                    target.host, target.port, timeout=self._timeout, context=ssl_context
+                )
+        try:
+            conn.connect()
+            if conn.sock is not None:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    def _send_once(
+        self,
+        conn: Any,
+        method: str,
+        target: _RequestTarget,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> tuple[ApiResponse, bool]:
+        conn.request(method, target.path_and_query, body=body, headers=headers)
+        response = conn.getresponse()
+        reusable = False
+        try:
+            if response.status not in {200, 201}:
+                return ApiResponse(response.status, None), False
+            data = response.read(_MAX_RESPONSE_BYTES + 1)
+            if len(data) > _MAX_RESPONSE_BYTES:
+                raise ValueError("GitHub API response exceeded the size limit.")
+            parsed = json.loads(data)
+            reusable = bool(response.isclosed() and not response.will_close)
+            return ApiResponse(response.status, parsed), reusable
+        finally:
+            response.close()
+
+    def _pool_key(
+        self,
+        target: _RequestTarget,
+        proxy: _ProxySpec | None,
+        cert_file: str | None,
+        cert_dir: str | None,
+    ) -> _PoolKey:
+        auth_digest = (
+            hashlib.sha256(proxy.auth_header.encode("utf-8")).hexdigest()
+            if proxy is not None and proxy.auth_header
+            else ""
+        )
+        return _PoolKey(
+            target.scheme,
+            target.host.lower(),
+            target.port,
+            proxy.host.lower() if proxy is not None else None,
+            proxy.port if proxy is not None else None,
+            auth_digest,
+            cert_file,
+            cert_dir,
+        )
+
+    def _try_exchange(
+        self,
+        conn: Any,
+        method: str,
+        target: _RequestTarget,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> tuple[ApiResponse, bool]:
+        try:
+            return self._send_once(conn, method, target, headers, body)
+        except Exception:
+            conn.close()
+            raise
+
+    def __call__(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+    ) -> ApiResponse:
+        import http.client
+
+        target = _parse_request_target(url)
+        clean_headers = _sanitize_request_headers(headers)
+        proxy = _resolve_proxy(target)
+        cert_file = (
+            _normalize_ssl_env("SSL_CERT_FILE")
+            if target.scheme == _HTTPS_SCHEME
+            else None
+        )
+        cert_dir = (
+            _normalize_ssl_env("SSL_CERT_DIR")
+            if target.scheme == _HTTPS_SCHEME
+            else None
+        )
+        key = self._pool_key(target, proxy, cert_file, cert_dir)
+        upper_method = method.upper()
+
+        conn = self._conns.pop(key, None)
+        reused = conn is not None
+        if conn is None:
+            conn = self._open_connection(target, proxy, cert_file, cert_dir)
+
+        retryable = (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            ConnectionResetError,
+            BrokenPipeError,
+            ConnectionAbortedError,
+        )
+        try:
+            result, reusable = self._try_exchange(
+                conn, upper_method, target, clean_headers, body
+            )
+        except retryable:
+            if not (reused and upper_method in _IDEMPOTENT_METHODS):
+                raise
+            conn = self._open_connection(target, proxy, cert_file, cert_dir)
+            result, reusable = self._try_exchange(
+                conn, upper_method, target, clean_headers, body
+            )
+
+        if reusable:
+            self._conns[key] = conn
+        else:
+            conn.close()
+        return result
+
+
+def _default_https_transport(
     method: str, url: str, headers: Mapping[str, str], body: bytes | None
 ) -> ApiResponse:
-    try:
-        response = build_opener(_NoRedirect()).open(
-            Request(url, data=body, headers=dict(headers), method=method), timeout=15
-        )
-    except HTTPError as error:
-        error.close()
-        return ApiResponse(error.code, None)
-    with closing(response):
-        if response.status not in {200, 201}:
-            return ApiResponse(response.status, None)
-        data = response.read(_MAX_RESPONSE_BYTES + 1)
-        if len(data) > _MAX_RESPONSE_BYTES:
-            raise ValueError("GitHub API response exceeded the size limit.")
-        return ApiResponse(response.status, json.loads(data))
+    with _PooledHttpsTransport() as pool:
+        return pool(method, url, headers, body)
+
+
+_https_transport: Transport = _default_https_transport
 
 
 def _positive_int(value: object) -> TypeGuard[int]:
@@ -262,13 +654,28 @@ def publish_pr_comment(
     }:
         return CommentPublication("skipped")
     try:
+        if transport is not None:
+            return _publish(
+                context,
+                scope,
+                generation,
+                redacted_body,
+                token,
+                transport,
+                issue_number,
+            )
+        if _https_transport is _default_https_transport:
+            with _PooledHttpsTransport() as pool:
+                return _publish(
+                    context, scope, generation, redacted_body, token, pool, issue_number
+                )
         return _publish(
             context,
             scope,
             generation,
             redacted_body,
             token,
-            transport or _https_transport,
+            _https_transport,
             issue_number,
         )
     except Exception:
