@@ -246,12 +246,14 @@ def test_failed_cache_replacement_preserves_original(tmp_path, monkeypatch):
     assert cached.read_bytes() == b"original corrupt cache"
 
 
-def test_cache_parent_swap_cannot_delete_outside_file(tmp_path, monkeypatch):
+def test_cache_parent_swap_cannot_delete_outside_file(tmp_path, monkeypatch, capsys):
     runner = tmp_path / "runner"
     parent = runner / "cache"
     parent.mkdir(parents=True)
     cached = parent / "archive"
-    cached.write_bytes(b"corrupt cache")
+    payload = _make_tar_stream([("inso", b"ok", "file")]).getvalue()
+    digest = hashlib.sha256(payload).hexdigest()
+    cached.write_bytes(payload)
     outside = tmp_path / "outside"
     outside.mkdir()
     sentinel = outside / "archive"
@@ -264,15 +266,16 @@ def test_cache_parent_swap_cannot_delete_outside_file(tmp_path, monkeypatch):
         parent.symlink_to(outside, target_is_directory=True)
         return ctx
 
-    def stop(*args, **kwargs):
-        raise ValueError("stop before network")
-
     monkeypatch.setenv("RUNNER_TEMP", str(runner))
     monkeypatch.setattr(
         verify_inso_release, "snapshot_verified_fileobj", snapshot_then_swap
     )
-    monkeypatch.setattr(verify_inso_release, "expected_digest", lambda *args: "a" * 64)
-    monkeypatch.setattr(verify_inso_release, "download_archive", stop)
+    monkeypatch.setattr(verify_inso_release, "expected_digest", lambda *args: digest)
+    monkeypatch.setattr(
+        verify_inso_release,
+        "download_archive",
+        lambda *args, **kwargs: pytest.fail("must not reach download"),
+    )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -289,6 +292,7 @@ def test_cache_parent_swap_cannot_delete_outside_file(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
         verify_inso_release.main()
     assert excinfo.value.code == 1
+    assert "parent changed during writing" in capsys.readouterr().err
     assert (runner / "previous").exists()
     assert sentinel.read_bytes() == b"outside sentinel"
 

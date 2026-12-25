@@ -401,7 +401,9 @@ def download_archive(
                 if on_verified_stream is not None:
                     ro_fd = os.open(
                         staged,
-                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0),
                         dir_fd=parent,
                     )
                     try:
@@ -411,12 +413,10 @@ def download_archive(
                             raise ValueError(
                                 "Download staging file changed before extraction"
                             )
-                        ro_stream = os.fdopen(ro_fd, "rb")
-                    except BaseException:
+                        with os.fdopen(ro_fd, "rb", closefd=False) as ro_stream:
+                            on_verified_stream(ro_stream)
+                    finally:
                         os.close(ro_fd)
-                        raise
-                    with ro_stream:
-                        on_verified_stream(ro_stream)
             _publish_download(staged, destination, parent, replace=replace)
         finally:
             try:
