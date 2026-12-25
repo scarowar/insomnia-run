@@ -178,7 +178,8 @@ def _percentile(ordered: list[float], pct: float) -> float:
 def summarize_runs(
     job_records: list[dict[str, Any]],
     *,
-    failed_or_cancelled: int = 0,
+    failed_runs: int = 0,
+    failed_jobs: int = 0,
     incomplete_jobs: int = 0,
 ) -> dict[str, Any]:
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -200,7 +201,8 @@ def summarize_runs(
     return {
         "total_job_seconds": total_job_seconds,
         "total_runner_min": round(total_job_seconds / 60.0, 2),
-        "failed_or_cancelled": failed_or_cancelled,
+        "failed_runs": failed_runs,
+        "failed_jobs": failed_jobs,
         "incomplete_jobs": incomplete_jobs,
         "jobs": jobs_summary,
     }
@@ -259,9 +261,7 @@ def api_get_json(
         conn.close()
 
 
-def _parse_total_count(raw_total: Any, fallback: int, run_id: int) -> int:
-    if raw_total is None:
-        return fallback
+def _parse_total_count(raw_total: Any, run_id: int) -> int:
     err_msg = f"Run {run_id} returned invalid total_count: {raw_total!r}."
     if isinstance(raw_total, bool) or not isinstance(raw_total, (int, str)):
         raise RuntimeError(err_msg)
@@ -274,23 +274,39 @@ def _parse_total_count(raw_total: Any, fallback: int, run_id: int) -> int:
     return total
 
 
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return None
+
+
 def _fetch_run_jobs(
-    host: str, base_path: str, repo: str, run_id: int, token: str
+    host: str,
+    base_path: str,
+    repo: str,
+    run_id: int,
+    token: str,
+    *,
+    run_attempt: int | None = None,
 ) -> list[dict[str, Any]]:
     collected: list[dict[str, Any]] = []
     expected_total = 0
+    attempt = _positive_int(run_attempt)
+    attempt_path = f"/attempts/{attempt}" if attempt is not None else ""
     for page in range(1, _MAX_JOB_PAGES + 1):
         payload = api_get_json(
             host,
-            f"{base_path}{_REPOS_PREFIX}{repo}/actions/runs/{run_id}/jobs"
+            f"{base_path}{_REPOS_PREFIX}{repo}/actions/runs/{run_id}{attempt_path}/jobs"
             f"?per_page=100&page={page}",
             token=token,
         )
-        batch = list(payload.get("jobs") or [])
-        collected.extend(batch)
-        total = _parse_total_count(payload.get("total_count"), len(collected), run_id)
+        raw_jobs = payload.get("jobs")
+        if not isinstance(raw_jobs, list):
+            raise RuntimeError(f"Run {run_id} returned invalid jobs list.")
+        collected.extend(raw_jobs)
+        total = _parse_total_count(payload.get("total_count"), run_id)
         expected_total = total
-        if not batch or len(collected) >= total:
+        if not raw_jobs or len(collected) >= total:
             break
     if len(collected) < expected_total:
         raise RuntimeError(
@@ -338,23 +354,35 @@ def _collect_run_jobs(
     base_path: str,
     repo: str,
     token: str,
-) -> tuple[list[dict[str, Any]], int, int]:
+) -> tuple[list[dict[str, Any]], int, int, int]:
     job_records: list[dict[str, Any]] = []
-    failed_or_cancelled = 0
+    failed_runs = 0
+    failed_jobs = 0
     incomplete_jobs = 0
     for run in runs:
         if run.get("status") not in (None, "completed"):
             continue
-        if run.get(_KEY_CONCLUSION) != _CONCLUSION_SUCCESS:
-            failed_or_cancelled += 1
+        conclusion = run.get(_KEY_CONCLUSION)
+        if conclusion in (_CONCLUSION_SKIPPED, _CONCLUSION_NEUTRAL):
             continue
-        for job in _fetch_run_jobs(host, base_path, repo, int(run["id"]), token):
+        if conclusion != _CONCLUSION_SUCCESS:
+            failed_runs += 1
+            continue
+        jobs = _fetch_run_jobs(
+            host,
+            base_path,
+            repo,
+            int(run["id"]),
+            token,
+            run_attempt=_positive_int(run.get("run_attempt")),
+        )
+        for job in jobs:
             record, failed_inc, incomplete_inc = _classify_job(run, job)
             if record is not None:
                 job_records.append(record)
-            failed_or_cancelled += failed_inc
+            failed_jobs += failed_inc
             incomplete_jobs += incomplete_inc
-    return job_records, failed_or_cancelled, incomplete_jobs
+    return job_records, failed_runs, failed_jobs, incomplete_jobs
 
 
 def collect_workflow(
@@ -391,10 +419,13 @@ def collect_workflow(
             f"?branch={encoded_branch}&status=completed&per_page={limit}",
             token=token,
         )
-        runs = list(listing.get("workflow_runs") or [])[:limit]
+        raw_runs = listing.get("workflow_runs")
+        if not isinstance(raw_runs, list):
+            raise RuntimeError("Workflow listing missing workflow_runs list.")
+        runs = raw_runs[:limit]
         effective_branch = branch
 
-    job_records, failed_or_cancelled, incomplete_jobs = _collect_run_jobs(
+    job_records, failed_runs, failed_jobs, incomplete_jobs = _collect_run_jobs(
         runs=runs, host=host, base_path=base_path, repo=repo, token=token
     )
     return {
@@ -404,7 +435,8 @@ def collect_workflow(
         "runs_inspected": len(runs),
         "summary": summarize_runs(
             job_records,
-            failed_or_cancelled=failed_or_cancelled,
+            failed_runs=failed_runs,
+            failed_jobs=failed_jobs,
             incomplete_jobs=incomplete_jobs,
         ),
         "jobs": job_records,

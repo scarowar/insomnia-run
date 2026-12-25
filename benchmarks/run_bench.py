@@ -19,6 +19,7 @@ import time
 import zipfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 from xml.parsers import expat
@@ -130,11 +131,14 @@ def compare_ab(
         return ComparisonResult(delta_pct=0.0, verdict="inconclusive")
     if base.median == 0:
         return ComparisonResult(delta_pct=0.0, verdict="inconclusive")
-    delta_pct = round(((candidate.median - base.median) / base.median) * 100.0, 2)
+    base_dec = Decimal(str(base.median))
+    cand_dec = Decimal(str(candidate.median))
+    raw_delta_pct = ((candidate.median - base.median) / base.median) * 100.0
+    exact_abs_delta_pct = abs((cand_dec - base_dec) / base_dec) * Decimal(100)
+    delta_pct = round(raw_delta_pct, 2)
     noise_floor = max(base.iqr, candidate.iqr)
-    if (
-        abs(candidate.median - base.median) <= noise_floor
-        or abs(delta_pct) < min_delta_pct
+    if abs(candidate.median - base.median) <= noise_floor or (
+        exact_abs_delta_pct < Decimal(str(min_delta_pct))
     ):
         return ComparisonResult(delta_pct=delta_pct, verdict="no measurable difference")
     verdict: Verdict = "faster" if candidate.median < base.median else "slower"
@@ -452,10 +456,7 @@ def _run_a2_format(
                 install_dir=run_dir / "bin-miss",
                 expected_payload_sha256=payload_digest,
             )
-            out[miss_key][_KEY_SAMPLES_MS].append(miss[_KEY_ELAPSED_MS])
-            if not miss["ok"]:
-                out[miss_key][_KEY_ERRORS] += 1
-                out[miss_key][_KEY_SHA_OK] = False
+            _record_a2_sample(out[miss_key], miss)
 
             hit = run_single_a2_extract(
                 python_bin=python_bin,
@@ -467,14 +468,11 @@ def _run_a2_format(
                 install_dir=run_dir / "bin-hit",
                 expected_payload_sha256=payload_digest,
             )
-            out[hit_key][_KEY_SAMPLES_MS].append(hit[_KEY_ELAPSED_MS])
-            if not hit["ok"]:
-                out[hit_key][_KEY_ERRORS] += 1
-                out[hit_key][_KEY_SHA_OK] = False
+            _record_a2_sample(out[hit_key], hit)
         finally:
             shutil.rmtree(run_dir, ignore_errors=True)
     for bucket in out.values():
-        bucket[_KEY_SUMMARY] = asdict(summarize_samples(bucket[_KEY_SAMPLES_MS]))
+        bucket[_KEY_SUMMARY] = asdict(_summarize_or_empty(bucket[_KEY_SAMPLES_MS]))
     return out
 
 
@@ -619,11 +617,12 @@ def _validate_a3_outputs(
     return counts, comment_bytes, summary_bytes, ok
 
 
-def _time_call(bucket: dict[str, Any], fn: Callable[[], Any]) -> Any:
-    t0 = time.perf_counter()
-    value = fn()
-    bucket[_KEY_SAMPLES_MS].append(round((time.perf_counter() - t0) * 1000.0, 3))
-    return value
+def _record_a2_sample(bucket: dict[str, Any], result: dict[str, Any]) -> None:
+    if result["ok"]:
+        bucket[_KEY_SAMPLES_MS].append(result[_KEY_ELAPSED_MS])
+    else:
+        bucket[_KEY_ERRORS] += 1
+        bucket[_KEY_SHA_OK] = False
 
 
 def _ensure_repo_module_origin(repo_root: Path) -> None:
@@ -642,6 +641,49 @@ def _ensure_repo_module_origin(repo_root: Path) -> None:
     raise RuntimeError(
         f"insomnia_run is already loaded from {mod_file}; run A3 via subprocess for {repo_root}."
     )
+
+
+def _time_value(fn: Callable[[], Any]) -> tuple[Any, float]:
+    t0 = time.perf_counter()
+    value = fn()
+    return value, round((time.perf_counter() - t0) * 1000.0, 3)
+
+
+def _run_a3_iteration(
+    *,
+    parser: Any,
+    reporter: Any,
+    report_model: Any,
+    parse_native_report: Callable[[str], Any],
+    tap_payload: str,
+    native_payload: str,
+    report_json: str,
+    exp_tests: int,
+    exp_fails: int,
+) -> tuple[dict[str, float], dict[str, int], int, int, bool]:
+    timings: dict[str, float] = {}
+    tap_report, timings["parse_tap_ms"] = _time_value(
+        lambda: parser.parse(tap_payload, require_tap=True)
+    )
+    parsed, timings["parse_native_ms"] = _time_value(
+        lambda: parse_native_report(native_payload)
+    )
+    validated, timings["validate_report_ms"] = _time_value(
+        lambda: report_model.model_validate_json(report_json)
+    )
+    comment_md, timings["markdown_comment_ms"] = _time_value(
+        lambda: reporter.generate_markdown(validated, max_bytes=_COMMENT_MAX_BYTES)
+    )
+    summary_md, timings["markdown_summary_ms"] = _time_value(
+        lambda: reporter.generate_markdown(validated, max_bytes=_SUMMARY_MAX_BYTES)
+    )
+    junit_xml, timings["junit_gen_ms"] = _time_value(
+        lambda: reporter.generate_junit(parsed)
+    )
+    counts, comment_bytes, summary_bytes, ok = _validate_a3_outputs(
+        tap_report, junit_xml, comment_md, summary_md, exp_tests, exp_fails
+    )
+    return timings, counts, comment_bytes, summary_bytes, ok
 
 
 def run_a3_reports(
@@ -681,43 +723,26 @@ def run_a3_reports(
         last_comment_bytes = 0
         last_summary_bytes = 0
         for _ in range(runs):
-            tap_report = _time_call(
-                metrics["parse_tap_ms"],
-                lambda: parser.parse(tap_payload, require_tap=True),
-            )
-            parsed = _time_call(
-                metrics["parse_native_ms"],
-                lambda: parse_native_report(native_payload),
-            )
-            validated = _time_call(
-                metrics["validate_report_ms"],
-                lambda: InsoRunReport.model_validate_json(report_json),
-            )
-            comment_md = _time_call(
-                metrics["markdown_comment_ms"],
-                lambda: reporter.generate_markdown(
-                    validated, max_bytes=_COMMENT_MAX_BYTES
-                ),
-            )
-            summary_md = _time_call(
-                metrics["markdown_summary_ms"],
-                lambda: reporter.generate_markdown(
-                    validated, max_bytes=_SUMMARY_MAX_BYTES
-                ),
-            )
-            junit_xml = _time_call(
-                metrics["junit_gen_ms"],
-                lambda: reporter.generate_junit(parsed),
-            )
-            last_counts, last_comment_bytes, last_summary_bytes, ok = (
-                _validate_a3_outputs(
-                    tap_report, junit_xml, comment_md, summary_md, exp_tests, exp_fails
+            timings, last_counts, last_comment_bytes, last_summary_bytes, ok = (
+                _run_a3_iteration(
+                    parser=parser,
+                    reporter=reporter,
+                    report_model=InsoRunReport,
+                    parse_native_report=parse_native_report,
+                    tap_payload=tap_payload,
+                    native_payload=native_payload,
+                    report_json=report_json,
+                    exp_tests=exp_tests,
+                    exp_fails=exp_fails,
                 )
             )
-            if not ok:
+            if ok:
+                for key, value in timings.items():
+                    metrics[key][_KEY_SAMPLES_MS].append(value)
+            else:
                 errors += 1
         for bucket in metrics.values():
-            bucket[_KEY_SUMMARY] = asdict(summarize_samples(bucket[_KEY_SAMPLES_MS]))
+            bucket[_KEY_SUMMARY] = asdict(_summarize_or_empty(bucket[_KEY_SAMPLES_MS]))
         tier_out[tier] = {
             _KEY_ERRORS: errors,
             "junit_counts": last_counts,
@@ -789,9 +814,10 @@ def run_a4_pytest(
                     check=False,
                     timeout=600,
                 )
-                completed = True
                 last_parsed = parse_pytest_summary(proc.stdout + "\n" + proc.stderr)
-                if proc.returncode != 0:
+                if proc.returncode == 0:
+                    completed = True
+                else:
                     errors += 1
             except (OSError, subprocess.TimeoutExpired):
                 errors += 1
@@ -984,6 +1010,8 @@ def _run_a3_subprocess(
         )
     except subprocess.TimeoutExpired:
         return {"error": f"A3 subprocess timed out after {timeout}s."}
+    except OSError as exc:
+        return {"error": f"A3 subprocess launch failed: {exc}"}
     if proc.returncode != 0:
         return {"error": f"A3 subprocess failed (exit {proc.returncode})."}
     try:
@@ -1046,11 +1074,13 @@ def _run_selected_suites(
             runs=default_runs,
         )
     if "a3" in suites:
-        runner = run_a3_reports if _is_same_python(args.python) else _run_a3_subprocess
-        if runner is run_a3_reports:
-            results["a3"] = run_a3_reports(
-                repo_root=repo_root, runs=default_runs, tiers=tiers
-            )
+        if _is_same_python(args.python):
+            try:
+                results["a3"] = run_a3_reports(
+                    repo_root=repo_root, runs=default_runs, tiers=tiers
+                )
+            except (ImportError, RuntimeError) as exc:
+                results["a3"] = {"error": str(exc)}
         else:
             results["a3"] = _run_a3_subprocess(
                 python_bin=args.python,

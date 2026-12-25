@@ -290,10 +290,11 @@ def test_compute_job_metrics_self_hosted_and_summarize_runs() -> None:
     assert sh_rec["billed_min_norm"] == 2
 
     summary = collect_ci_telemetry.summarize_runs(
-        [linux_rec, mac_rec], failed_or_cancelled=1, incomplete_jobs=1
+        [linux_rec, mac_rec], failed_runs=1, failed_jobs=2, incomplete_jobs=1
     )
     assert summary["total_job_seconds"] == 114.0
-    assert summary["failed_or_cancelled"] == 1
+    assert summary["failed_runs"] == 1
+    assert summary["failed_jobs"] == 2
     assert summary["incomplete_jobs"] == 1
 
 
@@ -418,7 +419,8 @@ def test_collect_workflow_url_encodes_branch_and_paginates_jobs(
     )
     assert len(data["jobs"]) == 1
     assert data["jobs"][0]["head_sha"] == ""
-    assert data["summary"]["failed_or_cancelled"] == 0
+    assert data["summary"]["failed_runs"] == 0
+    assert data["summary"]["failed_jobs"] == 0
     assert any("page=2" in p for p in seen_paths)
 
 
@@ -862,6 +864,165 @@ def test_ensure_repo_module_origin_allows_repo_venv_and_rejects_other_venv(
         run_bench._ensure_repo_module_origin(repo)
 
 
+def test_fetch_run_jobs_pins_run_attempt_when_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def fake_get(_host: str, path: str, *, token: str = "") -> dict[str, Any]:
+        seen.append(path)
+        return {"total_count": 0, "jobs": []}
+
+    monkeypatch.setattr(collect_ci_telemetry, "api_get_json", fake_get)
+    collect_ci_telemetry._fetch_run_jobs(
+        "api.github.com", "", "scarowar/insomnia-run", 42, "", run_attempt=2
+    )
+    assert "/actions/runs/42/attempts/2/jobs?per_page=100&page=1" in seen[0]
+
+
+def test_collect_run_jobs_excludes_skipped_and_neutral_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        collect_ci_telemetry,
+        "_fetch_run_jobs",
+        lambda *_a, **_kw: [],
+    )
+    runs = [
+        {"id": 1, "status": "completed", "conclusion": "skipped"},
+        {"id": 2, "status": "completed", "conclusion": "neutral"},
+        {"id": 3, "status": "completed", "conclusion": "failure"},
+        {"id": 4, "status": "completed", "conclusion": "cancelled"},
+    ]
+    _jobs, failed_runs, failed_jobs, _incomplete = (
+        collect_ci_telemetry._collect_run_jobs(
+            runs=runs, host="api.github.com", base_path="", repo="o/r", token=""
+        )
+    )
+    assert failed_runs == 2
+    assert failed_jobs == 0
+
+
+def test_compare_ab_applies_min_delta_pct_before_rounding() -> None:
+    base = run_bench.summarize_samples([100.0] * 5)
+    almost_one_pct = run_bench.summarize_samples([100.999] * 5)
+    res = run_bench.compare_ab(base, almost_one_pct)
+    assert res.delta_pct == pytest.approx(1.0)
+    assert res.verdict == "no measurable difference"
+
+    base_ten = run_bench.summarize_samples([10.0] * 5)
+    assert (
+        run_bench.compare_ab(base_ten, run_bench.summarize_samples([10.1] * 5)).verdict
+        == "slower"
+    )
+    assert (
+        run_bench.compare_ab(base_ten, run_bench.summarize_samples([9.9] * 5)).verdict
+        == "faster"
+    )
+
+
+def test_run_a2_archive_excludes_failed_attempts_from_samples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    def fake_extract(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {
+            "elapsed_ms": 1.0,
+            "ok": False,
+            "returncode": 1,
+            "verified_sha256_ok": False,
+            "archive_bytes": 100,
+        }
+
+    monkeypatch.setattr(run_bench, "run_single_a2_extract", fake_extract)
+    res = run_bench.run_a2_archive(
+        python_bin=sys.executable,
+        repo_root=ROOT,
+        size_mb=1,
+        runs=1,
+        formats=("zip",),
+        work_dir=tmp_path,
+    )
+    assert calls == 2
+    for scenario in ("cache_miss", "cache_hit"):
+        bucket = res["benchmarks"][f"a2_zip_{scenario}"]
+        assert bucket["errors"] == 1
+        assert bucket["samples_ms"] == []
+        assert bucket["summary"]["n"] == 0
+
+
+def test_run_selected_suites_catches_inproc_a3_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(**_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("stale origin")
+
+    monkeypatch.setattr(run_bench, "_is_same_python", lambda _py: True)
+    monkeypatch.setattr(run_bench, "run_a3_reports", boom)
+    args = run_bench.build_parser().parse_args(["--suite", "a3"])
+    results = run_bench._run_selected_suites(
+        suites={"a3"},
+        args=args,
+        repo_root=ROOT,
+        default_runs=1,
+        a4_runs=1,
+        tiers=("small",),
+    )
+    assert results["a3"] == {"error": "stale origin"}
+
+
+def test_run_a3_reports_excludes_timings_when_validation_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        run_bench,
+        "_validate_a3_outputs",
+        lambda *_a, **_kw: ({}, 0, 0, False),
+    )
+    res = run_bench.run_a3_reports(repo_root=ROOT, runs=1, tiers=("small",))
+    small = res["tiers"]["small"]
+    assert small["errors"] == 1
+    for metric in small["metrics"].values():
+        assert metric["samples_ms"] == []
+        assert metric["summary"]["n"] == 0
+
+
+def test_run_a4_pytest_excludes_nonzero_exit_timings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Fail:
+        returncode = 1
+        stdout = "=== 1 failed in 0.10s ==="
+        stderr = ""
+
+    monkeypatch.setattr(run_bench.subprocess, "run", lambda *_, **__: _Fail())
+    res = run_bench.run_a4_pytest(python_bin=sys.executable, repo_root=ROOT, runs=1)
+    assert res["errors"] == 1
+    assert res["samples_s"] == []
+    assert len(res["incomplete_s"]) == 1
+    assert res["summary"]["n"] == 0
+
+
+def test_run_a3_subprocess_returns_error_on_launch_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(*_a: Any, **_kw: Any) -> Any:
+        raise FileNotFoundError("no such python")
+
+    monkeypatch.setattr(run_bench.subprocess, "run", missing)
+    res = run_bench._run_a3_subprocess(
+        python_bin="/nonexistent/python",
+        repo_root=ROOT,
+        runs=1,
+        tiers=("small",),
+    )
+    assert "error" in res
+    assert "launch failed" in res["error"]
+
+
 def test_collect_workflow_rejects_bad_run_path_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -921,7 +1082,7 @@ def test_resolve_api_endpoint_normalizes_trailing_dot_and_blocks_dot_segments() 
 def test_fetch_run_jobs_rejects_invalid_total_count(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    for bad_total in ("notanint", True, -1):
+    for bad_total in (None, "notanint", True, -1):
         monkeypatch.setattr(
             collect_ci_telemetry,
             "api_get_json",
@@ -931,3 +1092,89 @@ def test_fetch_run_jobs_rejects_invalid_total_count(
             collect_ci_telemetry._fetch_run_jobs(
                 "api.github.com", "", "scarowar/insomnia-run", 10, ""
             )
+
+
+def test_collect_run_jobs_separates_run_and_job_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        collect_ci_telemetry,
+        "_fetch_run_jobs",
+        lambda *_a, **_kw: [
+            {"name": "A", "conclusion": "failure"},
+            {"name": "B", "conclusion": "cancelled"},
+        ],
+    )
+    runs = [
+        {"id": 1, "status": "completed", "conclusion": "failure"},
+        {"id": 2, "status": "completed", "conclusion": "success"},
+    ]
+    _jobs, failed_runs, failed_jobs, _incomplete = (
+        collect_ci_telemetry._collect_run_jobs(
+            runs=runs, host="api.github.com", base_path="", repo="o/r", token=""
+        )
+    )
+    assert failed_runs == 1
+    assert failed_jobs == 2
+
+
+def test_missing_collection_fields_rejected_and_empty_lists_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for bad_jobs in ({}, {"jobs": "nope", "total_count": 0}, {"jobs": []}):
+        monkeypatch.setattr(
+            collect_ci_telemetry,
+            "api_get_json",
+            lambda *_a, _p=bad_jobs, **_kw: _p,
+        )
+        with pytest.raises(RuntimeError):
+            collect_ci_telemetry._fetch_run_jobs(
+                "api.github.com", "", "scarowar/insomnia-run", 10, ""
+            )
+
+    monkeypatch.setattr(
+        collect_ci_telemetry,
+        "api_get_json",
+        lambda *_a, **_kw: {"jobs": [], "total_count": 0},
+    )
+    assert (
+        collect_ci_telemetry._fetch_run_jobs(
+            "api.github.com", "", "scarowar/insomnia-run", 10, ""
+        )
+        == []
+    )
+
+    for bad_listing in ({}, {"workflow_runs": "nope"}):
+        monkeypatch.setattr(
+            collect_ci_telemetry,
+            "api_get_json",
+            lambda *_a, _p=bad_listing, **_kw: _p,
+        )
+        with pytest.raises(RuntimeError, match="workflow_runs"):
+            collect_ci_telemetry.collect_workflow(
+                repo="scarowar/insomnia-run",
+                workflow="ci.yml",
+                branch="main",
+                limit=5,
+                run_id=None,
+                host="api.github.com",
+                base_path="",
+                token="",
+            )
+
+    monkeypatch.setattr(
+        collect_ci_telemetry,
+        "api_get_json",
+        lambda *_a, **_kw: {"workflow_runs": []},
+    )
+    empty = collect_ci_telemetry.collect_workflow(
+        repo="scarowar/insomnia-run",
+        workflow="ci.yml",
+        branch="main",
+        limit=5,
+        run_id=None,
+        host="api.github.com",
+        base_path="",
+        token="",
+    )
+    assert empty["runs_inspected"] == 0
