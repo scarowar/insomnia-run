@@ -912,6 +912,16 @@ def test_cached_release_cache_hit_without_install_dir_skips_snapshot(
     )
     monkeypatch.setattr(
         verify_inso_release,
+        "snapshot_verified_fileobj",
+        lambda *args, **kwargs: pytest.fail("must not snapshot without install_dir"),
+    )
+    monkeypatch.setattr(
+        runtime_bundle,
+        "snapshot_verified_fileobj",
+        lambda *args, **kwargs: pytest.fail("must not snapshot without install_dir"),
+    )
+    monkeypatch.setattr(
+        verify_inso_release,
         "download_archive",
         lambda *args, **kwargs: pytest.fail("must not download on cache hit"),
     )
@@ -1012,3 +1022,37 @@ def test_cached_release_corrupt_offline_fails_online_recovers_single_pass(
     assert (install_dir / "inso").read_bytes() == b"fresh-inso"
     assert ((install_dir / "inso").stat().st_mode & 0o777) == 0o700
     assert (cache_dir / "archive").read_bytes() == raw
+
+
+def test_cached_release_publish_failure_keeps_prior_binary(tmp_path, monkeypatch):
+    import argparse
+
+    raw = _make_tar_stream([("inso", b"new-inso", "file")]).getvalue()
+    digest = hashlib.sha256(raw).hexdigest()
+    source = tmp_path / "source.tar.xz"
+    source.write_bytes(raw)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    install_dir = tmp_path / "bin"
+    install_dir.mkdir()
+    existing = install_dir / "inso"
+    existing.write_bytes(b"prior-inso")
+    existing.chmod(0o700)
+
+    def fail_publish(*args, **kwargs):
+        raise FileExistsError("concurrent cache")
+
+    monkeypatch.setattr(install_runtime, "_publish_download", fail_publish)
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=install_dir,
+        download_token_origin="",
+        download_origin=[],
+        offline_install=False,
+    )
+    location = str(source)
+    with pytest.raises(FileExistsError, match="concurrent cache"):
+        verify_inso_release._install_cached_release(args, location, digest)
+    assert existing.read_bytes() == b"prior-inso"
+    assert (existing.stat().st_mode & 0o777) == 0o700
+    assert sorted(p.name for p in install_dir.iterdir()) == ["inso"]

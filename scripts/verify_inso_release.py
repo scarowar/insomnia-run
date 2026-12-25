@@ -22,6 +22,7 @@ from runtime_bundle import (
     require_directory_identity,
     snapshot_verified_fileobj,
     snapshot_verified_stream,
+    staged_single_binary_from_stream,
 )
 
 MANIFEST = Path(__file__).resolve().parents[1] / "inso-checksums.json"
@@ -121,27 +122,34 @@ def _install_cached_release(
             return
         if cache_exists and args.offline_install:
             raise ValueError("Inso archive failed SHA-256 verification")
-        callback: Callable[[BinaryIO], None] | None = None
-        if args.install_dir:
-            install_dir = args.install_dir
+        with ExitStack() as stack:
+            commit: Callable[[], Path] | None = None
+            callback: Callable[[BinaryIO], None] | None = None
+            if args.install_dir:
+                install_dir = args.install_dir
 
-            def _extract_callback(stream: BinaryIO) -> None:
-                extract_single_binary_from_stream(stream, install_dir)
+                def _extract_callback(stream: BinaryIO) -> None:
+                    nonlocal commit
+                    commit = stack.enter_context(
+                        staged_single_binary_from_stream(stream, install_dir)
+                    )
 
-            callback = _extract_callback
-        download_archive(
-            location,
-            args.cache_directory / "archive",
-            token=os.environ.get("INSOMNIA_RUN_DOWNLOAD_TOKEN", ""),
-            origin=args.download_token_origin,
-            offline=args.offline_install,
-            download_origins=tuple(args.download_origin),
-            expected_sha256=digest,
-            replace=cache_exists,
-            dir_fd=parent,
-            on_verified_stream=callback,
-        )
-        require_directory_identity(args.cache_directory, parent)
+                callback = _extract_callback
+            download_archive(
+                location,
+                args.cache_directory / "archive",
+                token=os.environ.get("INSOMNIA_RUN_DOWNLOAD_TOKEN", ""),
+                origin=args.download_token_origin,
+                offline=args.offline_install,
+                download_origins=tuple(args.download_origin),
+                expected_sha256=digest,
+                replace=cache_exists,
+                dir_fd=parent,
+                on_verified_stream=callback,
+            )
+            require_directory_identity(args.cache_directory, parent)
+            if commit is not None:
+                commit()
 
 
 def main() -> None:

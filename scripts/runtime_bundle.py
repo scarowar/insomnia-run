@@ -340,15 +340,16 @@ def _stage_binary_file(
     return descriptor
 
 
-def extract_single_binary_from_stream(
+@contextmanager
+def staged_single_binary_from_stream(
     stream: BinaryIO,
     destination: Path,
     *,
     binary_name: str = "inso",
     max_bytes: int = MAX_ARCHIVE_BYTES,
     max_members: int = MAX_ARCHIVE_MEMBERS,
-) -> Path:
-    """Validate an entire archive stream and atomically install one binary."""
+) -> Iterator[Callable[[], Path]]:
+    """Validate an archive stream, stage one binary, and yield a commit callable."""
     if (
         PurePosixPath(binary_name).name != binary_name
         or binary_name in ("", ".", "..")
@@ -375,6 +376,11 @@ def extract_single_binary_from_stream(
                 )
             staged_fd = _stage_binary_file(parent, staged, member_stream, size)
 
+        def commit() -> Path:
+            require_directory_identity(destination, parent)
+            os.replace(staged, binary_name, src_dir_fd=parent, dst_dir_fd=parent)
+            return destination / binary_name
+
         try:
             _walk_archive_stream(
                 stream,
@@ -391,8 +397,7 @@ def extract_single_binary_from_stream(
             fd = staged_fd
             staged_fd = None
             os.close(fd)
-            require_directory_identity(destination, parent)
-            os.replace(staged, binary_name, src_dir_fd=parent, dst_dir_fd=parent)
+            yield commit
         finally:
             if staged_fd is not None:
                 os.close(staged_fd)
@@ -400,7 +405,25 @@ def extract_single_binary_from_stream(
                 os.unlink(staged, dir_fd=parent)
             except FileNotFoundError:
                 pass
-    return destination / binary_name
+
+
+def extract_single_binary_from_stream(
+    stream: BinaryIO,
+    destination: Path,
+    *,
+    binary_name: str = "inso",
+    max_bytes: int = MAX_ARCHIVE_BYTES,
+    max_members: int = MAX_ARCHIVE_MEMBERS,
+) -> Path:
+    """Validate an entire archive stream and atomically install one binary."""
+    with staged_single_binary_from_stream(
+        stream,
+        destination,
+        binary_name=binary_name,
+        max_bytes=max_bytes,
+        max_members=max_members,
+    ) as commit:
+        return commit()
 
 
 def _open_snapshot_file(
