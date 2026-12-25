@@ -32,9 +32,32 @@ _MSG_MUST_BE_STR = "Input should be a valid string"
 _MSG_MUST_BE_BOOL = "Input should be a valid boolean"
 _MSG_MUST_BE_NONNEG_NUM = "Input should be a finite number greater than or equal to 0"
 _MSG_FIELD_REQUIRED = "Field required"
+_ERR_STRING_TYPE = "string_type"
+_ERR_GREATER_THAN_EQUAL = "greater_than_equal"
+_TITLE_DURATION_SECONDS = "Duration Seconds"
+_TITLE_MESSAGE = "Message"
+_KIND_EXECUTION: Literal["execution"] = "execution"
+_KIND_TIMEOUT: Literal["timeout"] = "timeout"
+_KIND_PROTOCOL: Literal["protocol"] = "protocol"
+_SOURCE_NATIVE: Literal["native"] = "native"
+_FIELD_DESCRIPTION = "description"
+_FIELD_STATUS = "status"
+_FIELD_DURATION_SECONDS = "duration_seconds"
+_FIELD_EXECUTION_ID = "execution_id"
+_FIELD_REQUEST_ID = "request_id"
+_FIELD_ITERATION = "iteration"
+_FIELD_STATUS_CODE = "status_code"
+_FIELD_HEADERS = "headers"
+_FIELD_MESSAGE = "message"
+_FIELD_PLAN_END = "plan_end"
+_DEF_INSO_RESULT = "InsoResult"
+_DEF_INSO_STATUS = "InsoStatus"
+_DEF_REQUEST_EXECUTION = "RequestExecution"
+_DEF_RUN_ERROR = "RunError"
+_DEF_RUN_TYPE = "RunType"
 
-_RUN_ERROR_KINDS = frozenset({"execution", "timeout", "protocol"})
-_REPORT_SOURCES = frozenset({"native", "tap"})
+_RUN_ERROR_KINDS = frozenset({_KIND_EXECUTION, _KIND_TIMEOUT, _KIND_PROTOCOL})
+_REPORT_SOURCES = frozenset({_SOURCE_NATIVE, "tap"})
 
 _FieldValidator = Callable[[Any, tuple[str | int, ...], list[dict[str, Any]]], Any]
 _FIELD_CACHE: dict[type, tuple[Any, ...]] = {}
@@ -101,8 +124,6 @@ def _make_error(
 def _json_default(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
-    if isinstance(value, DataModel):
-        return value.model_dump()
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
@@ -146,7 +167,9 @@ def _optional_nonneg_int(
     if value < 0:
         errors.append(
             _make_error(
-                loc, "Input should be greater than or equal to 0", "greater_than_equal"
+                loc,
+                "Input should be greater than or equal to 0",
+                _ERR_GREATER_THAN_EQUAL,
             )
         )
         return None
@@ -164,12 +187,22 @@ def _coerce_option_int(
     if isinstance(value, int) and not isinstance(value, bool):
         parsed = value
     elif isinstance(value, str) and _ASCII_INT_RE.fullmatch(value) is not None:
-        parsed = int(value)
+        try:
+            parsed = int(value)
+        except ValueError:
+            errors.append(
+                _make_error(
+                    loc,
+                    "Unable to parse input string as an integer, exceeded maximum size",
+                    "int_parsing_size",
+                )
+            )
+            return None
     else:
         errors.append(_make_error(loc, _MSG_MUST_BE_INT, "int_parsing"))
         return None
     if parsed < minimum:
-        err_type = "greater_than" if minimum == 1 else "greater_than_equal"
+        err_type = "greater_than" if minimum == 1 else _ERR_GREATER_THAN_EQUAL
         msg = (
             "Input should be greater than 0"
             if minimum == 1
@@ -203,7 +236,7 @@ def _strict_str(
 ) -> str:
     if isinstance(value, str):
         return value
-    errors.append(_make_error(loc, _MSG_MUST_BE_STR, "string_type"))
+    errors.append(_make_error(loc, _MSG_MUST_BE_STR, _ERR_STRING_TYPE))
     return ""
 
 
@@ -232,9 +265,17 @@ def _optional_nonneg_float(
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         errors.append(_make_error(loc, _MSG_MUST_BE_NONNEG_NUM, "float_type"))
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        errors.append(
+            _make_error(loc, _MSG_MUST_BE_NONNEG_NUM, _ERR_GREATER_THAN_EQUAL)
+        )
+        return None
     if not math.isfinite(number) or number < 0:
-        errors.append(_make_error(loc, _MSG_MUST_BE_NONNEG_NUM, "greater_than_equal"))
+        errors.append(
+            _make_error(loc, _MSG_MUST_BE_NONNEG_NUM, _ERR_GREATER_THAN_EQUAL)
+        )
         return None
     return number
 
@@ -292,7 +333,9 @@ def _str_list(
         if isinstance(item, str):
             result.append(item)
         else:
-            errors.append(_make_error((*loc, index), _MSG_MUST_BE_STR, "string_type"))
+            errors.append(
+                _make_error((*loc, index), _MSG_MUST_BE_STR, _ERR_STRING_TYPE)
+            )
     return result
 
 
@@ -314,7 +357,10 @@ class _ModelFieldsDescriptor:
         _ = instance
         if not is_dataclass(owner):
             return self
-        return {item.name: _FieldInfo(annotation=item.type) for item in fields(owner)}
+        return {
+            item.name: _FieldInfo(annotation=item.type)
+            for item in _dataclass_fields(owner)
+        }
 
 
 def _str_dict(
@@ -327,10 +373,10 @@ def _str_dict(
         return {}
     result: dict[str, str] = {}
     for key, item in value.items():
-        if not isinstance(key, str):
-            errors.append(_make_error((*loc, "<key>"), _MSG_MUST_BE_STR, "string_type"))
-        elif not isinstance(item, str):
-            errors.append(_make_error((*loc, key), _MSG_MUST_BE_STR, "string_type"))
+        if not isinstance(key, str) or not isinstance(item, str):
+            errors.append(
+                _make_error((*loc, "<key>"), _MSG_MUST_BE_STR, _ERR_STRING_TYPE)
+            )
         else:
             result[key] = item
     return result
@@ -389,6 +435,15 @@ def _optional_run_error(
                 _make_error((*loc, *issue["loc"]), issue["msg"], issue["type"])
             )
         return None
+
+
+def _resolve_missing_field(item: Any, errors: list[dict[str, Any]]) -> Any:
+    if item.default_factory is not MISSING:
+        return item.default_factory()
+    if item.default is not MISSING:
+        return item.default
+    errors.append(_make_error((item.name,), _MSG_FIELD_REQUIRED, "missing"))
+    return _MISSING
 
 
 def _construct_validated(cls: type[_T], values: Mapping[str, Any]) -> _T:
@@ -470,22 +525,22 @@ class DataModel:
         errors: list[dict[str, Any]] = []
         values: dict[str, Any] = {}
         validators = cls._validators
-        for item in _dataclass_fields(cls):
-            raw = data.get(item.name, _MISSING)
-            if raw is _MISSING:
-                if item.default_factory is not MISSING:
-                    values[item.name] = item.default_factory()
-                elif item.default is not MISSING:
-                    values[item.name] = item.default
-                else:
-                    errors.append(
-                        _make_error((item.name,), _MSG_FIELD_REQUIRED, "missing")
-                    )
-                continue
-            validator = validators.get(item.name)
-            values[item.name] = (
-                validator(raw, (item.name,), errors) if validator else raw
-            )
+        try:
+            for item in _dataclass_fields(cls):
+                raw = data.get(item.name, _MISSING)
+                if raw is _MISSING:
+                    resolved = _resolve_missing_field(item, errors)
+                    if resolved is not _MISSING:
+                        values[item.name] = resolved
+                    continue
+                validator = validators.get(item.name)
+                values[item.name] = (
+                    validator(raw, (item.name,), errors) if validator else raw
+                )
+        except RecursionError as exc:
+            raise ValidationError(
+                [_make_error((), "Payload nesting exceeds limit", "recursion_error")]
+            ) from exc
         if errors:
             raise ValidationError(errors)
         return _construct_validated(cls, values)
@@ -542,16 +597,17 @@ class InsoResult(DataModel):
 
     _validators: ClassVar[Mapping[str, _FieldValidator]] = {
         "id": _strict_int,
-        "status": _make_enum_validator(InsoStatus),
-        "description": _strict_str,
-        "message": _optional_str,
-        "duration_seconds": _optional_nonneg_float,
-        "execution_id": _optional_strict_int,
+        _FIELD_STATUS: _make_enum_validator(InsoStatus),
+        _FIELD_DESCRIPTION: _strict_str,
+        _FIELD_MESSAGE: _optional_str,
+        _FIELD_DURATION_SECONDS: _optional_nonneg_float,
+        _FIELD_EXECUTION_ID: _optional_strict_int,
     }
 
     def __post_init__(self) -> None:
         if (
-            type(self.id) is int
+            type(self) is InsoResult
+            and type(self.id) is int
             and type(self.status) is InsoStatus
             and type(self.description) is str
             and _is_opt_str(self.message)
@@ -565,13 +621,13 @@ class InsoResult(DataModel):
     def model_validate(cls, data: Any) -> "InsoResult":
         if type(data) is cls:
             return data
-        if type(data) is dict:
+        if cls is InsoResult and type(data) is dict:
             raw_id = data.get("id", _MISSING)
-            status = _resolve_inso_status(data.get("status", _MISSING))
-            desc = data.get("description", _MISSING)
-            msg = data.get("message")
-            dur = data.get("duration_seconds")
-            exec_id = data.get("execution_id")
+            status = _resolve_inso_status(data.get(_FIELD_STATUS, _MISSING))
+            desc = data.get(_FIELD_DESCRIPTION, _MISSING)
+            msg = data.get(_FIELD_MESSAGE)
+            dur = data.get(_FIELD_DURATION_SECONDS)
+            exec_id = data.get(_FIELD_EXECUTION_ID)
             if (
                 type(raw_id) is int
                 and status is not None
@@ -604,18 +660,19 @@ class RequestExecution(DataModel):
 
     _validators: ClassVar[Mapping[str, _FieldValidator]] = {
         "id": _strict_int,
-        "request_id": _optional_str,
+        _FIELD_REQUEST_ID: _optional_str,
         "name": _strict_str,
-        "iteration": _optional_nonneg_int,
-        "status_code": _optional_strict_int,
-        "status": _optional_str,
-        "duration_seconds": _optional_nonneg_float,
-        "headers": _str_dict,
+        _FIELD_ITERATION: _optional_nonneg_int,
+        _FIELD_STATUS_CODE: _optional_strict_int,
+        _FIELD_STATUS: _optional_str,
+        _FIELD_DURATION_SECONDS: _optional_nonneg_float,
+        _FIELD_HEADERS: _str_dict,
     }
 
     def __post_init__(self) -> None:
         if (
-            type(self.id) is int
+            type(self) is RequestExecution
+            and type(self.id) is int
             and _is_opt_str(self.request_id)
             and type(self.name) is str
             and _is_opt_nonneg_int(self.iteration)
@@ -631,15 +688,15 @@ class RequestExecution(DataModel):
     def model_validate(cls, data: Any) -> "RequestExecution":
         if type(data) is cls:
             return data
-        if type(data) is dict:
+        if cls is RequestExecution and type(data) is dict:
             raw_id = data.get("id", _MISSING)
-            req_id = data.get("request_id")
+            req_id = data.get(_FIELD_REQUEST_ID)
             name = data.get("name", _MISSING)
-            iteration = data.get("iteration")
-            status_code = data.get("status_code")
-            status = data.get("status")
-            dur = data.get("duration_seconds")
-            raw_headers = data.get("headers", _MISSING)
+            iteration = data.get(_FIELD_ITERATION)
+            status_code = data.get(_FIELD_STATUS_CODE)
+            status = data.get(_FIELD_STATUS)
+            dur = data.get(_FIELD_DURATION_SECONDS)
+            raw_headers = data.get(_FIELD_HEADERS, _MISSING)
             headers = {} if raw_headers is _MISSING else raw_headers
             if (
                 type(raw_id) is int
@@ -671,7 +728,7 @@ class RunError(DataModel):
 
     _validators: ClassVar[Mapping[str, _FieldValidator]] = {
         "kind": _make_literal_str_validator(_RUN_ERROR_KINDS),
-        "message": _strict_str,
+        _FIELD_MESSAGE: _strict_str,
     }
 
 
@@ -710,55 +767,65 @@ def _enum_def(title: str, values: list[str]) -> dict[str, Any]:
 
 def _report_json_defs() -> dict[str, Any]:
     return {
-        "InsoResult": {
+        _DEF_INSO_RESULT: {
             _KEY_PROPERTIES: {
                 "id": _typed_schema(_TYPE_INTEGER, "Id"),
-                "status": _ref_schema("InsoStatus"),
-                "description": _typed_schema(_TYPE_STRING, "Description"),
-                "message": _nullable_schema({_KEY_TYPE: _TYPE_STRING}, "Message"),
-                "duration_seconds": _nonneg_number_schema("Duration Seconds"),
-                "execution_id": _nullable_schema(
+                _FIELD_STATUS: _ref_schema(_DEF_INSO_STATUS),
+                _FIELD_DESCRIPTION: _typed_schema(_TYPE_STRING, "Description"),
+                _FIELD_MESSAGE: _nullable_schema(
+                    {_KEY_TYPE: _TYPE_STRING}, _TITLE_MESSAGE
+                ),
+                _FIELD_DURATION_SECONDS: _nonneg_number_schema(_TITLE_DURATION_SECONDS),
+                _FIELD_EXECUTION_ID: _nullable_schema(
                     {_KEY_TYPE: _TYPE_INTEGER}, "Execution Id"
                 ),
             },
-            _KEY_REQUIRED: ["id", "status", "description"],
-            _KEY_TITLE: "InsoResult",
+            _KEY_REQUIRED: ["id", _FIELD_STATUS, _FIELD_DESCRIPTION],
+            _KEY_TITLE: _DEF_INSO_RESULT,
             _KEY_TYPE: _TYPE_OBJECT,
         },
-        "InsoStatus": _enum_def("InsoStatus", [status.value for status in InsoStatus]),
-        "RequestExecution": {
+        _DEF_INSO_STATUS: _enum_def(
+            _DEF_INSO_STATUS, [status.value for status in InsoStatus]
+        ),
+        _DEF_REQUEST_EXECUTION: {
             _KEY_PROPERTIES: {
                 "id": _typed_schema(_TYPE_INTEGER, "Id"),
-                "request_id": _nullable_schema({_KEY_TYPE: _TYPE_STRING}, "Request Id"),
+                _FIELD_REQUEST_ID: _nullable_schema(
+                    {_KEY_TYPE: _TYPE_STRING}, "Request Id"
+                ),
                 "name": _typed_schema(_TYPE_STRING, "Name"),
-                "iteration": _nullable_schema(
+                _FIELD_ITERATION: _nullable_schema(
                     {_KEY_MINIMUM: 0, _KEY_TYPE: _TYPE_INTEGER}, "Iteration"
                 ),
-                "status_code": _nullable_schema(
+                _FIELD_STATUS_CODE: _nullable_schema(
                     {_KEY_TYPE: _TYPE_INTEGER}, "Status Code"
                 ),
-                "status": _nullable_schema({_KEY_TYPE: _TYPE_STRING}, "Status"),
-                "duration_seconds": _nonneg_number_schema("Duration Seconds"),
-                "headers": {
+                _FIELD_STATUS: _nullable_schema({_KEY_TYPE: _TYPE_STRING}, "Status"),
+                _FIELD_DURATION_SECONDS: _nonneg_number_schema(_TITLE_DURATION_SECONDS),
+                _FIELD_HEADERS: {
                     "additionalProperties": {_KEY_TYPE: _TYPE_STRING},
                     _KEY_TITLE: "Headers",
                     _KEY_TYPE: _TYPE_OBJECT,
                 },
             },
             _KEY_REQUIRED: ["id", "name"],
-            _KEY_TITLE: "RequestExecution",
+            _KEY_TITLE: _DEF_REQUEST_EXECUTION,
             _KEY_TYPE: _TYPE_OBJECT,
         },
-        "RunError": {
+        _DEF_RUN_ERROR: {
             _KEY_PROPERTIES: {
-                "kind": _enum_def("Kind", ["execution", "timeout", "protocol"]),
-                "message": _typed_schema(_TYPE_STRING, "Message"),
+                "kind": _enum_def(
+                    "Kind", [_KIND_EXECUTION, _KIND_TIMEOUT, _KIND_PROTOCOL]
+                ),
+                _FIELD_MESSAGE: _typed_schema(_TYPE_STRING, _TITLE_MESSAGE),
             },
-            _KEY_REQUIRED: ["kind", "message"],
-            _KEY_TITLE: "RunError",
+            _KEY_REQUIRED: ["kind", _FIELD_MESSAGE],
+            _KEY_TITLE: _DEF_RUN_ERROR,
             _KEY_TYPE: _TYPE_OBJECT,
         },
-        "RunType": _enum_def("RunType", [run_type.value for run_type in RunType]),
+        _DEF_RUN_TYPE: _enum_def(
+            _DEF_RUN_TYPE, [run_type.value for run_type in RunType]
+        ),
     }
 
 
@@ -783,10 +850,10 @@ class InsoRunReport(DataModel):
         "run_type": _make_enum_validator(RunType),
         "target_name": _optional_str,
         "raw_output": _optional_str,
-        "duration_seconds": _optional_nonneg_float,
+        _FIELD_DURATION_SECONDS: _optional_nonneg_float,
         "tap_version": _strict_int,
         "plan_start": _strict_int,
-        "plan_end": _strict_int,
+        _FIELD_PLAN_END: _strict_int,
         "results": _make_model_list_validator(InsoResult),
         "executions": _make_model_list_validator(RequestExecution),
         "source": _make_literal_str_validator(_REPORT_SOURCES),
@@ -806,44 +873,44 @@ class InsoRunReport(DataModel):
                     _KEY_TYPE: _TYPE_INTEGER,
                 },
                 "run_type": {
-                    **_ref_schema("RunType"),
+                    **_ref_schema(_DEF_RUN_TYPE),
                     _KEY_DEFAULT: RunType.COLLECTION.value,
                 },
                 "target_name": _nullable_schema(
                     {_KEY_TYPE: _TYPE_STRING}, "Target Name"
                 ),
                 "raw_output": _nullable_schema({_KEY_TYPE: _TYPE_STRING}, "Raw Output"),
-                "duration_seconds": _nonneg_number_schema("Duration Seconds"),
+                _FIELD_DURATION_SECONDS: _nonneg_number_schema(_TITLE_DURATION_SECONDS),
                 "tap_version": _typed_schema(_TYPE_INTEGER, "Tap Version", 13),
                 "plan_start": _typed_schema(_TYPE_INTEGER, "Plan Start", 1),
-                "plan_end": _typed_schema(_TYPE_INTEGER, "Plan End"),
+                _FIELD_PLAN_END: _typed_schema(_TYPE_INTEGER, "Plan End"),
                 "results": {
-                    "items": _ref_schema("InsoResult"),
+                    "items": _ref_schema(_DEF_INSO_RESULT),
                     _KEY_TITLE: "Results",
                     _KEY_TYPE: _TYPE_ARRAY,
                 },
                 "executions": {
-                    "items": _ref_schema("RequestExecution"),
+                    "items": _ref_schema(_DEF_REQUEST_EXECUTION),
                     _KEY_TITLE: "Executions",
                     _KEY_TYPE: _TYPE_ARRAY,
                 },
                 "source": {
                     _KEY_DEFAULT: "tap",
-                    _KEY_ENUM: ["native", "tap"],
+                    _KEY_ENUM: [_SOURCE_NATIVE, "tap"],
                     _KEY_TITLE: "Source",
                     _KEY_TYPE: _TYPE_STRING,
                 },
                 "complete": _typed_schema(_TYPE_BOOLEAN, "Complete", True),
-                "run_error": _nullable_schema(_ref_schema("RunError")),
+                "run_error": _nullable_schema(_ref_schema(_DEF_RUN_ERROR)),
             },
-            _KEY_REQUIRED: ["plan_end"],
+            _KEY_REQUIRED: [_FIELD_PLAN_END],
             _KEY_TITLE: "InsoRunReport",
             _KEY_TYPE: _TYPE_OBJECT,
         }
 
     @property
     def request_count(self) -> Optional[int]:
-        return len(self.executions) if self.source == "native" else None
+        return len(self.executions) if self.source == _SOURCE_NATIVE else None
 
     @property
     def exit_code(self) -> int:
@@ -856,7 +923,7 @@ class InsoRunReport(DataModel):
         if self.run_error:
             return self.run_error
         if not self.complete and not self.failed_count:
-            return RunError(kind="protocol", message="Run evidence is incomplete.")
+            return RunError(kind=_KIND_PROTOCOL, message="Run evidence is incomplete.")
         return None
 
     @property

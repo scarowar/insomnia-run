@@ -57,7 +57,10 @@ def _parse_nonneg_float(value: Any, field_name: str) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{field_name} must be a number or null")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise ValueError(f"{field_name} must be finite and non-negative") from error
     if not math.isfinite(number) or number < 0:
         raise ValueError(f"{field_name} must be finite and non-negative")
     return number
@@ -182,7 +185,8 @@ def parse_native_report(
         ValueError,
         KeyError,
         TypeError,
+        OverflowError,
         json.JSONDecodeError,
         RecursionError,
-    ) as error:
-        raise ValueError("Invalid native Inso report.") from error
+    ):
+        raise ValueError("Invalid native Inso report.") from None

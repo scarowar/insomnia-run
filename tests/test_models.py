@@ -285,3 +285,101 @@ def test_runtime_modules_do_not_import_pydantic():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_huge_integers_and_digit_strings_raise_validation_error():
+    with pytest.raises(ValidationError):
+        InsoResult(
+            id=1,
+            status=InsoStatus.PASS,
+            description="check",
+            duration_seconds=10**400,
+        )
+    with pytest.raises(ValidationError):
+        InsoRunReport.model_validate_json(
+            '{"plan_end": 0, "duration_seconds": ' + "9" * 400 + "}"
+        )
+    with pytest.raises(ValidationError) as exc_info:
+        InsoCollectionOptions.model_validate(
+            {"working_dir": "fixture", "execution_timeout": "9" * 5000}
+        )
+    assert exc_info.value.errors(include_input=False)[0]["type"] == "int_parsing_size"
+
+
+def test_dict_keys_are_never_echoed_in_validation_error():
+    secret_key = "TOP_SECRET_KEY_98765"
+    with pytest.raises(ValidationError) as exc_headers:
+        RequestExecution.model_validate(
+            {"id": 1, "name": "req", "headers": {secret_key: 123}}
+        )
+    assert secret_key not in str(exc_headers.value)
+    assert secret_key not in repr(exc_headers.value.errors(include_input=False))
+
+    with pytest.raises(ValidationError) as exc_env:
+        InsoCollectionOptions.model_validate(
+            {"working_dir": "fixture", "env_var": {secret_key: 123}}
+        )
+    assert secret_key not in str(exc_env.value)
+    assert secret_key not in repr(exc_env.value.errors(include_input=False))
+
+
+def test_fast_path_does_not_bypass_subclass_validation():
+    from dataclasses import dataclass
+    from typing import Any, ClassVar
+    from insomnia_run.models import _strict_int
+
+    @dataclass(kw_only=True)
+    class SubResult(InsoResult):
+        extra: int = 0
+        _validators: ClassVar = {**InsoResult._validators, "extra": _strict_int}
+
+    bad_extra: Any = "bad"
+    with pytest.raises(ValidationError):
+        SubResult(id=1, status=InsoStatus.PASS, description="x", extra=bad_extra)
+    parsed = SubResult.model_validate(
+        {"id": 1, "status": "PASS", "description": "x", "extra": 42}
+    )
+    assert parsed.extra == 42
+
+
+def test_validator_edge_cases_and_cyclic_dict():
+    with pytest.raises(ValidationError):
+        InsoRunReport.model_validate("not-a-dict")
+    with pytest.raises(ValidationError):
+        InsoRunReport.model_validate(
+            {"results": "bad", "executions": "bad", "run_error": "bad"}
+        )
+    with pytest.raises(ValidationError):
+        InsoRunReport.model_validate(
+            {
+                "plan_end": 0,
+                "results": [{"id": "bad", "status": "NOPE", "description": 1}],
+                "executions": [{"id": 1, "name": "req", "iteration": -1}],
+                "run_error": {"kind": "bad", "message": 1},
+                "source": "bad",
+                "run_type": "bad",
+                "complete": "yes",
+            }
+        )
+    with pytest.raises(ValidationError):
+        InsoCollectionOptions.model_validate(
+            {
+                "working_dir": "fixture",
+                "data_folders": [123],
+                "item": "bad",
+                "env_var": 42,
+            }
+        )
+    assert (
+        RequestExecution(id=1, name="req", duration_seconds=2).duration_seconds == 2.0
+    )
+    assert (
+        InsoResult(
+            id=1, status=InsoStatus.PASS, description="x", duration_seconds=0
+        ).duration_seconds
+        == 0.0
+    )
+    cyclic: dict = {"plan_end": 0}
+    cyclic["results"] = [cyclic]
+    with pytest.raises(ValidationError):
+        InsoRunReport.model_validate(cyclic)

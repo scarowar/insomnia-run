@@ -122,3 +122,40 @@ def test_nullable_response_does_not_crash_header_projection():
     report = parse_native_report(json.dumps(data), capture_headers=["x-request-id"])
     assert report.exit_code == 3
     assert report.executions[0].headers == {}
+
+
+def test_native_huge_integers_raise_value_error_and_hide_cause():
+    for field_path in (
+        '{"executions":[{"request":{"_id":"1","name":"n"},"tests":[{"testCase":"t","status":"passed","executionTime":'
+        + "9" * 400
+        + "}]}]}",
+        '{"executions":[{"request":{"_id":"1","name":"n"},"tests":[],"response":{"responseTime":'
+        + "9" * 400
+        + "}}]}",
+    ):
+        with pytest.raises(ValueError, match="Invalid native Inso report."):
+            parse_native_report(field_path)
+
+    with pytest.raises(ValueError) as exc_info:
+        parse_native_report(
+            '{"executions":[{"request":{"_id":"1","name":"n"},"tests":[{"testCase":"t","status":"SECRET_STATUS"}]}]}'
+        )
+    assert exc_info.value.__cause__ is None
+    assert "SECRET_STATUS" not in repr(exc_info.value)
+
+
+def test_native_invalid_field_types_are_rejected():
+    payloads = [
+        '{"executions":[{"request":{"_id":"1","name":"n"},"iteration":-1,"tests":[]}]}',
+        '{"executions":[{"request":{"_id":"1","name":"n"},"iteration":true,"tests":[]}]}',
+        '{"executions":[{"request":{"_id":"1","name":"n"},"response":"bad","tests":[]}]}',
+        '{"executions":[{"request":{"_id":"1","name":"n"},"response":{"code":true},"tests":[]}]}',
+        '{"executions":[{"request":{"_id":"1","name":"n"},"response":{"responseTime":true},"tests":[]}]}',
+        '{"executions":[{"request":{"_id":"1","name":"n"},"tests":["bad"]}]}',
+        '{"executions":[{"request":{"_id":"1","name":"n"},"tests":[{"testCase":1,"status":"passed"}]}]}',
+        '{"executions":[{"request":"bad","tests":[]}]}',
+        '{"executions":["bad"]}',
+    ]
+    for payload in payloads:
+        with pytest.raises(ValueError, match="Invalid native Inso report."):
+            parse_native_report(payload)
