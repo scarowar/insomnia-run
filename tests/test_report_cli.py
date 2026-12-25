@@ -908,11 +908,39 @@ def test_missing_distribution_metadata_has_a_stable_version_fallback(monkeypatch
     def unavailable(name):
         raise PackageNotFoundError(name)
 
-    monkeypatch.setattr("insomnia_run.main.importlib.metadata.version", unavailable)
+    monkeypatch.setattr("importlib.metadata.version", unavailable)
     result = CliRunner().invoke(app, ["--version"])
 
     assert result.exit_code == 0
     assert result.stdout == "insomnia-run unknown\n"
+
+
+def test_importing_main_defers_importlib_metadata():
+    import ast
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[1] / "src/insomnia_run/main.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "importlib"
+                assert alias.name != "importlib.metadata"
+        if isinstance(node, ast.ImportFrom):
+            assert node.module != "importlib"
+            assert node.module != "importlib.metadata"
+    get_version = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_get_version"
+    )
+    nested_imports = [
+        alias.name
+        for node in ast.walk(get_version)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    ]
+    assert "importlib.metadata" in nested_imports
 
 
 def test_malformed_proxy_does_not_disclose_parser_details(monkeypatch, report):

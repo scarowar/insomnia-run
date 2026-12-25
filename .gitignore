@@ -25,6 +25,7 @@ Thumbs.db
 .hypothesis/
 .mypy_cache/
 .coverage
+.coverage.*
 coverage.xml
 .cache/
 

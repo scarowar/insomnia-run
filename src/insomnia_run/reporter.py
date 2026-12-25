@@ -320,6 +320,12 @@ def _make_group(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _RenderedMarkdown:
+    text: str
+    truncated: bool
+
+
 class _MarkdownReport:
     def __init__(self, report: InsoRunReport, prefix: str, footer: str, raw: str):
         self.report, self.prefix, self.footer, self.raw = report, prefix, footer, raw
@@ -604,18 +610,21 @@ class _MarkdownReport:
                 first = False
         return remaining
 
-    def bounded(self, budget: int) -> str:
+    def bounded_with_status(self, budget: int) -> _RenderedMarkdown:
         self._set_complete(True)
         complete = self.render()
         if len(complete.encode("utf-8")) <= budget:
-            return complete
+            return _RenderedMarkdown(complete, truncated=False)
         self._set_complete(False)
         remaining = budget - len(self.render().encode("utf-8"))
         if remaining < 0:
             status, _ = _report_status(self.report)
-            return _bounded_text(
-                f"Insomnia {status}: {self.report.total_tests} assertions, {self.report.failed_count} failed. Details omitted; use JSON or JUnit output.",
-                budget,
+            return _RenderedMarkdown(
+                _bounded_text(
+                    f"Insomnia {status}: {self.report.total_tests} assertions, {self.report.failed_count} failed. Details omitted; use JSON or JUnit output.",
+                    budget,
+                ),
+                truncated=True,
             )
         remaining = self._select_descriptions(InsoStatus.FAIL, remaining)
         remaining = self._select_overview(remaining)
@@ -626,7 +635,7 @@ class _MarkdownReport:
             remaining = self._select_reasons(status, remaining)
         remaining = self._select_headers(remaining)
         self.raw_shown = bool(self.raw) and len(self.raw.encode("utf-8")) <= remaining
-        return self.render()
+        return _RenderedMarkdown(self.render(), truncated=True)
 
 
 def _junit_time(value: float | Decimal) -> str:
@@ -711,14 +720,14 @@ class Reporter:
             )
         return "\n".join(lines) + "\n"
 
-    def generate_markdown(
+    def _render_markdown(
         self,
         report: InsoRunReport,
         workflow_url: str | None = None,
         include_raw_output: bool = False,
         *,
         max_bytes: int = _MAX_MARKDOWN_BYTES,
-    ) -> str:
+    ) -> _RenderedMarkdown:
         prefix = self._markdown_summary(report)
         link = _workflow_link(workflow_url)
         footer = (
@@ -734,7 +743,24 @@ class Reporter:
             if len(encoded) > _MAX_RAW_OUTPUT_BYTES:
                 body += f"Raw output truncated at {_MAX_RAW_OUTPUT_BYTES} bytes.\n\n"
             raw = _disclosure("View raw output", body)
-        return _MarkdownReport(report, prefix, footer, raw).bounded(max_bytes)
+        return _MarkdownReport(report, prefix, footer, raw).bounded_with_status(
+            max_bytes
+        )
+
+    def generate_markdown(
+        self,
+        report: InsoRunReport,
+        workflow_url: str | None = None,
+        include_raw_output: bool = False,
+        *,
+        max_bytes: int = _MAX_MARKDOWN_BYTES,
+    ) -> str:
+        return self._render_markdown(
+            report,
+            workflow_url=workflow_url,
+            include_raw_output=include_raw_output,
+            max_bytes=max_bytes,
+        ).text
 
     def generate_junit(self, report: InsoRunReport) -> str:
         run_label = self._run_label(report)
@@ -799,3 +825,6 @@ class Reporter:
             + ElementTree.tostring(suite, encoding="unicode")
             + "\n"
         )
+
+
+_DEFAULT_GENERATE_MARKDOWN = Reporter.generate_markdown

@@ -46,6 +46,8 @@ jobs:
         with:
           version: "0.13.1"
           checksum: eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220
+          cache-dependency-glob: "uv.lock"
+          cache-suffix: "unit-${{ matrix.python-version }}"
 
       - name: Build first-party wheel
         run: uv build --wheel --out-dir dist
@@ -73,7 +75,10 @@ jobs:
           if [[ "$UV_PYTHON" != "3.10" ]]; then
             coverage+=(--cov=scripts)
           fi
-          uv run --frozen --no-sync --no-build pytest -q --basetemp "${RUNNER_TEMP}/insomnia-run-unit-tests" --tb=short "${coverage[@]}" --cov-report=term-missing --cov-fail-under=95
+          if [[ "$UV_PYTHON" == "3.12" || "$UV_PYTHON" == "3.13" ]]; then
+            export COVERAGE_CORE=sysmon
+          fi
+          uv run --frozen --no-sync --no-build pytest -q -n auto --dist=loadfile --basetemp "${RUNNER_TEMP}/insomnia-run-unit-tests" --tb=short "${coverage[@]}" --cov-report=term-missing --cov-fail-under=95
 
   lint:
     name: Lint
@@ -99,6 +104,8 @@ jobs:
         with:
           version: "0.13.1"
           checksum: eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220
+          cache-dependency-glob: "uv.lock"
+          cache-suffix: "lint"
 
       - name: Check lockfile freshness
         run: uv lock --check

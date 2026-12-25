@@ -313,13 +313,19 @@ runs:
           exit 1
         fi
         "$python_bin" -I - <<'EOF'
+        import os
         import sys
         if sys.version_info < (3, 10):
             print("::error::insomnia-run requires Python 3.10 or higher")
             sys.exit(1)
+        exe = sys.executable
+        if not exe or "\n" in exe or "\r" in exe:
+            print("::error::Invalid Python executable path")
+            sys.exit(1)
         print(f"Using Python {sys.version.split()[0]}")
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"executable={exe}\n")
         EOF
-        printf 'executable=%s\n' "$("$python_bin" -I -c 'import sys; print(sys.executable)')" >> "$GITHUB_OUTPUT"
 
     - name: Validate Inso Version
       shell: bash
@@ -570,6 +576,12 @@ runs:
         ACTION_COMMENT_MATRIX: ${{ toJSON(matrix) }}
       run: |
         set -euo pipefail
+        if [[ "${ACTION_COMMENT_ENABLED:-}" != [Tt][Rr][Uu][Ee] || -z "${ACTION_COMMENT_TOKEN:-}" ]]; then
+          if [[ -z "${GITHUB_OUTPUT:-}" ]] || ! printf 'comment-status=skipped\ncomment-id=\n' >> "$GITHUB_OUTPUT"; then
+            echo "::warning::Insomnia Run could not publish the report comment; see the workflow report."
+          fi
+          exit 0
+        fi
         "${INSOMNIA_RUN_VENV}/bin/python" -I -m insomnia_run.publication
 
     - name: Check for Failures

@@ -145,12 +145,25 @@ def test_runtime_sbom_command_keeps_root_project_identity(tmp_path, alternate_ve
     binary = shutil.which("cyclonedx-py") or str(ROOT / ".venv/bin/cyclonedx-py")
     if not Path(binary).is_file():
         pytest.skip("Runtime SBOM generation requires the locked dev tools")
+    venv_dir = tmp_path / "sbom-venv"
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
+        check=True,
+        capture_output=True,
+    )
+    site_packages = next((venv_dir / "lib").glob("python*/site-packages"))
+    dist_info = site_packages / "insomnia_run-0.0.1.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: insomnia-run\nVersion: 0.0.1\n",
+        encoding="utf-8",
+    )
     output = tmp_path / "bom.json"
     subprocess.run(
         [
             binary,
             "environment",
-            str(ROOT / ".venv"),
+            str(venv_dir),
             "--pyproject",
             str(project_file),
             "--output-reproducible",
@@ -167,6 +180,8 @@ def test_runtime_sbom_command_keeps_root_project_identity(tmp_path, alternate_ve
     assert bom["metadata"]["component"]["name"] == "insomnia-run"
     expected = tomllib.loads(project_file.read_text())["project"]["version"]
     assert bom["metadata"]["component"]["version"] == expected
+    component_names = [item.get("name") for item in (bom.get("components") or [])]
+    assert "insomnia-run" not in component_names
 
 
 def test_manifest_hashes_every_asset_and_is_stable(release, tmp_path):
