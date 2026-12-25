@@ -8,9 +8,13 @@ import tempfile
 from typing import TYPE_CHECKING
 
 import typer
-from pydantic import ValidationError
 
-from .models import InsoCollectionOptions, InsoRunReport, InsoTestOptions
+from .models import (
+    InsoCollectionOptions,
+    InsoRunReport,
+    InsoTestOptions,
+    ValidationError,
+)
 from .native import validate_capture_headers
 from .runner import InsoRunner
 

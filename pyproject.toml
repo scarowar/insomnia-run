@@ -25,6 +25,7 @@ build-backend = "uv_build"
 release = ["python-semantic-release==10.7.0"]
 test = [
     "hypothesis>=6.142.0",
+    "markdown-it-py>=4.0.0",
     "pytest>=9.0.3",
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8.0",
