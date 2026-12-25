@@ -246,23 +246,41 @@ def test_timeout_stops_descendant_processes(tmp_path, monkeypatch, capability_pr
                 pass
 
 
-@pytest.mark.parametrize(
-    "bad_timeout", [False, True, 0, -1, 3601, 10**400, 1.5, None, "1"]
-)
-def test_capability_probe_timeout_rejects_invalid_values(bad_timeout):
-    with pytest.raises(
-        InsoConfigurationError, match="timeout must be a positive integer"
-    ):
-        InsoRunner(capability_probe_timeout=bad_timeout)
-
-
-def test_capability_probe_timeout_defaults_to_15(monkeypatch):
-    seen_timeouts = []
+def _probe_capability_timeout(
+    monkeypatch: pytest.MonkeyPatch, runner: InsoRunner
+) -> tuple[bool, list[int]]:
+    seen_timeouts: list[int] = []
 
     def fake_run(cmd, timeout):
         seen_timeouts.append(timeout)
         return subprocess.CompletedProcess(cmd, 0, "  --output <path>\n", "")
 
     monkeypatch.setattr(InsoRunner, "_run_command", staticmethod(fake_run))
-    assert InsoRunner()._supports_native_report() is True
+    return runner._supports_native_report(), seen_timeouts
+
+
+@pytest.mark.parametrize(
+    "bad_timeout", [False, True, 0, -1, 3601, 10**400, 1.5, None, "1"]
+)
+def test_capability_probe_timeout_rejects_invalid_values(bad_timeout):
+    with pytest.raises(
+        InsoConfigurationError,
+        match=r"^Inso capability probe timeout must be an integer between 1 and 3600\.$",
+    ):
+        InsoRunner(capability_probe_timeout=bad_timeout)
+
+
+def test_capability_probe_timeout_defaults_to_15(monkeypatch: pytest.MonkeyPatch):
+    supported, seen_timeouts = _probe_capability_timeout(monkeypatch, InsoRunner())
+    assert supported is True
     assert seen_timeouts == [15]
+
+
+@pytest.mark.parametrize("valid_timeout", [1, 3600])
+def test_capability_probe_timeout_accepts_bounds(
+    monkeypatch: pytest.MonkeyPatch, valid_timeout: int
+):
+    runner = InsoRunner(capability_probe_timeout=valid_timeout)
+    supported, seen_timeouts = _probe_capability_timeout(monkeypatch, runner)
+    assert supported is True
+    assert seen_timeouts == [valid_timeout]
