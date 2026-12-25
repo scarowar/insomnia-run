@@ -1047,18 +1047,30 @@ def test_pool_closes_all_connections_on_exit_and_has_no_module_global(monkeypatc
     conn = FakeConnection([resp])
     pool = publication._PooledHttpsTransport()
     monkeypatch.setattr(pool, "_open_connection", lambda target, proxy, *_: conn)
-    with pytest.raises(RuntimeError):
+
+    def _fail_inside_pool():
         with pool:
             pool("GET", "https://api.github.com/one", {}, None)
             assert not conn.closed
             raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        _fail_inside_pool()
     assert conn.closed
 
 
-@pytest.mark.parametrize("method", ["GET", "HEAD"])
-def test_pool_retries_once_on_dropped_reused_idempotent_request(monkeypatch, method):
+@pytest.mark.parametrize(
+    "method,retry_payload,expected_data",
+    [
+        ("GET", b'{"retried":true}', {"retried": True}),
+        ("HEAD", b"", None),
+    ],
+)
+def test_pool_retries_once_on_dropped_reused_idempotent_request(
+    monkeypatch, method, retry_payload, expected_data
+):
     first_conn = FakeConnection([FakeClientResponse(200, b'{"ok":true}')])
-    fresh_conn = FakeConnection([FakeClientResponse(200, b'{"retried":true}')])
+    fresh_conn = FakeConnection([FakeClientResponse(200, retry_payload)])
     created = [first_conn, fresh_conn]
     pool = publication._PooledHttpsTransport()
     monkeypatch.setattr(
@@ -1068,7 +1080,8 @@ def test_pool_retries_once_on_dropped_reused_idempotent_request(monkeypatch, met
         pool("GET", "https://api.github.com/warm", {}, None)
         first_conn.error = ConnectionResetError("stale pipe dropped")
         result = pool(method, "https://api.github.com/read", {}, None)
-    assert result.data == {"retried": True}
+    assert result.status == 200
+    assert result.data == expected_data
     assert first_conn.closed
     assert fresh_conn.closed
     assert len(fresh_conn.requests) == 1

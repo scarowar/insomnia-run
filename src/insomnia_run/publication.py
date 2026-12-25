@@ -32,7 +32,6 @@ _REQUEST_TIMEOUT_SECONDS = 15.0
 _HTTPS_SCHEME = "https"
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
-_PROXY_ENV_VARS = ("https_proxy", "HTTPS_PROXY")
 _GENERATION = re.compile(
     r"<!-- insomnia-run:generation:v1:([1-9]\d{0,19}):([1-9]\d{0,19}) -->",
     re.ASCII,
@@ -270,10 +269,14 @@ def _matches_no_proxy_entry(host: str, port: int, raw_entry: str) -> bool:
         return norm_host == norm_pattern or norm_host.endswith("." + norm_pattern)
 
 
+def _env_override(lower: str, upper: str) -> str:
+    if lower in os.environ:
+        return os.environ[lower].strip()
+    return os.environ.get(upper, "").strip()
+
+
 def _matches_no_proxy(host: str, port: int) -> bool:
-    raw = (
-        os.environ.get("no_proxy", "").strip() or os.environ.get("NO_PROXY", "").strip()
-    )
+    raw = _env_override("no_proxy", "NO_PROXY")
     return any(_matches_no_proxy_entry(host, port, item) for item in raw.split(","))
 
 
@@ -305,14 +308,7 @@ def _resolve_proxy(target: _RequestTarget) -> _ProxySpec | None:
         return None
     if _matches_no_proxy(target.host, target.port):
         return None
-    raw_proxy = next(
-        (
-            os.environ[key].strip()
-            for key in _PROXY_ENV_VARS
-            if os.environ.get(key, "").strip()
-        ),
-        "",
-    )
+    raw_proxy = _env_override("https_proxy", "HTTPS_PROXY")
     if not raw_proxy:
         return None
     if (
@@ -453,8 +449,10 @@ class _PooledHttpsTransport:
             data = response.read(_MAX_RESPONSE_BYTES + 1)
             if len(data) > _MAX_RESPONSE_BYTES:
                 raise ValueError("GitHub API response exceeded the size limit.")
-            parsed = json.loads(data)
             reusable = bool(response.isclosed() and not response.will_close)
+            if method == "HEAD":
+                return ApiResponse(response.status, None), reusable
+            parsed = json.loads(data)
             return ApiResponse(response.status, parsed), reusable
         finally:
             response.close()

@@ -143,7 +143,6 @@ def test_no_proxy_bypasses_unsupported_proxy_scheme_for_local_server(monkeypatch
 
     _clear_proxy_env(monkeypatch)
     monkeypatch.setenv("HTTPS_PROXY", "socks5://bad-proxy.invalid:1080")
-    monkeypatch.setenv("no_proxy", "   ")
     monkeypatch.setenv("NO_PROXY", "api.example.invalid")
     from insomnia_run import publication
 
@@ -154,6 +153,21 @@ def test_no_proxy_bypasses_unsupported_proxy_scheme_for_local_server(monkeypatch
         is None
     )
 
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setenv("NO_PROXY", "*")
+    assert publication._matches_no_proxy("api.example.invalid", 443) is False
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.invalid:8080")
+    monkeypatch.setenv("https_proxy", "")
+    assert (
+        publication._resolve_proxy(
+            publication._parse_request_target("https://api.example.invalid/user")
+        )
+        is None
+    )
+
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("https_proxy", "socks5://bad-proxy.invalid:1080")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
 
     with HTTPServer(("127.0.0.1", 0), OkApi) as server:
