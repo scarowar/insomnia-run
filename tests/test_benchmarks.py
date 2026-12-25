@@ -821,6 +821,47 @@ def test_run_a3_reports_rejects_stale_sys_modules(tmp_path: Path) -> None:
         run_bench.run_a3_reports(repo_root=other_repo, runs=1, tiers=("small",))
 
 
+def test_ensure_repo_module_origin_allows_repo_venv_and_rejects_other_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _FakeMod:
+        def __init__(self, path: Path) -> None:
+            self.__file__ = str(path)
+
+    repo = tmp_path / "repo"
+    repo_venv_init = (
+        repo
+        / ".venv"
+        / "lib"
+        / "python3.12"
+        / "site-packages"
+        / "insomnia_run"
+        / "__init__.py"
+    )
+    repo_venv_init.parent.mkdir(parents=True)
+    repo_venv_init.write_text("", encoding="utf-8")
+
+    other_venv_init = (
+        tmp_path
+        / "other"
+        / ".venv"
+        / "lib"
+        / "python3.12"
+        / "site-packages"
+        / "insomnia_run"
+        / "__init__.py"
+    )
+    other_venv_init.parent.mkdir(parents=True)
+    other_venv_init.write_text("", encoding="utf-8")
+
+    monkeypatch.setitem(sys.modules, "insomnia_run", _FakeMod(repo_venv_init))
+    run_bench._ensure_repo_module_origin(repo)
+
+    monkeypatch.setitem(sys.modules, "insomnia_run", _FakeMod(other_venv_init))
+    with pytest.raises(RuntimeError, match="already loaded from"):
+        run_bench._ensure_repo_module_origin(repo)
+
+
 def test_collect_workflow_rejects_bad_run_path_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

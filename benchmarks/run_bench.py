@@ -631,9 +631,14 @@ def _ensure_repo_module_origin(repo_root: Path) -> None:
     if existing is None:
         return
     mod_file = getattr(existing, "__file__", None)
-    expected_dir = (repo_root / "src" / "insomnia_run").resolve()
-    if mod_file and Path(mod_file).resolve().is_relative_to(expected_dir):
-        return
+    if mod_file:
+        resolved = Path(mod_file).resolve()
+        expected_src = (repo_root / "src" / "insomnia_run").resolve()
+        expected_venv = (repo_root / ".venv").resolve()
+        if resolved.is_relative_to(expected_src) or resolved.is_relative_to(
+            expected_venv
+        ):
+            return
     raise RuntimeError(
         f"insomnia_run is already loaded from {mod_file}; run A3 via subprocess for {repo_root}."
     )
