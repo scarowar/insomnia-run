@@ -2,6 +2,8 @@
 
 import argparse
 from contextlib import closing, contextmanager, nullcontext
+import hashlib
+import io
 import os
 from pathlib import Path
 import secrets
@@ -13,7 +15,7 @@ import sysconfig
 import tempfile
 import tarfile
 import time
-from typing import BinaryIO, Iterator
+from typing import Any, BinaryIO, Callable, Iterator, Protocol, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -21,14 +23,16 @@ import zipfile
 
 from runtime_bundle import (
     MAX_ARCHIVE_BYTES,
+    SNAPSHOT_MEMORY_LIMIT,
     extract_verified,
     regular_file,
     open_directory,
     require_directory_identity,
     require_digest,
     runner_path,
-    verify_bundle,
     sha256_file,
+    snapshot_verified_fileobj,
+    verify_bundle,
     tool_environment,
 )
 
@@ -95,8 +99,92 @@ def _remaining_download_time(deadline: float) -> float:
     return remaining
 
 
+class _ByteWriter(Protocol):
+    def write(self, data: bytes) -> int: ...
+
+
+_NOT_WRITABLE = "not writable"
+
+
+class _ReadOnlyStream:
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def writable(self) -> bool:
+        return False
+
+    def write(self, buffer: Any) -> int:
+        raise io.UnsupportedOperation(_NOT_WRITABLE)
+
+    def writelines(self, lines: Any) -> None:
+        raise io.UnsupportedOperation(_NOT_WRITABLE)
+
+    def truncate(self, size: int | None = None) -> int:
+        raise io.UnsupportedOperation(_NOT_WRITABLE)
+
+
+class _SealableBytesIO(io.BytesIO):
+    def __init__(self) -> None:
+        super().__init__()
+        self._sealed = False
+
+    def seal(self) -> None:
+        self._sealed = True
+        self.seek(0)
+
+    def writable(self) -> bool:
+        return not self._sealed
+
+    def _require_writable(self) -> None:
+        if self._sealed:
+            raise io.UnsupportedOperation(_NOT_WRITABLE)
+
+    def write(self, buffer: Any) -> int:
+        self._require_writable()
+        return super().write(buffer)
+
+    def writelines(self, lines: Any) -> None:
+        self._require_writable()
+        super().writelines(lines)
+
+    def truncate(self, size: int | None = None) -> int:
+        self._require_writable()
+        return super().truncate(size)
+
+
+class _TeeMemoryWriter:
+    def __init__(self, output: BinaryIO, memory_limit: int) -> None:
+        self._output = output
+        self._memory_limit = memory_limit
+        self._size = 0
+        self.buffer: _SealableBytesIO | None = _SealableBytesIO()
+
+    def write(self, data: bytes) -> int:
+        if self.buffer is not None:
+            self._size += len(data)
+            if self._size <= self._memory_limit:
+                self.buffer.write(data)
+            else:
+                self.buffer.close()
+                self.buffer = None
+        return self._output.write(data)
+
+    def close_buffer(self) -> None:
+        if self.buffer is not None:
+            self.buffer.close()
+            self.buffer = None
+
+
 def _copy_download(
-    source: BinaryIO, output: BinaryIO, max_bytes: int, *, deadline: float | None = None
+    source: BinaryIO,
+    output: _ByteWriter,
+    max_bytes: int,
+    *,
+    deadline: float | None = None,
+    digest: Any = None,
 ) -> None:
     total = 0
     read = getattr(source, "read1", source.read)
@@ -111,6 +199,8 @@ def _copy_download(
         total += len(block)
         if total > max_bytes:
             raise ValueError("Download size limit exceeded")
+        if digest is not None:
+            digest.update(block)
         output.write(block)
 
 
@@ -158,11 +248,13 @@ def _download_deadline() -> Iterator[float]:
 
 def _download_https(
     location: str,
-    output: BinaryIO,
+    output: _ByteWriter,
     token: str,
     allowed_origin: tuple[str, int] | None,
     max_bytes: int,
     download_origins: tuple[str, ...] = (),
+    *,
+    digest: Any = None,
 ) -> None:
     with _download_deadline() as deadline:
         _download_https_transfer(
@@ -173,18 +265,20 @@ def _download_https(
             max_bytes,
             download_origins,
             deadline=deadline,
+            digest=digest,
         )
 
 
 def _download_https_transfer(
     location: str,
-    output: BinaryIO,
+    output: _ByteWriter,
     token: str,
     allowed_origin: tuple[str, int] | None,
     max_bytes: int,
     download_origins: tuple[str, ...] = (),
     *,
     deadline: float,
+    digest: Any = None,
 ) -> None:
     permitted = {
         ("github.com", 443),
@@ -214,7 +308,9 @@ def _download_https_transfer(
                 raise ValueError(
                     f"Archive download requires HTTP 200 (received {response.status})"
                 )
-            _copy_download(response, output, max_bytes, deadline=deadline)
+            _copy_download(
+                response, output, max_bytes, deadline=deadline, digest=digest
+            )
         break
 
 
@@ -270,27 +366,32 @@ def _download_token_origin(token: str, origin: str) -> tuple[str, int] | None:
 
 def _copy_archive_source(
     location: str,
-    output: BinaryIO,
+    output: _ByteWriter,
     *,
     token: str,
     allowed_origin: tuple[str, int] | None,
     max_bytes: int,
     download_origins: tuple[str, ...],
+    digest: Any = None,
 ) -> None:
     if _split_url(location).scheme:
         _download_https(
-            location, output, token, allowed_origin, max_bytes, download_origins
+            location,
+            output,
+            token,
+            allowed_origin,
+            max_bytes,
+            download_origins,
+            digest=digest,
         )
     else:
         with regular_file(Path(location)) as source:
-            _copy_download(source, output, max_bytes)
+            _copy_download(source, output, max_bytes, digest=digest)
 
 
 def _publish_download(
-    staged: Path, destination: Path, parent: int, *, expected_sha256: str, replace: bool
+    staged: Path, destination: Path, parent: int, *, replace: bool
 ) -> None:
-    if expected_sha256 and sha256_file(staged, dir_fd=parent) != expected_sha256:
-        raise ValueError("Inso archive failed SHA-256 verification")
     require_directory_identity(destination.parent, parent)
     if replace:
         os.replace(staged, destination.name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -302,6 +403,61 @@ def _publish_download(
             dst_dir_fd=parent,
             follow_symlinks=False,
         )
+
+
+def _validate_download_options(
+    location: str,
+    token: str,
+    origin: str,
+    offline: bool,
+    download_origins: tuple[str, ...],
+    expected_sha256: str,
+    replace: bool,
+    on_verified_stream: Callable[[BinaryIO], None] | None,
+) -> tuple[tuple[str, int] | None, str]:
+    allowed_origin = _download_token_origin(token, origin)
+    for value in download_origins:
+        download_origin(value)
+    digest = require_digest(expected_sha256) if expected_sha256 else ""
+    if replace and not digest:
+        raise ValueError("Replacing a cached archive requires a trusted digest")
+    if on_verified_stream is not None and not digest:
+        raise ValueError("Verified stream callback requires a trusted digest")
+    parsed = _split_url(location)
+    if parsed.scheme:
+        _https_url(location)
+    if parsed.scheme and offline:
+        raise ValueError("Installer network access is disabled by offline-install")
+    return allowed_origin, digest
+
+
+def _invoke_verified_callback(
+    staged: Path,
+    parent: int,
+    output_fd: int,
+    expected_sha256: str,
+    memory_buf: _SealableBytesIO | None,
+    on_verified_stream: Callable[[BinaryIO], None],
+) -> None:
+    if memory_buf is not None:
+        memory_buf.seal()
+        on_verified_stream(memory_buf)
+        return
+    ro_fd = os.open(
+        staged,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        dir_fd=parent,
+    )
+    try:
+        if not os.path.samestat(os.fstat(ro_fd), os.fstat(output_fd)):
+            raise ValueError("Download staging file changed before extraction")
+        with (
+            os.fdopen(ro_fd, "rb", closefd=False) as ro_stream,
+            snapshot_verified_fileobj(ro_stream, expected_sha256) as verified_stream,
+        ):
+            on_verified_stream(cast(BinaryIO, _ReadOnlyStream(verified_stream)))
+    finally:
+        os.close(ro_fd)
 
 
 def download_archive(
@@ -316,20 +472,19 @@ def download_archive(
     expected_sha256: str = "",
     replace: bool = False,
     dir_fd: int | None = None,
+    on_verified_stream: Callable[[BinaryIO], None] | None = None,
 ) -> None:
     """Copy a local archive or fetch HTTPS with origin-scoped authentication."""
-    allowed_origin = _download_token_origin(token, origin)
-    for value in download_origins:
-        download_origin(value)
-    if expected_sha256:
-        expected_sha256 = require_digest(expected_sha256)
-    if replace and not expected_sha256:
-        raise ValueError("Replacing a cached archive requires a trusted digest")
-    parsed = _split_url(location)
-    if parsed.scheme:
-        _https_url(location)
-    if parsed.scheme and offline:
-        raise ValueError("Installer network access is disabled by offline-install")
+    allowed_origin, expected_sha256 = _validate_download_options(
+        location,
+        token,
+        origin,
+        offline,
+        download_origins,
+        expected_sha256,
+        replace,
+        on_verified_stream,
+    )
     with (
         open_directory(destination.parent, create=True)
         if dir_fd is None
@@ -337,30 +492,47 @@ def download_archive(
     ) as parent:
         _check_download_destination(destination, parent, replace)
         staged = Path(".insomnia-download-" + secrets.token_hex(12))
-        descriptor = os.open(
-            staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent
-        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(staged, flags, 0o600, dir_fd=parent)
+        tee: _TeeMemoryWriter | None = None
         try:
             with os.fdopen(descriptor, "wb") as output:
                 os.fchmod(output.fileno(), 0o600)
+                digest = hashlib.sha256() if expected_sha256 else None
+                writer: _ByteWriter = output
+                if on_verified_stream is not None:
+                    tee = _TeeMemoryWriter(output, SNAPSHOT_MEMORY_LIMIT)
+                    writer = tee
                 _copy_archive_source(
                     location,
-                    output,
+                    writer,
                     token=token,
                     allowed_origin=allowed_origin,
                     max_bytes=max_bytes,
                     download_origins=download_origins,
+                    digest=digest,
                 )
+                if digest is not None and digest.hexdigest() != expected_sha256:
+                    raise ValueError("Inso archive failed SHA-256 verification")
                 output.flush()
-                os.fsync(output.fileno())
-            _publish_download(
-                staged,
-                destination,
-                parent,
-                expected_sha256=expected_sha256,
-                replace=replace,
-            )
+                if on_verified_stream is not None and tee is not None:
+                    _invoke_verified_callback(
+                        staged,
+                        parent,
+                        output.fileno(),
+                        expected_sha256,
+                        tee.buffer,
+                        on_verified_stream,
+                    )
+            if (
+                expected_sha256
+                and sha256_file(staged, dir_fd=parent) != expected_sha256
+            ):
+                raise ValueError("Inso archive failed SHA-256 verification")
+            _publish_download(staged, destination, parent, replace=replace)
         finally:
+            if tee is not None:
+                tee.close_buffer()
             try:
                 os.unlink(staged, dir_fd=parent)
             except FileNotFoundError:
