@@ -24,6 +24,8 @@ from .parser import TapParser
 from .privacy import Redactor
 
 _MAX_CAPTURE_BYTES = 32 * 1024 * 1024
+_MIN_CAPABILITY_PROBE_TIMEOUT = 1
+_MAX_CAPABILITY_PROBE_TIMEOUT = 3600
 _RUNTIME_ENVIRONMENT = frozenset(
     {
         "PATH",
@@ -210,13 +212,14 @@ class InsoRunner:
         redactor: Redactor | None = None,
         capability_probe_timeout: int = 15,
     ):
-        if (
-            type(capability_probe_timeout) is not int
-            or capability_probe_timeout <= 0
-            or capability_probe_timeout > 3600
+        if type(capability_probe_timeout) is not int or not (
+            _MIN_CAPABILITY_PROBE_TIMEOUT
+            <= capability_probe_timeout
+            <= _MAX_CAPABILITY_PROBE_TIMEOUT
         ):
             raise InsoConfigurationError(
-                "Inso capability probe timeout must be a positive integer."
+                "Inso capability probe timeout must be an integer between "
+                f"{_MIN_CAPABILITY_PROBE_TIMEOUT} and {_MAX_CAPABILITY_PROBE_TIMEOUT}."
             )
         self._verified_version = verified_version
         self._redactor = redactor or Redactor()
