@@ -26,8 +26,9 @@ _REPORT_OPTION_NAMES = (
     "progress",
     "annotations",
 )
+_CMD_RUN_COLLECTION = "run-collection"
 _VALUE_FLAGS_BY_COMMAND = {
-    "run-collection": value_option_flags(COLLECTION_OPTIONS),
+    _CMD_RUN_COLLECTION: value_option_flags(COLLECTION_OPTIONS),
     "run-test": value_option_flags(TEST_OPTIONS),
 }
 _IGNORED_ARG_RE = re.compile(r"\A(argument [^:]+: )ignored explicit argument.*\Z", re.S)
@@ -75,19 +76,19 @@ def _normalize_dash_values(argv: Sequence[str]) -> list[str]:
     normalized: list[str] = [tokens[0]]
     index = 1
     while index < len(tokens):
-        token = tokens[index]
-        if token == "--":
+        arg = tokens[index]
+        if arg == "--":
             normalized.extend(tokens[index:])
             break
         if (
-            token in value_flags
+            arg in value_flags
             and index + 1 < len(tokens)
             and tokens[index + 1].startswith("-")
         ):
-            normalized.append(f"{token}={tokens[index + 1]}")
+            normalized.append(f"{arg}={tokens[index + 1]}")
             index += 2
             continue
-        normalized.append(token)
+        normalized.append(arg)
         index += 1
     return normalized
 
@@ -138,7 +139,7 @@ def _build_parser() -> _SafeArgumentParser:
         parser_class=_SafeArgumentParser,
     )
     collection_parser = subparsers.add_parser(
-        "run-collection",
+        _CMD_RUN_COLLECTION,
         help="Run Insomnia collections and generate a markdown report.",
         description="Run Insomnia collections and generate a markdown report.",
     )
@@ -164,7 +165,7 @@ def _execute_command(parsed: argparse.Namespace) -> int:
     reporting = ReportOptions(
         **{name: arguments.pop(name) for name in _REPORT_OPTION_NAMES}
     )
-    if command == "run-collection":
+    if command == _CMD_RUN_COLLECTION:
         for pair in arguments.get("env_var") or []:
             if "=" not in pair:
                 raise InsoConfigurationError(

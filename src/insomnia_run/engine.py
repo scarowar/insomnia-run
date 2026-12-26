@@ -151,7 +151,7 @@ def _execution_progress(enabled: bool, *, err: bool) -> Iterator[None]:
                 err=err,
             )
 
-    _echo("Starting Inso execution.", err=err)
+    _safe_echo("Starting Inso execution.", err=err)
     worker = threading.Thread(target=heartbeat, name="insomnia-progress", daemon=True)
     worker.start()
     try:
