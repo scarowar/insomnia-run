@@ -326,7 +326,7 @@ def _make_literal_str_validator(allowed: frozenset[str]) -> _FieldValidator:
 def _schema_version_validator(
     value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
 ) -> int:
-    if isinstance(value, int) and not isinstance(value, bool) and value == 1:
+    if _to_strict_int(value) == 1:
         return 1
     errors.append(_make_error(loc, "Input should be 1", "literal_error"))
     return 0
@@ -560,9 +560,11 @@ class DataModel:
         try:
             parsed = json.loads(payload)
         except (TypeError, ValueError, RecursionError):
+            parsed = _MISSING
+        if parsed is _MISSING:
             raise ValidationError(
                 [_make_error((), "Invalid JSON payload", "json_invalid")]
-            ) from None
+            )
         try:
             return cls.model_validate(parsed)
         except RecursionError as exc:

@@ -387,8 +387,10 @@ def test_validator_edge_cases_and_cyclic_dict():
 
 def test_integral_finite_floats_are_accepted_for_report_integers():
     report = InsoRunReport.model_validate_json(
-        '{"plan_end": 0.0, "tap_version": 13.0, "executions": [{"id": 1.0, "name": "req", "iteration": 2.0, "status_code": 200.0}], "results": [{"id": 1.0, "status": "PASS", "description": "ok", "execution_id": 1.0}]}'
+        '{"schema_version": 1.0, "plan_end": 0.0, "tap_version": 13.0, "executions": [{"id": 1.0, "name": "req", "iteration": 2.0, "status_code": 200.0}], "results": [{"id": 1.0, "status": "PASS", "description": "ok", "execution_id": 1.0}]}'
     )
+    assert report.schema_version == 1
+    assert type(report.schema_version) is int
     assert report.plan_end == 0
     assert type(report.plan_end) is int
     assert report.tap_version == 13
@@ -400,9 +402,13 @@ def test_integral_finite_floats_are_accepted_for_report_integers():
     for bad in (1.5, float("nan"), float("inf"), float("-inf"), True, False):
         with pytest.raises(ValidationError):
             InsoRunReport.model_validate({"plan_end": bad})
+    for bad_version in (True, False, 1.5, 2.0, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            InsoRunReport.model_validate({"plan_end": 0, "schema_version": bad_version})
     with pytest.raises(ValidationError):
         RequestExecution.model_validate({"id": 1, "name": "req", "iteration": -1.0})
     with pytest.raises(ValidationError) as exc_info:
         InsoRunReport.model_validate_json('{"secret": "TOP_SECRET_JSON"')
     assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
     assert "TOP_SECRET_JSON" not in repr(exc_info.value)
