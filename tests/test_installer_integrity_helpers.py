@@ -973,3 +973,17 @@ def test_bundle_builder_and_installer_share_verified_manifest(
     )
     assert verified.application.read_bytes() == b"application"
     assert "dependency==1.0 --hash=sha256:" in verified.requirements.read_text()
+
+
+def test_download_dependency_wheels_skips_comment_lines(tmp_path, monkeypatch):
+    import runtime_bundle
+
+    def fail_download(*args, **kwargs):
+        raise AssertionError("download_archive must not run for comment lines")
+
+    monkeypatch.setattr("install_runtime.download_archive", fail_download)
+    runtime_bundle._download_dependency_wheels(
+        "# generated header\n   # indented comment\n\n",
+        {"package": []},
+        tmp_path,
+    )

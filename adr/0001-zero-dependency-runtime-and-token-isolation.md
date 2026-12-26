@@ -1,0 +1,5 @@
+# Zero-Dependency Runtime and Token Isolation
+
+`insomnia-run` ships with zero third-party runtime dependencies (`dependencies = []` and no optional dependency groups in `pyproject.toml`). All data modeling, validation, CLI parsing, HTTP transport, archive verification, and report generation use the Python standard library across Python 3.10 through 3.15, which shrinks cold startup time, reduces the supply-chain attack surface, and keeps offline runtime bundles minimal. Development, test, and release tooling stay isolated in `[dependency-groups]`, and `tests/test_dependency_constraints.py` enforces that runtime dependencies and non-dev exports stay empty.
+
+The composite GitHub Action runs `Post PR Comment` as a separate step after `Run Insomnia` and report artifact upload rather than publishing comments inside the execution step. Keeping `github-token` out of `Run Insomnia` ensures collection scripts executed by `inso` cannot read action-managed tokens from process environment variables or `/proc/$PPID/environ`, and `tests/test_action_contract.py` enforces this boundary. Caller workflows should likewise avoid exporting tokens at workflow or job level `env:`.

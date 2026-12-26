@@ -832,7 +832,7 @@ def _download_dependency_wheels(selection: str, lock: dict, wheels: Path) -> Non
 
     supported = {tag: rank for rank, tag in enumerate(sys_tags())}
     for line in selection.splitlines():
-        if not line.strip():
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
         requirement = Requirement(line)
         if requirement.marker and not requirement.marker.evaluate():
