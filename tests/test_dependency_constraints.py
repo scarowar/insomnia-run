@@ -97,7 +97,14 @@ def test_runtime_dependencies_remain_empty():
     )
     assert locked_root.get("dependencies", []) == []
 
-    uv = os.environ.get("INSOMNIA_RUN_UV_BINARY") or shutil.which("uv")
+    configured_uv = os.environ.get("INSOMNIA_RUN_UV_BINARY")
+    if configured_uv is not None:
+        uv_path = Path(configured_uv)
+        if not uv_path.is_file() or not os.access(uv_path, os.X_OK):
+            pytest.fail(f"INSOMNIA_RUN_UV_BINARY is not executable: {configured_uv}")
+        uv = str(uv_path.resolve())
+    else:
+        uv = shutil.which("uv")
     if not uv:
         pytest.skip("Runtime export verification requires uv")
     exported = subprocess.run(

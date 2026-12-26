@@ -978,11 +978,7 @@ def test_bundle_builder_and_installer_share_verified_manifest(
 def test_download_dependency_wheels_skips_comment_lines(tmp_path, monkeypatch):
     import runtime_bundle
 
-    called = False
-
     def fail_download(*args, **kwargs):
-        nonlocal called
-        called = True
         raise AssertionError("download_archive must not run for comment lines")
 
     monkeypatch.setattr("install_runtime.download_archive", fail_download)
@@ -991,4 +987,3 @@ def test_download_dependency_wheels_skips_comment_lines(tmp_path, monkeypatch):
         {"package": []},
         tmp_path,
     )
-    assert called is False
