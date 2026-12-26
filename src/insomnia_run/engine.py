@@ -116,13 +116,24 @@ def report_redactor(
     *,
     env_vars: list[str] | Mapping[str, str] | None = None,
     proxies: tuple[Optional[str], ...] = (),
+    environ: Mapping[str, str] | None = None,
 ) -> Redactor:
+    environment = os.environ if environ is None else environ
     secrets = list(values or [])
     proxies += tuple(
-        os.environ.get(name) for name in PROXY_ENV_VARS if not name.startswith("INPUT_")
+        environment.get(name)
+        for name in PROXY_ENV_VARS
+        if not name.startswith("INPUT_")
     )
     secrets.extend(proxy_credentials(proxies))
     return Redactor(values=secrets, env_vars=env_vars)
+
+
+def _safe_echo(message: str, *, err: bool) -> None:
+    try:
+        _echo(message, err=err)
+    except OSError:
+        pass
 
 
 @contextmanager
@@ -135,7 +146,7 @@ def _execution_progress(enabled: bool, *, err: bool) -> Iterator[None]:
 
     def heartbeat() -> None:
         while not stopped.wait(_PROGRESS_INTERVAL_SECONDS):
-            _echo(
+            _safe_echo(
                 f"Inso is running ({int(time.monotonic() - started)}s elapsed).",
                 err=err,
             )
@@ -148,7 +159,7 @@ def _execution_progress(enabled: bool, *, err: bool) -> Iterator[None]:
     finally:
         stopped.set()
         worker.join()
-        _echo(
+        _safe_echo(
             f"Inso execution finished ({int(time.monotonic() - started)}s elapsed).",
             err=err,
         )
@@ -326,6 +337,7 @@ def execute_run(
         if isinstance(options, InsoCollectionOptions)
         else None,
         proxies=(options.http_proxy, options.https_proxy),
+        environ=environ,
     )
     runner = InsoRunner(verified_version=verified_version, redactor=redactor)
     try:

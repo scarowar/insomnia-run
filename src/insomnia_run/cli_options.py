@@ -10,17 +10,17 @@ _ASCII_INT_RE = re.compile(r"\A[+-]?\d+\Z", re.ASCII)
 
 
 def _min_int(minimum: int) -> Callable[[str], int]:
+    err_msg = f"must be an integer >= {minimum}"
+
     def _parse(value: str) -> int:
         if _ASCII_INT_RE.fullmatch(value) is None:
-            raise argparse.ArgumentTypeError(f"must be an integer >= {minimum}")
+            raise argparse.ArgumentTypeError(err_msg)
         try:
             parsed = int(value)
         except ValueError:
-            raise argparse.ArgumentTypeError(
-                f"must be an integer >= {minimum}"
-            ) from None
+            raise argparse.ArgumentTypeError(err_msg) from None
         if parsed < minimum:
-            raise argparse.ArgumentTypeError(f"must be an integer >= {minimum}")
+            raise argparse.ArgumentTypeError(err_msg)
         return parsed
 
     return _parse
@@ -187,6 +187,15 @@ TEST_HELP_OVERRIDES: dict[str, str] = {
     "identifier": "Test suite or API spec ID",
     "data_folders": "Folders Insomnia can access",
 }
+
+
+def value_option_flags(option_names: tuple[str, ...]) -> frozenset[str]:
+    result: set[str] = set()
+    for name in option_names:
+        opt = _OPTIONS[name]
+        if not isinstance(opt.default, bool):
+            result.update(opt.flags.split())
+    return frozenset(result)
 
 
 def add_run_options(

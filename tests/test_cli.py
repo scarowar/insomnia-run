@@ -337,9 +337,13 @@ def test_sanitize_argparse_error_handles_all_four_templates():
     secret = "SECRET_TEMPLATE_CANARY"
     samples = [
         f"unrecognized arguments: --flag={secret}\nextra",
+        f"ambiguous option: --{secret}",
+        f"unexpected option string: --{secret}",
         f"argument --num: invalid int value: '{secret}'",
         f"argument command: invalid choice: '{secret}' (choose from 'run-collection', 'run-test')",
+        f"argument command: invalid choice: '{secret}'",
         f"argument --bail: ignored explicit argument '{secret}'",
+        f"argument command: unknown parser '{secret}'",
     ]
     for sample in samples:
         sanitized = _sanitize_argparse_error(sample)
@@ -360,3 +364,149 @@ def test_cli_modules_do_not_import_removed_frameworks():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["run-collection", "-w", "d", "--bail=invalid choice: a (choose from SECRET)"],
+        ["--version=invalid choice: a (choose from SECRET)"],
+        ["-v=invalid choice: (choose from SECRET"],
+        ["run-collection", "-w", "d", "--verbose=invalid choice: (choose from SECRET"],
+        ["run-collection", "-w", "d", "-k=invalid choice: (choose from SECRET"],
+        ["run-collection", "-w", "d", "--delay-request", "9" * 5000],
+    ],
+)
+def test_boolean_flag_and_oversized_int_errors_never_leak_secrets(args):
+    result = invoke_cli(args)
+    assert result.exit_code == 2
+    assert "SECRET" not in result.stdout
+    assert "SECRET" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--version", "run-collection"],
+        ["--version", "--help"],
+        ["--version", "SECRET_EXTRA"],
+        ["-v", "run-test"],
+    ],
+)
+def test_version_flag_is_eager(args):
+    result = invoke_cli(args)
+    assert result.exit_code == 0
+    assert result.stdout.startswith("insomnia-run ")
+    assert "SECRET_EXTRA" not in result.stdout + result.stderr
+
+
+def test_dash_prefixed_space_separated_values_and_valid_ints_are_accepted():
+    with patch(
+        "insomnia_run.engine.InsoRunner.run_collection",
+        return_value=InsoRunReport(plan_end=0),
+    ) as run_col:
+        result = invoke_cli(
+            [
+                "run-collection",
+                "-w",
+                "-SECRET_DIR",
+                "--env-var",
+                "-SECRET=1",
+                "--redact-value",
+                "-SECRET",
+                "--redact-value",
+                "-b",
+                "--item",
+                "-x",
+                "--request-name-pattern",
+                "-foo",
+                "--delay-request",
+                "0",
+                "--iteration-count",
+                "2",
+                "--execution-timeout",
+                "60",
+            ]
+        )
+    assert result.exit_code == 0, result.output
+    opts = run_col.call_args.args[0]
+    assert opts.working_dir == "-SECRET_DIR"
+    assert opts.env_var == ["-SECRET=1"]
+    assert opts.item == ["-x"]
+    assert opts.request_name_pattern == "-foo"
+    assert opts.delay_request == 0
+    assert opts.iteration_count == 2
+    assert opts.execution_timeout == 60
+
+    with patch(
+        "insomnia_run.engine.InsoRunner.run_test",
+        return_value=InsoRunReport(plan_end=0),
+    ) as run_tst:
+        res_t = invoke_cli(["run-test", "-w", "a", "--test-name-pattern", "-foo"])
+    assert res_t.exit_code == 0, res_t.output
+    assert run_tst.call_args.args[0].test_name_pattern == "-foo"
+
+
+def test_execute_run_uses_passed_environ_for_proxy_redaction_and_safe_progress():
+    from insomnia_run.engine import ReportOptions, execute_run
+    from insomnia_run.models import InsoCollectionOptions
+
+    secret_pw = "p@ssword_from_env"
+    report = InsoRunReport(plan_end=0, raw_output=f"note {secret_pw}", source="tap")
+    opts = InsoCollectionOptions(working_dir="fixture")
+    rep = ReportOptions(include_raw_output=True)
+    env = {"HTTP_PROXY": "http://user:p%40ssword_from_env@proxy:8080"}
+    with patch("insomnia_run.engine.InsoRunner.run_collection", return_value=report):
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            outcome = execute_run(opts, rep, environ=env)
+    assert outcome.exit_code == 0
+    assert secret_pw not in buf.getvalue()
+
+
+def test_run_cli_system_exit_and_empty_args():
+    assert invoke_cli([]).exit_code == 0
+    with patch(
+        "insomnia_run.main._SafeArgumentParser.parse_args",
+        side_effect=SystemExit(None),
+    ):
+        assert invoke_cli([]).exit_code == 0
+    with patch(
+        "insomnia_run.main._SafeArgumentParser.parse_args",
+        side_effect=SystemExit("boom"),
+    ):
+        res = invoke_cli([])
+    assert res.exit_code == 1
+    assert "boom" in res.stderr
+
+
+def test_execution_progress_handles_broken_pipe_in_finally():
+    from insomnia_run.engine import execute_report
+
+    def boom_echo(message, **kwargs):
+        if "finished" in message:
+            raise BrokenPipeError("closed")
+
+    with patch("insomnia_run.engine._echo", side_effect=boom_echo):
+        with pytest.raises(RuntimeError, match="original"):
+            execute_report(
+                lambda: (_ for _ in ()).throw(RuntimeError("original")),
+                progress=True,
+                json_stderr=True,
+            )
+
+
+def test_action_runtime_run_reports_handles_configuration_error(tmp_path):
+    from insomnia_run.action_runtime import _run_reports
+    from insomnia_run.models import InsoTestOptions
+
+    outcome = _run_reports(
+        {"GITHUB_ACTIONS": "false"},
+        tmp_path,
+        InsoTestOptions(working_dir="fixture", verbose=True),
+    )
+    assert outcome.exit_code == 2
+    assert outcome.markdown_reusable is False

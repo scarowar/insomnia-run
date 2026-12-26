@@ -2,6 +2,7 @@
 
 import argparse
 from collections.abc import Sequence
+import re
 import sys
 from typing import Any, NoReturn
 
@@ -10,6 +11,7 @@ from .cli_options import (
     TEST_HELP_OVERRIDES,
     TEST_OPTIONS,
     add_run_options,
+    value_option_flags,
 )
 
 _REPORT_OPTION_NAMES = (
@@ -24,6 +26,13 @@ _REPORT_OPTION_NAMES = (
     "progress",
     "annotations",
 )
+_VALUE_FLAGS_BY_COMMAND = {
+    "run-collection": value_option_flags(COLLECTION_OPTIONS),
+    "run-test": value_option_flags(TEST_OPTIONS),
+}
+_IGNORED_ARG_RE = re.compile(r"\A(argument [^:]+: )ignored explicit argument.*\Z", re.S)
+_INVALID_VAL_RE = re.compile(r"\A(argument [^:]+: )invalid [^:]+ value:.*\Z", re.S)
+_INVALID_CHOICE_RE = re.compile(r"\A(argument [^:]+: )invalid choice:(.*)\Z", re.S)
 
 
 def _get_version() -> str:
@@ -38,19 +47,66 @@ def _get_version() -> str:
 def _sanitize_argparse_error(message: str) -> str:
     if message.startswith("unrecognized arguments:"):
         return "unrecognized arguments."
-    if "invalid choice:" in message:
-        prefix, _, remainder = message.partition("invalid choice:")
+    if message.startswith("ambiguous option:"):
+        return "ambiguous option."
+    if message.startswith("unexpected option string:"):
+        return "unexpected option string."
+    if match := _IGNORED_ARG_RE.match(message):
+        return f"{match.group(1)}ignored explicit argument."
+    if match := _INVALID_VAL_RE.match(message):
+        return f"{match.group(1)}invalid value."
+    if match := _INVALID_CHOICE_RE.match(message):
+        remainder = match.group(2)
         if " (choose from " in remainder:
             _, allowed = remainder.rsplit(" (choose from ", 1)
-            return f"{prefix}invalid choice (choose from {allowed}"
-        return f"{prefix}invalid choice."
-    if "ignored explicit argument" in message:
-        prefix, _, _ = message.partition("ignored explicit argument")
-        return f"{prefix}ignored explicit argument."
-    if " value: " in message and "invalid " in message:
-        head, _, _ = message.partition("invalid ")
-        return f"{head}invalid value."
+            return f"{match.group(1)}invalid choice (choose from {allowed}"
+        return f"{match.group(1)}invalid choice."
+    if "unknown parser " in message:
+        prefix, _, _ = message.partition("unknown parser ")
+        return f"{prefix}unknown command."
     return message
+
+
+def _normalize_dash_values(argv: Sequence[str]) -> list[str]:
+    tokens = list(argv)
+    if not tokens or tokens[0] not in _VALUE_FLAGS_BY_COMMAND:
+        return tokens
+    value_flags = _VALUE_FLAGS_BY_COMMAND[tokens[0]]
+    normalized: list[str] = [tokens[0]]
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            normalized.extend(tokens[index:])
+            break
+        if (
+            token in value_flags
+            and index + 1 < len(tokens)
+            and tokens[index + 1].startswith("-")
+        ):
+            normalized.append(f"{token}={tokens[index + 1]}")
+            index += 2
+            continue
+        normalized.append(token)
+        index += 1
+    return normalized
+
+
+class _VersionAction(argparse.Action):
+    def __init__(self, option_strings: Sequence[str], dest: str, **kwargs: Any) -> None:
+        super().__init__(option_strings=option_strings, dest=dest, nargs=0, **kwargs)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        _ = (namespace, values, option_string)
+        sys.stdout.write(f"insomnia-run {_get_version()}\n")
+        sys.stdout.flush()
+        parser.exit(0)
 
 
 class _SafeArgumentParser(argparse.ArgumentParser):
@@ -74,8 +130,7 @@ def _build_parser() -> _SafeArgumentParser:
     parser.add_argument(
         "--version",
         "-v",
-        action="store_true",
-        default=False,
+        action=_VersionAction,
         help="Show the insomnia-run version and exit.",
     )
     subparsers = parser.add_subparsers(
@@ -133,15 +188,18 @@ def _execute_command(parsed: argparse.Namespace) -> int:
 
 
 def run_cli(argv: Sequence[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else argv
     parser = _build_parser()
     try:
-        parsed = parser.parse_args(argv)
+        parsed = parser.parse_args(_normalize_dash_values(raw_argv))
     except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else 1
-    if parsed.version:
-        sys.stdout.write(f"insomnia-run {_get_version()}\n")
-        sys.stdout.flush()
-        return 0
+        if exc.code is None:
+            return 0
+        if type(exc.code) is int:
+            return exc.code
+        sys.stderr.write(f"{exc.code}\n")
+        sys.stderr.flush()
+        return 1
     if not parsed.command:
         return 0
     from .runner import InsoConfigurationError
