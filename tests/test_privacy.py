@@ -1,14 +1,14 @@
 import base64
 import json
+from dataclasses import dataclass, field
 from enum import Enum
 from urllib.parse import quote, quote_plus, unquote, urlsplit
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from pydantic import BaseModel, Field
 
-from insomnia_run.models import InsoResult, InsoRunReport, InsoStatus
+from insomnia_run.models import DataModel, InsoResult, InsoRunReport, InsoStatus
 from insomnia_run.privacy import (
     Redactor,
     escape_workflow_command,
@@ -109,8 +109,9 @@ def test_recursion_covers_nested_public_fields_and_preserves_schema_keys():
     class Status(str, Enum):
         OK = "ok"
 
-    class Report(BaseModel):
-        details: list[dict] = Field(default_factory=list)
+    @dataclass(kw_only=True)
+    class Report(DataModel):
+        details: list[dict] = field(default_factory=list)
         status: Status = Status.OK
 
     report = Report(details=[{"private": ["private", None, 3, ("private",)]}])
@@ -121,7 +122,8 @@ def test_recursion_covers_nested_public_fields_and_preserves_schema_keys():
 
 
 def test_header_dictionary_credentials_are_redacted_without_known_values():
-    class Report(BaseModel):
+    @dataclass(kw_only=True)
+    class Report(DataModel):
         headers: dict[str, str]
 
     report = Report(headers={"Authorization": "private", "X-Request-ID": "request"})
@@ -132,7 +134,8 @@ def test_header_dictionary_credentials_are_redacted_without_known_values():
 def test_literal_schema_discriminators_are_not_corrupted_by_known_values():
     from typing import Literal
 
-    class Report(BaseModel):
+    @dataclass(kw_only=True)
+    class Report(DataModel):
         source: Literal["native", "tap"] = "native"
         message: str
 

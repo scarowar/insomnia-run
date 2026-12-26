@@ -1,16 +1,16 @@
 """Regression coverage for report completeness, credential handling, and outcomes."""
 
+from dataclasses import dataclass
 import json
 import sys
 from urllib.parse import urlencode
 from xml.etree import ElementTree
 
 from markdown_it import MarkdownIt
-from pydantic import BaseModel
 import pytest
 
 from insomnia_run.action_runtime import run_action
-from insomnia_run.models import InsoResult, InsoRunReport, RequestExecution
+from insomnia_run.models import DataModel, InsoResult, InsoRunReport, RequestExecution
 from insomnia_run.parser import TapParser
 from insomnia_run.privacy import Redactor
 from insomnia_run.publication import failure_annotations
@@ -26,7 +26,8 @@ def test_literal_and_decoded_override_values_are_both_private(value):
 
 
 def test_dynamic_dictionary_keys_are_private_without_losing_collisions():
-    class Payload(BaseModel):
+    @dataclass(kw_only=True)
+    class Payload(DataModel):
         data: dict[str, str]
 
     payload = Payload(

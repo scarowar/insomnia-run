@@ -6,13 +6,32 @@ import json
 import re
 from bisect import bisect_right
 from collections.abc import Iterable, Mapping
+from copy import deepcopy
+from dataclasses import fields, is_dataclass
 from enum import Enum
-from typing import Literal, TypeVar, get_origin
+from functools import cache
+from typing import Any, Literal, TypeVar, get_origin, get_type_hints
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
 
-from pydantic import BaseModel
+_Model = TypeVar("_Model")
 
-_Model = TypeVar("_Model", bound=BaseModel)
+
+@cache
+def _literal_fields(cls: type) -> frozenset[str]:
+    model_fields = fields(cls)
+    hints: dict[str, Any] = {}
+    if any(isinstance(item.type, str) for item in model_fields):
+        try:
+            hints = get_type_hints(cls)
+        except (NameError, TypeError, AttributeError):
+            hints = {}
+    return frozenset(
+        item.name
+        for item in model_fields
+        if get_origin(hints.get(item.name, item.type)) is Literal
+    )
+
+
 _REDACTED = "[REDACTED]"
 _CREDENTIAL_NAME = (
     r"(?:authorization|proxy-authorization|cookie|set-cookie|"
@@ -177,21 +196,24 @@ class Redactor:
         return spans
 
     def redact_report(self, report: _Model) -> _Model:
-        copy = report.model_copy(deep=True)
-        self._redact_model(copy)
-        return copy
+        redacted = deepcopy(report)
+        self._redact_model(redacted)
+        return redacted
 
-    def _redact_model(self, model: BaseModel) -> None:
-        for name, field in type(model).model_fields.items():
-            if get_origin(field.annotation) is not Literal:
-                setattr(model, name, self._redact_value(getattr(model, name)))
+    def _redact_model(self, model: object) -> None:
+        if not is_dataclass(model) or isinstance(model, type):
+            return
+        literals = _literal_fields(type(model))
+        for item in fields(model):
+            if item.name not in literals:
+                setattr(model, item.name, self._redact_value(getattr(model, item.name)))
 
     def _redact_value(self, value: object) -> object:
         if isinstance(value, Enum):
             return value
         if isinstance(value, str):
             return self.redact(value)
-        if isinstance(value, BaseModel):
+        if is_dataclass(value) and not isinstance(value, type):
             self._redact_model(value)
         elif isinstance(value, dict):
             return self._redact_mapping(value)

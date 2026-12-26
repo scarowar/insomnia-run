@@ -787,6 +787,7 @@ dev = [
     { name = "filelock", marker = "python_full_version >= '3.11'" },
     { name = "hypothesis", version = "6.168.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "hypothesis", version = "6.169.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "markdown-it-py" },
     { name = "mypy" },
     { name = "pip-audit", marker = "python_full_version >= '3.11'" },
     { name = "pre-commit", marker = "python_full_version >= '3.11'" },
@@ -807,6 +808,7 @@ release = [
 test = [
     { name = "hypothesis", version = "6.168.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "hypothesis", version = "6.169.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "markdown-it-py" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pytest-xdist" },
@@ -827,6 +829,7 @@ dev = [
     { name = "cyclonedx-bom", specifier = ">=7.3.0" },
     { name = "filelock", marker = "python_full_version >= '3.11'", specifier = ">=4.3.0" },
     { name = "hypothesis", specifier = ">=6.142.0" },
+    { name = "markdown-it-py", specifier = ">=4.0.0" },
     { name = "mypy", specifier = ">=2.1.0" },
     { name = "pip-audit", marker = "python_full_version >= '3.11'", specifier = ">=2.10.0" },
     { name = "pre-commit", marker = "python_full_version >= '3.11'", specifier = ">=4.5.0" },
@@ -844,6 +847,7 @@ dev = [
 release = [{ name = "python-semantic-release", specifier = "==10.7.0" }]
 test = [
     { name = "hypothesis", specifier = ">=6.142.0" },
+    { name = "markdown-it-py", specifier = ">=4.0.0" },
     { name = "pytest", specifier = ">=9.0.3" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
