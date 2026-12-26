@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -83,3 +84,44 @@ def test_ci_lockfile_gate_rejects_changed_metadata_without_rewriting(tmp_path):
     changed = check()
     assert changed.returncode != 0
     assert (tmp_path / "uv.lock").read_bytes() == original_lock
+
+
+def test_runtime_dependencies_remain_empty():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert project["project"].get("dependencies", []) == []
+    assert "optional-dependencies" not in project["project"]
+
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    locked_root = next(
+        item for item in lock["package"] if item["name"] == "insomnia-run"
+    )
+    assert locked_root.get("dependencies", []) == []
+
+    uv = os.environ.get("INSOMNIA_RUN_UV_BINARY") or shutil.which("uv")
+    if not uv:
+        pytest.skip("Runtime export verification requires uv")
+    exported = subprocess.run(
+        [
+            uv,
+            "export",
+            "--frozen",
+            "--no-dev",
+            "--no-emit-project",
+            "--no-header",
+            "--no-hashes",
+            "--no-annotate",
+            "--offline",
+        ],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert exported.returncode == 0, exported.stderr
+    entries = [
+        line.strip()
+        for line in exported.stdout.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert entries == []

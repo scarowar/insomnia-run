@@ -7,12 +7,7 @@ authors = [
     { name = "scarowar", email = "skanthavar@live.com" }
 ]
 requires-python = ">=3.10"
-dependencies = [
-    "click>=8.4.2",
-    "pydantic>=2.14.1",
-    "rich>=14.2.0",
-    "typer>=0.21.0",
-]
+dependencies = []
 
 [project.scripts]
 insomnia-run = "insomnia_run.main:main"
