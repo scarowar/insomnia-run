@@ -27,6 +27,7 @@ def run_step(step, tmp_path, **overrides):
         "GITHUB_OUTPUT": str(tmp_path / "output"),
         "HOME": str(tmp_path),
         "RUNTIME_BUNDLE": "",
+        "RUNTIME_BUNDLE_SHA256": "",
     }
     env.update(overrides)
     return subprocess.run(
@@ -91,11 +92,12 @@ def test_bundle_bootstrap_selects_compatible_python(tmp_path, bundle, expected):
         OFFLINE_INSTALL="false",
         PYTHON_VERSION="system",
         RUNTIME_BUNDLE=bundle,
+        RUNTIME_BUNDLE_SHA256="a" * 64 if bundle else "",
     )
     assert result.returncode == 0, result.stderr
-    assert (
-        f"python-version={expected}" in (tmp_path / "output").read_text().splitlines()
-    )
+    lines = (tmp_path / "output").read_text().splitlines()
+    assert f"python-version={expected}" in lines
+    assert f"needs-venv={'true' if bundle else 'false'}" in lines
     assert (
         step_by_name(load_action(), "Verify Python Requirements")["env"][
             "PYTHON_VERSION"
@@ -131,7 +133,7 @@ def test_uv_bootstrap_uses_exact_preinstalled_version_or_fails_offline(
         tmp_path,
         PATH=f"{tmp_path}:{os.environ['PATH']}",
         OFFLINE_INSTALL=offline,
-        PYTHON_VERSION="system",
+        PYTHON_VERSION="3.14.8",
         RUNNER_OS="Linux",
         RUNNER_ARCH="X64",
     )
@@ -143,8 +145,102 @@ def test_uv_bootstrap_uses_exact_preinstalled_version_or_fails_offline(
         assert result.returncode == 0, result.stderr
         assert (tmp_path / "output").read_text().splitlines() == [
             f"needs-setup={str(not matching).lower()}",
-            "python-version=system",
+            "needs-venv=true",
+            "python-version=3.14.8",
         ]
+
+
+def test_default_system_path_skips_uv_probe_and_venv(tmp_path):
+    action = load_action()
+    step = step_by_name(action, "Check uv")
+    install = step_by_name(action, "Install insomnia-run")
+    assert install.get("if") == "steps.check-uv.outputs.needs-venv == 'true'"
+
+    no_uv_dir = tmp_path / "no-uv"
+    no_uv_dir.mkdir()
+    uv_called = tmp_path / "uv_called"
+    executable(no_uv_dir, "uv", f'touch "{uv_called}"\nexit 99\n')
+    result = run_step(
+        step,
+        tmp_path,
+        PATH=f"{no_uv_dir}:{os.environ['PATH']}",
+        OFFLINE_INSTALL="true",
+        PYTHON_VERSION="system",
+        RUNTIME_BUNDLE="",
+        RUNTIME_BUNDLE_SHA256="",
+        RUNNER_OS="Linux",
+        RUNNER_ARCH="ARM64",
+    )
+    assert result.returncode == 0, result.stderr
+    assert not uv_called.exists()
+    assert (tmp_path / "output").read_text().splitlines() == [
+        "needs-setup=false",
+        "needs-venv=false",
+        "python-version=system",
+    ]
+
+
+@pytest.mark.parametrize(
+    "bundle,digest",
+    [
+        ("runtime.tar.gz", ""),
+        ("", "a" * 64),
+        ("runtime.tar.gz", "not-a-digest"),
+        ("runtime.tar.gz", "a" * 63),
+        ("runtime.tar.gz", "z" * 64),
+    ],
+)
+def test_check_uv_validates_runtime_bundle_sha256_pairing(tmp_path, bundle, digest):
+    step = step_by_name(load_action(), "Check uv")
+    result = run_step(
+        step,
+        tmp_path,
+        OFFLINE_INSTALL="false",
+        PYTHON_VERSION="system",
+        RUNTIME_BUNDLE=bundle,
+        RUNTIME_BUNDLE_SHA256=digest,
+        RUNNER_OS="Linux",
+        RUNNER_ARCH="X64",
+    )
+    assert result.returncode != 0
+    assert "::error::" in result.stdout
+    assert not (tmp_path / "output").exists()
+
+
+def test_setup_uv_checksum_qualifies_os_and_arch():
+    setup = step_by_name(load_action(), "Setup uv")
+    checksum = setup["with"]["checksum"]
+    assert "runner.os == 'Linux' && runner.arch == 'X64'" in checksum
+    assert "runner.os == 'macOS' && runner.arch == 'ARM64'" in checksum
+    assert "runner.os == 'macOS' && runner.arch == 'X64'" in checksum
+    assert checksum.rstrip().endswith("|| '' }}")
+
+
+def test_post_pr_comment_direct_python_branch_when_venv_empty(tmp_path):
+    step = step_by_name(load_action(), "Post PR Comment")
+    args_log = tmp_path / "args.txt"
+    action_dir = tmp_path / "action dir"
+    action_dir.mkdir()
+    fake_python = executable(
+        tmp_path,
+        "python3",
+        f'printf \'%s\\n\' "$@" > "{args_log}"\n',
+    )
+    result = run_step(
+        step,
+        tmp_path,
+        INSOMNIA_RUN_VENV="",
+        PYTHON_BIN=str(fake_python),
+        ACTION_PATH=str(action_dir),
+        ACTION_COMMENT_ENABLED="true",
+        ACTION_COMMENT_TOKEN="tok",
+    )
+    assert result.returncode == 0, result.stderr
+    recorded = args_log.read_text().splitlines()
+    assert recorded[0] == "-IB"
+    assert recorded[1] == "-c"
+    assert "insomnia_run.publication" in recorded[2]
+    assert recorded[3] == str(action_dir)
 
 
 @pytest.mark.parametrize("version", ["13.3.1", "13.3.1-beta.1"])

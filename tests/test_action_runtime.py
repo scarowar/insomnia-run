@@ -54,6 +54,8 @@ def action_environment(tmp_path):
         COMMAND="collection",
         WORKING_DIR="fixture.yaml",
         INSOMNIA_RUN_VENV=str(Path(sys.executable).parent.parent),
+        PYTHON_BIN=sys.executable,
+        ACTION_PATH=str(ROOT),
         GITHUB_ACTIONS="true",
         GITHUB_WORKSPACE=str(tmp_path),
         GITHUB_SERVER_URL="https://github.com",
@@ -1025,3 +1027,35 @@ def test_legacy_verbose_is_rejected_before_any_inso_execution(run_action, tmp_pa
     assert result.returncode == 0, result.stderr
     assert read_outputs(tmp_path / "outputs")["exit-code"] == "2"
     assert not captured.exists()
+
+
+def test_run_insomnia_direct_python_ib_and_no_pycache(run_action, tmp_path):
+    import shutil
+
+    bare_venv = tmp_path / "bare-venv"
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(bare_venv)],
+        check=True,
+        capture_output=True,
+    )
+    action_dir = tmp_path / "action dir"
+    shutil.copytree(
+        ROOT / "src",
+        action_dir / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    direct = run_action(
+        INSOMNIA_RUN_VENV="",
+        PYTHON_BIN=str(bare_venv / "bin" / "python"),
+        ACTION_PATH=str(action_dir),
+        PYTHONPATH="",
+    )
+    assert direct.returncode == 0, direct.stderr
+    outputs = read_outputs(tmp_path / "outputs")
+    assert outputs["exit-code"] == "0"
+    assert outputs["total"] == "3"
+    assert list((action_dir / "src").rglob("__pycache__")) == []
+    assert list((action_dir / "src").rglob("*.pyc")) == []
+
+    venv_run = run_action()
+    assert venv_run.returncode == 0, venv_run.stderr
