@@ -510,3 +510,60 @@ def test_action_runtime_run_reports_handles_configuration_error(tmp_path):
     )
     assert outcome.exit_code == 2
     assert outcome.markdown_reusable is False
+
+
+def test_run_cli_propagates_system_exit():
+    from insomnia_run.main import run_cli
+
+    with patch(
+        "insomnia_run.main._SafeArgumentParser.parse_args",
+        side_effect=SystemExit(2),
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            run_cli([])
+    assert exc_info.value.code == 2
+
+
+def test_execute_run_ascii_stdout_writes_report_files(tmp_path):
+    import io
+    from contextlib import redirect_stdout
+    from insomnia_run.engine import ReportOptions, execute_run
+    from insomnia_run.models import InsoCollectionOptions, InsoRunReport
+
+    raw_stdout = io.BytesIO()
+    ascii_stdout = io.TextIOWrapper(raw_stdout, encoding="ascii", errors="strict")
+    json_path = tmp_path / "report.json"
+    markdown_path = tmp_path / "report.md"
+    report = InsoRunReport(
+        plan_end=0,
+        raw_output="ok",
+        source="tap",
+    )
+    opts = InsoCollectionOptions(working_dir="fixture")
+    rep = ReportOptions(
+        json_output=str(json_path),
+        markdown_output=str(markdown_path),
+    )
+    with (
+        patch("insomnia_run.engine.InsoRunner.run_collection", return_value=report),
+        patch(
+            "insomnia_run.engine.Reporter.generate_markdown",
+            return_value="# \u2705 Insomnia Test Report\n",
+        ),
+        redirect_stdout(ascii_stdout),
+    ):
+        outcome = execute_run(opts, rep)
+    assert outcome.exit_code == 0
+    rendered = raw_stdout.getvalue().decode("ascii")
+    assert "Insomnia Test Report" in rendered
+    assert "?" in rendered
+    assert json_path.exists()
+    assert "\u2705" in markdown_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("command", ["run-collection", "run-test"])
+def test_execution_timeout_help_shows_default(command):
+    result = invoke_cli([command, "--help"])
+    assert result.exit_code == 0
+    assert "--execution-timeout" in result.stdout
+    assert "(default: 300)" in result.stdout

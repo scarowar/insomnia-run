@@ -61,7 +61,15 @@ class RunOutcome:
 
 def _echo(message: str, *, err: bool = False, nl: bool = True) -> None:
     stream = sys.stderr if err else sys.stdout
-    stream.write(f"{message}\n" if nl else message)
+    output = f"{message}\n" if nl else message
+    try:
+        stream.write(output)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe_output = output.encode(encoding, errors="replace").decode(
+            encoding, errors="replace"
+        )
+        stream.write(safe_output)
     stream.flush()
 
 

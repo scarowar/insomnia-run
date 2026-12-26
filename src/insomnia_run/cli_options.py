@@ -208,6 +208,8 @@ def add_run_options(
         opt = _OPTIONS[name]
         flags = opt.flags.split()
         help_text = overrides.get(name, opt.help)
+        if opt.default is not None and not isinstance(opt.default, bool):
+            help_text = f"{help_text} (default: {opt.default})"
         if isinstance(opt.default, bool):
             parser.add_argument(
                 *flags,

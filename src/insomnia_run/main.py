@@ -191,16 +191,7 @@ def _execute_command(parsed: argparse.Namespace) -> int:
 def run_cli(argv: Sequence[str] | None = None) -> int:
     raw_argv = sys.argv[1:] if argv is None else argv
     parser = _build_parser()
-    try:
-        parsed = parser.parse_args(_normalize_dash_values(raw_argv))
-    except SystemExit as exc:
-        if exc.code is None:
-            return 0
-        if type(exc.code) is int:
-            return exc.code
-        sys.stderr.write(f"{exc.code}\n")
-        sys.stderr.flush()
-        return 1
+    parsed = parser.parse_args(_normalize_dash_values(raw_argv))
     if not parsed.command:
         return 0
     from .runner import InsoConfigurationError
