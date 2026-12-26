@@ -10,7 +10,7 @@ from typing import Any, ClassVar, Literal, Optional, TypeVar
 
 _T = TypeVar("_T", bound="DataModel")
 _MISSING = object()
-_ASCII_INT_RE = re.compile(r"\A[+-]?[0-9]+\Z")
+_ASCII_INT_RE = re.compile(r"\A[+-]?\d+\Z", re.ASCII)
 _TYPE_STRING = "string"
 _TYPE_INTEGER = "integer"
 _TYPE_NUMBER = "number"
@@ -139,11 +139,20 @@ def _dump_value(value: Any) -> Any:
     return value
 
 
+def _to_strict_int(value: Any) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if type(value) is float and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return None
+
+
 def _strict_int(
     value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
 ) -> int:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
+    parsed = _to_strict_int(value)
+    if parsed is not None:
+        return parsed
     errors.append(_make_error(loc, _MSG_MUST_BE_INT, "int_type"))
     return 0
 
@@ -161,10 +170,11 @@ def _optional_nonneg_int(
 ) -> Optional[int]:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int):
+    parsed = _to_strict_int(value)
+    if parsed is None:
         errors.append(_make_error(loc, _MSG_MUST_BE_INT, "int_type"))
         return None
-    if value < 0:
+    if parsed < 0:
         errors.append(
             _make_error(
                 loc,
@@ -173,7 +183,7 @@ def _optional_nonneg_int(
             )
         )
         return None
-    return value
+    return parsed
 
 
 def _coerce_option_int(
@@ -315,11 +325,11 @@ def _make_literal_str_validator(allowed: frozenset[str]) -> _FieldValidator:
 
 def _schema_version_validator(
     value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
-) -> Literal[1]:
+) -> int:
     if isinstance(value, int) and not isinstance(value, bool) and value == 1:
         return 1
     errors.append(_make_error(loc, "Input should be 1", "literal_error"))
-    return 1
+    return 0
 
 
 def _str_list(
@@ -549,10 +559,10 @@ class DataModel:
     def model_validate_json(cls: type[_T], payload: str | bytes | bytearray) -> _T:
         try:
             parsed = json.loads(payload)
-        except (json.JSONDecodeError, TypeError, ValueError, RecursionError) as exc:
+        except (TypeError, ValueError, RecursionError):
             raise ValidationError(
                 [_make_error((), "Invalid JSON payload", "json_invalid")]
-            ) from exc
+            ) from None
         try:
             return cls.model_validate(parsed)
         except RecursionError as exc:

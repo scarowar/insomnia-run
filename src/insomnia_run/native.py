@@ -11,7 +11,6 @@ from .models import (
     InsoStatus,
     RequestExecution,
     RunError,
-    ValidationError,
 )
 
 _CREDENTIAL_HEADER = re.compile(
@@ -181,12 +180,10 @@ def parse_native_report(
             report.run_error = RunError(kind="execution", message=report_error)
         return report
     except (
-        ValidationError,
         ValueError,
         KeyError,
         TypeError,
         OverflowError,
-        json.JSONDecodeError,
         RecursionError,
     ):
         raise ValueError("Invalid native Inso report.") from None
