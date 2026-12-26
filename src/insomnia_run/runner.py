@@ -1,8 +1,12 @@
+import json
 import os
 import signal
 from collections.abc import Mapping
 from pathlib import Path
 import re
+import secrets
+import shutil
+import stat
 import tempfile
 import time
 from threading import Event, Thread
@@ -26,6 +30,7 @@ from .privacy import Redactor
 _MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 _MIN_CAPABILITY_PROBE_TIMEOUT = 1
 _MAX_CAPABILITY_PROBE_TIMEOUT = 3600
+_MAX_CAPABILITY_CACHE_BYTES = 16 * 1024
 _RUNTIME_ENVIRONMENT = frozenset(
     {
         "PATH",
@@ -211,6 +216,8 @@ class InsoRunner:
         verified_version: str | None = None,
         redactor: Redactor | None = None,
         capability_probe_timeout: int = 15,
+        capability_cache_dir: Path | None = None,
+        capability_cache_root: Path | None = None,
     ):
         if type(capability_probe_timeout) is not int or not (
             _MIN_CAPABILITY_PROBE_TIMEOUT
@@ -224,6 +231,8 @@ class InsoRunner:
         self._verified_version = verified_version
         self._redactor = redactor or Redactor()
         self._capability_probe_timeout = capability_probe_timeout
+        self._capability_cache_dir = capability_cache_dir
+        self._capability_cache_root = capability_cache_root
 
     @staticmethod
     def _run_command(cmd: list[str], timeout: int):
@@ -252,9 +261,108 @@ class InsoRunner:
             )
             return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
 
+    def _confined_cache_dir(self) -> Path | None:
+        cache_dir = self._capability_cache_dir
+        root = self._capability_cache_root
+        if cache_dir is None or root is None:
+            return None
+        resolved_root = root.resolve(strict=True)
+        resolved = cache_dir.resolve()
+        if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
+            return None
+        if cache_dir.is_symlink():
+            return None
+        return cache_dir
+
+    @staticmethod
+    def _inso_fingerprint() -> list[str | int] | None:
+        binary = shutil.which("inso")
+        if not binary:
+            return None
+        try:
+            resolved = os.path.realpath(binary)
+            st = os.stat(resolved)
+        except OSError:
+            return None
+        return [resolved, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+
+    def _read_capability_cache(self, fingerprint: list[str | int]) -> bool | None:
+        try:
+            cache_dir = self._confined_cache_dir()
+            if cache_dir is None or not cache_dir.is_dir():
+                return None
+            cache_file = cache_dir / ".capability-cache.json"
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(cache_file, flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return None
+                raw = os.read(fd, _MAX_CAPABILITY_CACHE_BYTES + 1)
+            finally:
+                os.close(fd)
+            if len(raw) > _MAX_CAPABILITY_CACHE_BYTES:
+                return None
+            data = json.loads(raw)
+            if (
+                isinstance(data, dict)
+                and data.get("fingerprint") == fingerprint
+                and isinstance(data.get("native_report"), bool)
+            ):
+                return data["native_report"]
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def _write_capability_cache(
+        self, fingerprint: list[str | int], supported: bool
+    ) -> None:
+        try:
+            cache_dir = self._confined_cache_dir()
+            if cache_dir is None:
+                return
+            cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            payload = json.dumps(
+                {"fingerprint": fingerprint, "native_report": supported},
+                separators=(",", ":"),
+            ).encode()
+            dir_fd = os.open(cache_dir, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            temp_name = f".capability-{secrets.token_hex(8)}"
+            try:
+                flags = (
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                )
+                fd = os.open(temp_name, flags, 0o600, dir_fd=dir_fd)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        os.fchmod(handle.fileno(), 0o600)
+                        handle.write(payload)
+                        handle.flush()
+                    os.replace(
+                        temp_name,
+                        ".capability-cache.json",
+                        src_dir_fd=dir_fd,
+                        dst_dir_fd=dir_fd,
+                    )
+                finally:
+                    try:
+                        os.unlink(temp_name, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        pass
+            finally:
+                os.close(dir_fd)
+        except (OSError, ValueError):
+            pass
+
     def _supports_native_report(self) -> bool:
         if self._verified_version in {"12.2.0", "12.6.0", "13.1.0", "13.3.1"}:
             return True
+        fingerprint = (
+            self._inso_fingerprint() if self._capability_cache_dir is not None else None
+        )
+        if fingerprint is not None:
+            cached = self._read_capability_cache(fingerprint)
+            if cached is not None:
+                return cached
         try:
             # Capability discovery never runs a collection or interprets script logs.
             result = self._run_command(
@@ -274,7 +382,10 @@ class InsoRunner:
                 "Inso capability discovery failed. Check that "
                 "'inso run collection --help' succeeds, then retry."
             )
-        return bool(re.search(r"^\s+(?:-\w,\s+)?--output\b", result.stdout, re.M))
+        supported = bool(re.search(r"^\s+(?:-\w,\s+)?--output\b", result.stdout, re.M))
+        if fingerprint is not None:
+            self._write_capability_cache(fingerprint, supported)
+        return supported
 
     @staticmethod
     def _base_cmd(run_type: RunType, working_dir: str):

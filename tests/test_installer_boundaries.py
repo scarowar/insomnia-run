@@ -272,6 +272,9 @@ def test_cache_parent_swap_cannot_delete_outside_file(tmp_path, monkeypatch, cap
     )
     monkeypatch.setattr(verify_inso_release, "expected_digest", lambda *args: digest)
     monkeypatch.setattr(
+        verify_inso_release, "expected_binary_digest", lambda *args, **kwargs: ""
+    )
+    monkeypatch.setattr(
         verify_inso_release,
         "download_archive",
         lambda *args, **kwargs: pytest.fail("must not reach download"),
@@ -295,6 +298,58 @@ def test_cache_parent_swap_cannot_delete_outside_file(tmp_path, monkeypatch, cap
     assert "parent changed during writing" in capsys.readouterr().err
     assert (runner / "previous").exists()
     assert sentinel.read_bytes() == b"outside sentinel"
+
+
+def test_binary_cache_parent_swap_cannot_write_outside(tmp_path, monkeypatch, capsys):
+    runner = tmp_path / "runner"
+    parent = runner / "cache"
+    parent.mkdir(parents=True)
+    binary = b"verified-inso"
+    (parent / "inso").write_bytes(binary)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original_stage = verify_inso_release.staged_verified_binary_file
+
+    def stage_then_swap(*args, **kwargs):
+        ctx = original_stage(*args, **kwargs)
+        parent.rename(runner / "previous")
+        parent.symlink_to(outside, target_is_directory=True)
+        return ctx
+
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    monkeypatch.setattr(
+        verify_inso_release, "staged_verified_binary_file", stage_then_swap
+    )
+    monkeypatch.setattr(verify_inso_release, "expected_digest", lambda *args: "a" * 64)
+    monkeypatch.setattr(
+        verify_inso_release,
+        "expected_binary_digest",
+        lambda *args, **kwargs: hashlib.sha256(binary).hexdigest(),
+    )
+    monkeypatch.setattr(
+        verify_inso_release,
+        "download_archive",
+        lambda *args, **kwargs: pytest.fail("must not reach download"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "verify_inso_release.py",
+            "--asset",
+            "inso-linux-x64-13.3.1.tar.xz",
+            "--cache-directory",
+            str(parent),
+            "--install-dir",
+            str(runner / "bin"),
+        ],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        verify_inso_release.main()
+    assert excinfo.value.code == 1
+    assert "parent changed during writing" in capsys.readouterr().err
+    assert not list(outside.iterdir())
+    assert not (runner / "bin" / "inso").exists()
 
 
 def test_download_parent_swap_never_publishes_outside(tmp_path, monkeypatch):
@@ -1171,3 +1226,34 @@ def test_cached_release_publish_failure_keeps_prior_binary(tmp_path, monkeypatch
     assert existing.read_bytes() == b"prior-inso"
     assert (existing.stat().st_mode & 0o777) == 0o700
     assert sorted(p.name for p in install_dir.iterdir()) == ["inso"]
+
+
+def test_snapshot_memory_limit_covers_macos_inso_zip():
+    assert runtime_bundle.SNAPSHOT_MEMORY_LIMIT >= 128 * 1024 * 1024
+
+
+def test_staged_verified_binary_file_verifies_digest_and_preserves_prior(tmp_path):
+    payload = b"verified-binary-payload"
+    digest = hashlib.sha256(payload).hexdigest()
+    install_dir = tmp_path / "bin"
+    install_dir.mkdir()
+    existing = install_dir / "inso"
+    existing.write_bytes(b"prior-inso")
+    existing.chmod(0o700)
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        with runtime_bundle.staged_verified_binary_file(
+            io.BytesIO(b"tampered"), digest, install_dir
+        ) as commit:
+            commit()
+    assert existing.read_bytes() == b"prior-inso"
+    assert sorted(p.name for p in install_dir.iterdir()) == ["inso"]
+
+    with runtime_bundle.staged_verified_binary_file(
+        io.BytesIO(payload), digest, install_dir
+    ) as commit:
+        assert existing.read_bytes() == b"prior-inso"
+        target = commit()
+    assert target == install_dir / "inso"
+    assert target.read_bytes() == payload
+    assert (target.stat().st_mode & 0o777) == 0o700

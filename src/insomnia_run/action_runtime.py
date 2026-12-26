@@ -160,6 +160,7 @@ def _run_reports(
         progress=env.get("PROGRESS", "").lower() == "true",
         annotations=env.get("ANNOTATIONS", "").lower() == "true",
     )
+    runner_temp = Path(env["RUNNER_TEMP"]) if env.get("RUNNER_TEMP") else None
     try:
         return execute_run(
             options,
@@ -168,6 +169,10 @@ def _run_reports(
             emit_markdown=False,
             trusted_workflow_url=True,
             environ=env,
+            capability_cache_dir=runner_temp / "insomnia-run-inso"
+            if runner_temp is not None
+            else None,
+            capability_cache_root=runner_temp,
         )
     except InsoConfigurationError as error:
         print(f"::error::{error}")

@@ -79,7 +79,7 @@ inputs:
     default: "13.3.1"
 
   cache-inso:
-    description: "Cache verified Inso release archives between workflow runs."
+    description: "Cache verified Inso releases between workflow runs."
     required: false
     default: "true"
 
@@ -362,7 +362,10 @@ runs:
       shell: bash
       env:
         INSO_VERSION: ${{ inputs.inso-version }}
+        INSO_SHA256: ${{ inputs.inso-sha256 }}
         INSO_ARCHIVE: ${{ inputs.inso-archive }}
+        PYTHON_BIN: ${{ steps.python.outputs.executable }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         mkdir -p "${HOME}/.cache/pkg"
@@ -374,7 +377,7 @@ runs:
           if version_output="$(inso --version 2>&1)" && [[ "$version_output" =~ ([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?) ]]; then
             installed_version="${BASH_REMATCH[1]}"
             if [[ "$installed_version" == "$INSO_VERSION" ]]; then
-              echo "found=true" >> "$GITHUB_OUTPUT"
+              printf 'found=true\nversion=%s\nuse-installed-inso=false\n' "$installed_version" >> "$GITHUB_OUTPUT"
               echo "Using preinstalled Inso CLI ${installed_version}"
             else
               echo "found=false" >> "$GITHUB_OUTPUT"
@@ -384,6 +387,9 @@ runs:
             echo "found=false" >> "$GITHUB_OUTPUT"
             echo "Preinstalled Inso CLI version could not be determined"
           fi
+        elif [[ -z "$INSO_SHA256" && -n "${RUNNER_TEMP:-}" && -n "${PYTHON_BIN:-}" && -n "${ACTION_PATH:-}" && -f "${RUNNER_TEMP}/insomnia-run-inso/.verified-official" && ! -L "${RUNNER_TEMP}/insomnia-run-inso/.verified-official" ]] && "$PYTHON_BIN" "${ACTION_PATH}/scripts/verify_inso_release.py" --check-reuse --inso-version "$INSO_VERSION" --install-dir "${RUNNER_TEMP}/insomnia-run-inso/bin" >/dev/null 2>&1; then
+          printf 'found=true\nversion=%s\nuse-installed-inso=true\n' "$INSO_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Reusing verified Inso CLI ${INSO_VERSION} from RUNNER_TEMP"
         else
           echo "found=false" >> "$GITHUB_OUTPUT"
         fi
@@ -451,9 +457,14 @@ runs:
 
     - name: Verify Inso CLI
       id: verify-inso
+      if: steps.detect-inso.outputs.found != 'true'
       shell: bash
       env:
         INSO_VERSION: ${{ inputs.inso-version }}
+        INSO_ARCHIVE: ${{ inputs.inso-archive }}
+        INSO_SHA256: ${{ inputs.inso-sha256 }}
+        PYTHON_BIN: ${{ steps.python.outputs.executable }}
+        ACTION_PATH: ${{ github.action_path }}
         USE_INSTALLED_INSO: ${{ steps.detect-inso.outputs.found != 'true' }}
       run: |
         set -euo pipefail
@@ -480,6 +491,9 @@ runs:
           echo "::error::Requested: ${INSO_VERSION}"
           echo "::error::Installed: ${installed_version:-unknown}"
           exit 1
+        fi
+        if [[ "$USE_INSTALLED_INSO" == "true" && -z "${INSO_ARCHIVE:-}" && -z "${INSO_SHA256:-}" && -n "${RUNNER_TEMP:-}" && -n "${PYTHON_BIN:-}" && -n "${ACTION_PATH:-}" ]]; then
+          "$PYTHON_BIN" "${ACTION_PATH}/scripts/verify_inso_release.py" --record-reuse --inso-version "$installed_version" --install-dir "${RUNNER_TEMP}/insomnia-run-inso/bin" >/dev/null 2>&1 || true
         fi
         echo "$version_output"
         printf 'version=%s\n' "$installed_version" >> "$GITHUB_OUTPUT"
@@ -525,8 +539,8 @@ runs:
         INSOMNIA_RUN_VENV: ${{ steps.install-runtime.outputs.venv }}
         PYTHON_BIN: ${{ steps.python.outputs.executable }}
         ACTION_PATH: ${{ github.action_path }}
-        INSOMNIA_RUN_INSO_VERSION: ${{ steps.verify-inso.outputs.version }}
-        USE_INSTALLED_INSO: ${{ steps.detect-inso.outputs.found != 'true' }}
+        INSOMNIA_RUN_INSO_VERSION: ${{ steps.detect-inso.outputs.version || steps.verify-inso.outputs.version }}
+        USE_INSTALLED_INSO: ${{ steps.detect-inso.outputs.found != 'true' || steps.detect-inso.outputs.use-installed-inso == 'true' }}
         EXECUTION_TIMEOUT: ${{ inputs.execution-timeout }}
         COMMAND: ${{ inputs.command }}
         WORKING_DIR: ${{ inputs.working-directory }}

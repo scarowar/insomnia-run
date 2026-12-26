@@ -49,3 +49,87 @@ def test_output_capability_accepts_a_short_option_alias(monkeypatch):
         ),
     )
     assert InsoRunner()._supports_native_report()
+
+
+def test_capability_cache_reuses_probe_and_invalidates_on_binary_change(
+    tmp_path, monkeypatch
+):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    inso = fake_bin / "inso"
+    inso.write_text("#!/bin/sh\necho '  --output <file>'\n")
+    inso.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin))
+    cache_dir = tmp_path / "insomnia-run-inso"
+    calls = []
+
+    def execute(cmd, timeout):
+        calls.append(cmd)
+        return CompletedProcess(cmd, 0, "  --output <file>\n", "")
+
+    monkeypatch.setattr(InsoRunner, "_run_command", staticmethod(execute))
+    first = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=cache_dir,
+        capability_cache_root=tmp_path,
+    )
+    assert first._supports_native_report() is True
+    assert len(calls) == 1
+    cache_file = cache_dir / ".capability-cache.json"
+    assert (cache_file.stat().st_mode & 0o777) == 0o600
+
+    second = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=cache_dir,
+        capability_cache_root=tmp_path,
+    )
+    assert second._supports_native_report() is True
+    assert len(calls) == 1
+
+    inso.write_text("#!/bin/sh\necho '  --output <file> updated'\n")
+    inso.chmod(0o755)
+    assert second._supports_native_report() is True
+    assert len(calls) == 2
+
+
+def test_capability_cache_fails_open_on_symlink_escape_or_corrupt_json(
+    tmp_path, monkeypatch
+):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    inso = fake_bin / "inso"
+    inso.write_text("#!/bin/sh\necho '  --output <file>'\n")
+    inso.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin))
+    root = tmp_path / "runner"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    escape = root / "insomnia-run-inso"
+    escape.symlink_to(outside)
+    calls = []
+
+    def execute(cmd, timeout):
+        calls.append(cmd)
+        return CompletedProcess(cmd, 0, "  --output <file>\n", "")
+
+    monkeypatch.setattr(InsoRunner, "_run_command", staticmethod(execute))
+    runner = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=escape,
+        capability_cache_root=root,
+    )
+    assert runner._supports_native_report() is True
+    assert len(calls) == 1
+    assert not list(outside.iterdir())
+
+    safe_dir = root / "safe"
+    safe_dir.mkdir()
+    (safe_dir / ".capability-cache.json").write_text("{corrupt")
+    runner2 = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=safe_dir,
+        capability_cache_root=root,
+    )
+    assert runner2._supports_native_report() is True
+    assert len(calls) == 2

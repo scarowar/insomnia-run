@@ -4,12 +4,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 import pytest
 import yaml
 
 
 ACTION_YAML = Path(__file__).resolve().parents[1] / "action.yml"
+ROOT = ACTION_YAML.parent
 
 
 def load_action():
@@ -276,9 +278,141 @@ def test_preinstalled_inso_must_match_the_requested_version(tmp_path, installed,
         PATH=f"{tmp_path}:{os.environ['PATH']}",
         INSO_VERSION="13.3.1",
         INSO_ARCHIVE="",
+        INSO_SHA256="",
+        PYTHON_BIN=sys.executable,
+        ACTION_PATH=str(ROOT),
     )
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "output").read_text().strip() == f"found={str(found).lower()}"
+    outputs = dict(
+        line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines()
+    )
+    assert outputs["found"] == str(found).lower()
+    if found:
+        assert outputs["version"] == "13.3.1"
+        assert outputs["use-installed-inso"] == "false"
+
+
+def test_verify_inso_step_is_skipped_when_detect_matched_and_run_reads_both():
+    action = load_action()
+    verify = step_by_name(action, "Verify Inso CLI")
+    assert verify["if"] == "steps.detect-inso.outputs.found != 'true'"
+    run_cli = step_by_name(action, "Run Insomnia")
+    assert (
+        run_cli["env"]["INSOMNIA_RUN_INSO_VERSION"]
+        == "${{ steps.detect-inso.outputs.version || steps.verify-inso.outputs.version }}"
+    )
+    assert (
+        run_cli["env"]["USE_INSTALLED_INSO"]
+        == "${{ steps.detect-inso.outputs.found != 'true' || steps.detect-inso.outputs.use-installed-inso == 'true' }}"
+    )
+
+
+def test_detect_inso_reuses_verified_runner_temp_binary_without_spawning_inso(
+    tmp_path,
+):
+    install_dir = tmp_path / "insomnia-run-inso" / "bin"
+    install_dir.mkdir(parents=True)
+    probe = tmp_path / "spawned"
+    inso = executable(install_dir, "inso", f"touch '{probe}'\nprintf '13.3.1\\n'\n")
+    inso.chmod(0o700)
+    action = load_action()
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "verify_inso_release.py"),
+            "--record-reuse",
+            "--inso-version",
+            "13.3.1",
+            "--install-dir",
+            str(install_dir),
+        ],
+        env={**os.environ, "RUNNER_TEMP": str(tmp_path)},
+        check=True,
+    )
+    result = run_step(
+        step_by_name(action, "Detect Inso CLI"),
+        tmp_path,
+        PATH="/usr/bin:/bin",
+        RUNNER_TEMP=str(tmp_path),
+        INSO_VERSION="13.3.1",
+        INSO_ARCHIVE="",
+        INSO_SHA256="",
+        PYTHON_BIN=sys.executable,
+        ACTION_PATH=str(ROOT),
+    )
+    assert result.returncode == 0, result.stderr
+    outputs = dict(
+        line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines()
+    )
+    assert outputs == {
+        "found": "true",
+        "version": "13.3.1",
+        "use-installed-inso": "true",
+    }
+    assert not probe.exists()
+
+    (tmp_path / "output").write_text("")
+    result = run_step(
+        step_by_name(action, "Detect Inso CLI"),
+        tmp_path,
+        PATH="/usr/bin:/bin",
+        RUNNER_TEMP=str(tmp_path),
+        INSO_VERSION="13.3.1",
+        INSO_ARCHIVE="",
+        INSO_SHA256="a" * 64,
+        PYTHON_BIN=sys.executable,
+        ACTION_PATH=str(ROOT),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "found=false" in (tmp_path / "output").read_text()
+
+    marker = tmp_path / "insomnia-run-inso" / ".verified-official"
+    real_marker = tmp_path / "real-marker"
+    real_marker.write_bytes(marker.read_bytes())
+    marker.unlink()
+    marker.symlink_to(real_marker)
+    (tmp_path / "output").write_text("")
+    result = run_step(
+        step_by_name(action, "Detect Inso CLI"),
+        tmp_path,
+        PATH="/usr/bin:/bin",
+        RUNNER_TEMP=str(tmp_path),
+        INSO_VERSION="13.3.1",
+        INSO_ARCHIVE="",
+        INSO_SHA256="",
+        PYTHON_BIN=sys.executable,
+        ACTION_PATH=str(ROOT),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "found=false" in (tmp_path / "output").read_text()
+    assert not probe.exists()
+
+
+@pytest.mark.parametrize(
+    "inso_sha256,inso_archive,recorded",
+    [("", "", True), ("a" * 64, "", False), ("", "/mirror/inso.tar.xz", False)],
+)
+def test_verify_inso_records_reuse_only_for_bundled_installs(
+    tmp_path, inso_sha256, inso_archive, recorded
+):
+    install_dir = tmp_path / "insomnia-run-inso" / "bin"
+    install_dir.mkdir(parents=True)
+    executable(install_dir, "inso", "printf '13.3.1\\n'\n").chmod(0o700)
+    result = run_step(
+        step_by_name(load_action(), "Verify Inso CLI"),
+        tmp_path,
+        RUNNER_TEMP=str(tmp_path),
+        INSO_VERSION="13.3.1",
+        INSO_ARCHIVE=inso_archive,
+        INSO_SHA256=inso_sha256,
+        PYTHON_BIN=sys.executable,
+        ACTION_PATH=str(ROOT),
+        USE_INSTALLED_INSO="true",
+    )
+    assert result.returncode == 0, result.stderr
+    marker = tmp_path / "insomnia-run-inso" / ".verified-official"
+    assert marker.exists() is recorded
 
 
 def test_explicit_archive_is_verified_even_when_inso_is_preinstalled(tmp_path):
