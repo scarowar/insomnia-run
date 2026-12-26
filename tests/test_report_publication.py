@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from insomnia_run import main
+from insomnia_run import engine
 from insomnia_run.models import (
     InsoResult,
     InsoRunReport,
@@ -24,7 +24,7 @@ def test_unused_raw_diagnostics_are_discarded_before_redaction(monkeypatch):
         return original(self, report)
 
     monkeypatch.setattr(Redactor, "redact_report", redact)
-    main._finalize_report(
+    engine.finalize_report_result(
         InsoRunReport(plan_end=0, raw_output="unused diagnostics"),
         workflow_url=None,
         include_raw_output=False,
@@ -38,7 +38,7 @@ def test_unused_raw_diagnostics_are_discarded_before_redaction(monkeypatch):
 
 def test_trusted_runner_url_survives_explicit_redaction(capsys):
     url = "https://github.com/owner/repo/actions/runs/12345678"
-    main._finalize_report(
+    engine.finalize_report_result(
         InsoRunReport(plan_end=0),
         workflow_url=url,
         trusted_workflow_url=True,
@@ -71,7 +71,7 @@ def test_annotations_identify_request_and_iteration(capsys):
             )
         ],
     )
-    main._emit_annotations(report, err=True)
+    engine.emit_annotations(report, err=True)
     text = capsys.readouterr().err
     assert "GET orders" in text
     assert "Iteration 2" in text
@@ -84,7 +84,7 @@ def test_annotations_identify_request_and_iteration(capsys):
 def test_raw_tail_is_bounded_after_redacting_secrets_at_the_boundary(tmp_path, secret):
     raw = "1..0\n" + secret + "x" * (1024 * 1024 - 10)
     destination = tmp_path / "report.json"
-    main._finalize_report(
+    engine.finalize_report_result(
         InsoRunReport(plan_end=0, raw_output=raw),
         workflow_url=None,
         include_raw_output=True,

@@ -5,10 +5,8 @@ from pathlib import Path
 import secrets
 import shutil
 import tempfile
-from typing import TYPE_CHECKING
 
-import typer
-
+from .engine import ReportOptions, RunOutcome, execute_run
 from .models import (
     InsoCollectionOptions,
     InsoRunReport,
@@ -16,10 +14,7 @@ from .models import (
     ValidationError,
 )
 from .native import validate_capture_headers
-from .runner import InsoRunner
-
-if TYPE_CHECKING:
-    from .main import _FinalizeResult
+from .runner import InsoConfigurationError
 
 _JSON_REPORT = "report.json"
 _MARKDOWN_REPORT = "report.md"
@@ -150,58 +145,33 @@ def _run_reports(
     env: dict[str, str],
     report_dir: Path,
     options: InsoCollectionOptions | InsoTestOptions,
-) -> "_FinalizeResult":
-    from .main import (
-        _FinalizeResult,
-        _execute_report,
-        _finalize_report_result,
-        _report_redactor,
-    )
-
+) -> RunOutcome:
     raw = env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true"
-    redactor = _report_redactor(
-        env.get("REDACT_VALUES", "").splitlines(),
-        env_vars=options.env_var
-        if isinstance(options, InsoCollectionOptions)
+    reporting = ReportOptions(
+        workflow_url=env.get("WORKFLOW_URL"),
+        include_raw_output=raw,
+        json_output=str(report_dir / _JSON_REPORT),
+        markdown_output=str(report_dir / _MARKDOWN_REPORT),
+        junit_output=str(report_dir / _JUNIT_REPORT)
+        if env.get("JUNIT_REPORT", "true").lower() == "true"
         else None,
-        proxies=(options.http_proxy, options.https_proxy),
+        raw_output_file=str(report_dir / _RAW_REPORT) if raw else None,
+        redact_value=env.get("REDACT_VALUES", "").splitlines(),
+        progress=env.get("PROGRESS", "").lower() == "true",
+        annotations=env.get("ANNOTATIONS", "").lower() == "true",
     )
     try:
-        runner = InsoRunner(
-            verified_version=env.get("INSOMNIA_RUN_INSO_VERSION"), redactor=redactor
-        )
-        report = _execute_report(
-            lambda: (
-                runner.run_collection(options)
-                if isinstance(options, InsoCollectionOptions)
-                else runner.run_test(options)
-            ),
-            progress=env.get("PROGRESS", "").lower() == "true",
-            json_stderr=False,
-        )
-        return _finalize_report_result(
-            report,
-            workflow_url=env.get("WORKFLOW_URL"),
-            trusted_workflow_url=True,
-            include_raw_output=raw,
-            output_format=None,
+        return execute_run(
+            options,
+            reporting,
+            verified_version=env.get("INSOMNIA_RUN_INSO_VERSION"),
             emit_markdown=False,
-            destinations={
-                "JSON": str(report_dir / _JSON_REPORT),
-                "Markdown": str(report_dir / _MARKDOWN_REPORT),
-                "JUnit": str(report_dir / _JUNIT_REPORT)
-                if env.get("JUNIT_REPORT", "true").lower() == "true"
-                else None,
-                "raw": str(report_dir / _RAW_REPORT) if raw else None,
-            },
-            redactor=redactor,
-            annotations=env.get("ANNOTATIONS", "").lower() == "true",
+            trusted_workflow_url=True,
+            environ=env,
         )
-    except typer.Exit as error:
-        return _FinalizeResult(error.exit_code, markdown_reusable=False)
-    except typer.BadParameter as error:
+    except InsoConfigurationError as error:
         print(f"::error::{error}")
-        return _FinalizeResult(2, markdown_reusable=False)
+        return RunOutcome(2, markdown_reusable=False)
 
 
 def _artifact_options_valid(env: dict[str, str]) -> bool:
@@ -411,7 +381,7 @@ def _emit_workflow_masks(env: dict[str, str]) -> None:
         print(command, flush=True)
 
 
-def _unpack_run_result(run_result: "_FinalizeResult | int") -> tuple[int, bool]:
+def _unpack_run_result(run_result: RunOutcome | int) -> tuple[int, bool]:
     if isinstance(run_result, int):
         return run_result, False
     return run_result.exit_code, run_result.markdown_reusable

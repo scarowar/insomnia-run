@@ -7,10 +7,8 @@ from urllib.parse import quote
 from xml.etree import ElementTree
 
 import pytest
-from click import unstyle
-from typer.testing import CliRunner
 
-from insomnia_run.main import app
+from _cli_helper import invoke_cli
 from insomnia_run.models import (
     InsoResult,
     InsoRunReport,
@@ -31,7 +29,7 @@ def terminal_color(request, monkeypatch):
 
 
 def diagnostic_text(value):
-    return " ".join(unstyle(value).replace("\u2502", "").split())
+    return " ".join(value.split())
 
 
 @pytest.mark.parametrize("selection", ["path", "identifier", "environment"])
@@ -62,7 +60,7 @@ def test_missing_native_report_explains_selection_checks_without_raw_details(
     args += ["--redact-value", secret]
     for kind, path in files.items():
         args += [f"--{kind}-output", str(path)]
-    result = CliRunner().invoke(app, args)
+    result = invoke_cli(args)
 
     assert result.exit_code == 3
     payload = json.loads(files["json"].read_text())
@@ -108,7 +106,7 @@ def stub_runner(monkeypatch, report, *, command="run_collection", during_run=Non
             during_run()
         return report
 
-    monkeypatch.setattr(f"insomnia_run.main.InsoRunner.{command}", run)
+    monkeypatch.setattr(f"insomnia_run.engine.InsoRunner.{command}", run)
     return observed
 
 
@@ -116,8 +114,7 @@ def stub_runner(monkeypatch, report, *, command="run_collection", during_run=Non
 def test_file_reports_are_independent_of_stderr(tmp_path, monkeypatch, report, command):
     stub_runner(monkeypatch, report, command=command.replace("-", "_"))
     destination = tmp_path / "reports"
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             command,
             "-w",
@@ -158,9 +155,7 @@ def test_cli_exit_policy_preserves_run_errors(
     report.complete = run_error is None
     stub_runner(monkeypatch, report)
 
-    result = CliRunner().invoke(
-        app, ["run-collection", "-w", "fixture", "--output-format", "json"]
-    )
+    result = invoke_cli(["run-collection", "-w", "fixture", "--output-format", "json"])
 
     assert result.exit_code == expected, result.output
     assert json.loads(result.stderr)["run_error"] == (
@@ -197,7 +192,7 @@ def test_known_url_is_redacted_whole_across_publication_formats(
         destinations,
     ):
         args.extend([option, str(path)])
-    result = CliRunner().invoke(app, args)
+    result = invoke_cli(args)
     assert result.exit_code == 1, result.output
     for published in [
         result.stdout,
@@ -216,7 +211,7 @@ def test_legacy_verbose_is_rejected_before_execution(
     args = ["run-test", "-w", "private-working-directory", "--verbose"]
     if legacy_json:
         args.extend(["--output-format", "json"])
-    result = CliRunner().invoke(app, args)
+    result = invoke_cli(args)
 
     assert result.exit_code == 2
     assert observed == []
@@ -261,7 +256,7 @@ def test_unsupported_native_options_have_safe_actionable_cli_errors(
     if legacy_json:
         args.extend(["--output-format", "json"])
 
-    result = CliRunner().invoke(app, args)
+    result = invoke_cli(args)
 
     assert result.exit_code == 2
     diagnostic = diagnostic_text(result.stderr)
@@ -390,7 +385,7 @@ def test_failed_capability_probes_never_publish_private_data_or_execute(
     if legacy_json:
         args.extend(["--output-format", "json"])
 
-    result = CliRunner().invoke(app, args)
+    result = invoke_cli(args)
 
     assert result.exit_code == 2
     diagnostic = diagnostic_text(result.stderr)
@@ -415,8 +410,7 @@ def test_colliding_output_files_are_rejected_before_execution(
     observed = stub_runner(monkeypatch, report)
     path = tmp_path / "same.json"
 
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -440,8 +434,7 @@ def test_file_write_failure_keeps_legacy_json_valid(tmp_path, monkeypatch, repor
         destination.mkdir()
 
     stub_runner(monkeypatch, report, during_run=obstruct_destination)
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -464,8 +457,7 @@ def test_raw_file_is_explicit_and_does_not_enable_raw_json(
     stub_runner(monkeypatch, report)
     raw = tmp_path / "raw.log"
 
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -503,8 +495,7 @@ def test_one_redacted_projection_is_used_for_every_sink(tmp_path, monkeypatch, r
         for name in ("report.json", "report.md", "report.xml", "raw.log")
     ]
 
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -544,8 +535,7 @@ def test_header_capture_is_collection_only_and_validated_before_execution(
     monkeypatch, report
 ):
     observed = stub_runner(monkeypatch, report)
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -557,8 +547,7 @@ def test_header_capture_is_collection_only_and_validated_before_execution(
     assert result.exit_code == 2
     assert observed == []
 
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -574,8 +563,7 @@ def test_header_capture_is_collection_only_and_validated_before_execution(
 def test_progress_never_enters_json_or_markdown_files(tmp_path, monkeypatch, report):
     stub_runner(monkeypatch, report)
     markdown = tmp_path / "report.md"
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -607,12 +595,12 @@ def test_runner_validation_error_is_configuration_error_without_private_details(
         raise ValueError(message)
 
     monkeypatch.setattr(
-        f"insomnia_run.main.InsoRunner.{command.replace('-', '_')}", invalid
+        f"insomnia_run.engine.InsoRunner.{command.replace('-', '_')}", invalid
     )
     args = [command, "-w", "fixture"]
     if legacy_json:
         args.extend(["--output-format", "json"])
-    result = CliRunner().invoke(app, args)
+    result = invoke_cli(args)
 
     assert result.exit_code == 2
     assert "private sentinel" not in result.stdout + result.stderr
@@ -634,9 +622,7 @@ def test_action_control_file_destination_is_rejected_before_execution(
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "temp"))
     monkeypatch.setenv("GITHUB_OUTPUT", str(control))
 
-    result = CliRunner().invoke(
-        app, [command, "-w", "fixture", "--json-output", str(control)]
-    )
+    result = invoke_cli([command, "-w", "fixture", "--json-output", str(control)])
 
     assert result.exit_code == 2
     assert observed == []
@@ -661,8 +647,7 @@ def test_destination_symlink_swap_is_rejected_after_execution(
         directory.symlink_to(outside, target_is_directory=True)
 
     stub_runner(monkeypatch, report, during_run=swap_destination)
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -685,8 +670,7 @@ def test_progress_uses_stderr_for_the_action_file_protocol(
     stub_runner(monkeypatch, report)
     markdown = tmp_path / "report.md"
 
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -706,20 +690,20 @@ def test_progress_uses_stderr_for_the_action_file_protocol(
 
 def test_progress_heartbeat_uses_only_trusted_elapsed_time(monkeypatch, report):
     heartbeat_seen = threading.Event()
-    from insomnia_run import main as cli
+    from insomnia_run import engine
 
-    echo = cli.typer.echo
+    echo = engine._echo
 
     def capture_echo(message, **kwargs):
         echo(message, **kwargs)
         if str(message).startswith("Inso is running ("):
             heartbeat_seen.set()
 
-    monkeypatch.setattr(cli.typer, "echo", capture_echo)
-    monkeypatch.setattr(cli, "_PROGRESS_INTERVAL_SECONDS", 0.001)
+    monkeypatch.setattr(engine, "_echo", capture_echo)
+    monkeypatch.setattr(engine, "_PROGRESS_INTERVAL_SECONDS", 0.001)
     stub_runner(monkeypatch, report, during_run=lambda: heartbeat_seen.wait(2))
 
-    result = CliRunner().invoke(app, ["run-collection", "-w", "fixture", "--progress"])
+    result = invoke_cli(["run-collection", "-w", "fixture", "--progress"])
 
     assert result.exit_code == 0, result.output
     assert heartbeat_seen.is_set()
@@ -748,7 +732,7 @@ def test_annotations_are_bounded_escaped_and_separate_from_json(
     if legacy_json:
         args.extend(["--output-format", "json"])
 
-    result = CliRunner().invoke(app, args)
+    result = invoke_cli(args)
 
     assert result.exit_code == 1, result.output
     annotations = result.stdout if legacy_json else result.stderr
@@ -769,7 +753,7 @@ def test_annotations_and_progress_are_disabled_by_default(monkeypatch, report):
     report.results[0].status = InsoStatus.FAIL
     stub_runner(monkeypatch, report)
 
-    result = CliRunner().invoke(app, ["run-collection", "-w", "fixture"])
+    result = invoke_cli(["run-collection", "-w", "fixture"])
 
     assert result.exit_code == 1
     assert result.stderr == ""
@@ -780,8 +764,8 @@ def test_annotations_and_progress_are_disabled_by_default(monkeypatch, report):
 def test_empty_header_capture_does_not_enable_full_data(monkeypatch, report):
     observed = stub_runner(monkeypatch, report)
 
-    result = CliRunner().invoke(
-        app, ["run-collection", "-w", "fixture", "--capture-response-headers", ""]
+    result = invoke_cli(
+        ["run-collection", "-w", "fixture", "--capture-response-headers", ""]
     )
 
     assert result.exit_code == 0, result.output
@@ -794,29 +778,26 @@ def test_inherited_proxy_credentials_are_redacted(monkeypatch, report):
     report.results[0].description = password
     stub_runner(monkeypatch, report)
 
-    result = CliRunner().invoke(
-        app, ["run-collection", "-w", "fixture", "--output-format", "json"]
-    )
+    result = invoke_cli(["run-collection", "-w", "fixture", "--output-format", "json"])
 
     assert result.exit_code == 0, result.output
     assert password not in result.stdout + result.stderr
 
 
 def test_junit_write_error_does_not_block_other_reports(tmp_path, monkeypatch, report):
-    from insomnia_run import main as cli
+    from insomnia_run import engine
 
-    write = cli.write_report_file
+    write = engine.write_report_file
 
     def block_junit(path, text, **kwargs):
         if str(path).endswith(".xml"):
             raise PermissionError("private" + " diagnostic")
         return write(path, text, **kwargs)
 
-    monkeypatch.setattr(cli, "write_report_file", block_junit)
+    monkeypatch.setattr(engine, "write_report_file", block_junit)
     stub_runner(monkeypatch, report)
     destination = tmp_path / "report.json"
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -839,9 +820,7 @@ def test_junit_write_error_does_not_block_other_reports(tmp_path, monkeypatch, r
 def test_file_reports_are_private(tmp_path, monkeypatch, report, command):
     stub_runner(monkeypatch, report, command=command.replace("-", "_"))
     destination = tmp_path / "report.json"
-    result = CliRunner().invoke(
-        app, [command, "-w", "fixture", "--json-output", str(destination)]
-    )
+    result = invoke_cli([command, "-w", "fixture", "--json-output", str(destination)])
 
     assert result.exit_code == 0, result.output
     assert os.stat(destination).st_mode & 0o777 == 0o600
@@ -854,12 +833,11 @@ def test_rendering_failure_preserves_normalized_json(
     def fail_render(*args, **kwargs):
         raise ValueError("private" + " rendering diagnostic")
 
-    monkeypatch.setattr(f"insomnia_run.main.Reporter.{renderer}", fail_render)
+    monkeypatch.setattr(f"insomnia_run.engine.Reporter.{renderer}", fail_render)
     stub_runner(monkeypatch, report)
     destination = tmp_path / "report.json"
 
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -884,8 +862,7 @@ def test_url_form_environment_override_values_are_redacted(monkeypatch, report):
     report.results[0].description = f"{first} {second}"
     stub_runner(monkeypatch, report)
 
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
@@ -909,7 +886,7 @@ def test_missing_distribution_metadata_has_a_stable_version_fallback(monkeypatch
         raise PackageNotFoundError(name)
 
     monkeypatch.setattr("importlib.metadata.version", unavailable)
-    result = CliRunner().invoke(app, ["--version"])
+    result = invoke_cli(["--version"])
 
     assert result.exit_code == 0
     assert result.stdout == "insomnia-run unknown\n"
@@ -945,8 +922,7 @@ def test_importing_main_defers_importlib_metadata():
 
 def test_malformed_proxy_does_not_disclose_parser_details(monkeypatch, report):
     stub_runner(monkeypatch, report)
-    result = CliRunner().invoke(
-        app,
+    result = invoke_cli(
         [
             "run-collection",
             "-w",
