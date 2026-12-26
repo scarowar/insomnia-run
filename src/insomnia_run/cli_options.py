@@ -1,39 +1,29 @@
 """CLI option declarations shared by the two execution commands."""
 
+import argparse
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import re
 from typing import Any
 
-import click
-from typer.core import TyperCommand, TyperOption
+_ASCII_INT_RE = re.compile(r"\A[+-]?\d+\Z", re.ASCII)
 
 
-@dataclass
-class ReportOptions:
-    workflow_url: str | None = None
-    output_format: str | None = None
-    include_raw_output: bool = False
-    junit_output: str | None = None
-    json_output: str | None = None
-    markdown_output: str | None = None
-    raw_output_file: str | None = None
-    redact_value: list[str] | None = None
-    progress: bool = False
-    annotations: bool = False
+def _min_int(minimum: int) -> Callable[[str], int]:
+    def _parse(value: str) -> int:
+        if _ASCII_INT_RE.fullmatch(value) is None:
+            raise argparse.ArgumentTypeError(f"must be an integer >= {minimum}")
+        try:
+            parsed = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"must be an integer >= {minimum}"
+            ) from None
+        if parsed < minimum:
+            raise argparse.ArgumentTypeError(f"must be an integer >= {minimum}")
+        return parsed
 
-    @property
-    def destinations(self) -> dict[str, str | None]:
-        return {
-            "JUnit": self.junit_output,
-            "JSON": self.json_output,
-            "Markdown": self.markdown_output,
-            "raw": self.raw_output_file,
-        }
-
-
-def _collect_option(ctx: click.Context, option: click.Parameter, value: Any) -> None:
-    if option.multiple:
-        value = list(value) or None
-    ctx.meta.setdefault("run_options", {})[option.name] = value
+    return _parse
 
 
 @dataclass(frozen=True)
@@ -45,27 +35,8 @@ class _Option:
     multiple: bool = False
     required: bool = False
 
-    def parameter(self, name: str, help_override: str | None) -> TyperOption:
-        value_type: Any = str
-        if self.minimum is not None:
-            value_type = click.IntRange(min=self.minimum)
-        elif isinstance(self.default, bool):
-            value_type = bool
-        return TyperOption(
-            param_decls=[name, *self.flags.split()],
-            help=help_override or self.help,
-            default=self.default,
-            type=value_type,
-            is_flag=isinstance(self.default, bool),
-            required=self.required,
-            multiple=self.multiple,
-            show_default=True,
-            expose_value=False,
-            callback=_collect_option,
-        )
 
-
-_OPTIONS = {
+_OPTIONS: dict[str, _Option] = {
     "working_dir": _Option(
         "--working-dir -w",
         "Path to an Insomnia export, legacy Git Sync repository root, or app-data directory",
@@ -152,82 +123,113 @@ _OPTIONS = {
     "keep_file": _Option("--keep-file", "Keep generated test file", default=False),
 }
 
+COLLECTION_OPTIONS: tuple[str, ...] = (
+    "working_dir",
+    "identifier",
+    "environment",
+    "request_name_pattern",
+    "item",
+    "globals",
+    "delay_request",
+    "request_timeout",
+    "iteration_count",
+    "iteration_data",
+    "env_var",
+    "bail",
+    "disable_cert_validation",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "data_folders",
+    "verbose",
+    "execution_timeout",
+    "workflow_url",
+    "output_format",
+    "include_raw_output",
+    "junit_output",
+    "json_output",
+    "markdown_output",
+    "raw_output_file",
+    "redact_value",
+    "capture_response_headers",
+    "progress",
+    "annotations",
+)
 
-class _RunCommand(TyperCommand):
-    option_names: tuple[str, ...] = ()
-    help_overrides: dict[str, str] = {}
+TEST_OPTIONS: tuple[str, ...] = (
+    "working_dir",
+    "identifier",
+    "environment",
+    "test_name_pattern",
+    "bail",
+    "keep_file",
+    "request_timeout",
+    "disable_cert_validation",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "data_folders",
+    "verbose",
+    "execution_timeout",
+    "workflow_url",
+    "output_format",
+    "include_raw_output",
+    "junit_output",
+    "json_output",
+    "markdown_output",
+    "raw_output_file",
+    "redact_value",
+    "progress",
+    "annotations",
+)
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.params.extend(
-            _OPTIONS[name].parameter(name, self.help_overrides.get(name))
-            for name in self.option_names
-        )
-
-
-class CollectionCommand(_RunCommand):
-    option_names = (
-        "working_dir",
-        "identifier",
-        "environment",
-        "request_name_pattern",
-        "item",
-        "globals",
-        "delay_request",
-        "request_timeout",
-        "iteration_count",
-        "iteration_data",
-        "env_var",
-        "bail",
-        "disable_cert_validation",
-        "https_proxy",
-        "http_proxy",
-        "no_proxy",
-        "data_folders",
-        "verbose",
-        "execution_timeout",
-        "workflow_url",
-        "output_format",
-        "include_raw_output",
-        "junit_output",
-        "json_output",
-        "markdown_output",
-        "raw_output_file",
-        "redact_value",
-        "capture_response_headers",
-        "progress",
-        "annotations",
-    )
+TEST_HELP_OVERRIDES: dict[str, str] = {
+    "identifier": "Test suite or API spec ID",
+    "data_folders": "Folders Insomnia can access",
+}
 
 
-class TestCommand(_RunCommand):
-    option_names = (
-        "working_dir",
-        "identifier",
-        "environment",
-        "test_name_pattern",
-        "bail",
-        "keep_file",
-        "request_timeout",
-        "disable_cert_validation",
-        "https_proxy",
-        "http_proxy",
-        "no_proxy",
-        "data_folders",
-        "verbose",
-        "execution_timeout",
-        "workflow_url",
-        "output_format",
-        "include_raw_output",
-        "junit_output",
-        "json_output",
-        "markdown_output",
-        "raw_output_file",
-        "redact_value",
-        "progress",
-        "annotations",
-    )
-    help_overrides = {
-        "identifier": "Test suite or API spec ID",
-        "data_folders": "Folders Insomnia can access",
-    }
+def add_run_options(
+    parser: argparse.ArgumentParser,
+    option_names: tuple[str, ...],
+    help_overrides: Mapping[str, str] | None = None,
+) -> None:
+    overrides = help_overrides or {}
+    for name in option_names:
+        opt = _OPTIONS[name]
+        flags = opt.flags.split()
+        help_text = overrides.get(name, opt.help)
+        if isinstance(opt.default, bool):
+            parser.add_argument(
+                *flags,
+                dest=name,
+                action="store_true",
+                default=False,
+                help=help_text,
+            )
+        elif opt.multiple:
+            parser.add_argument(
+                *flags,
+                dest=name,
+                action="append",
+                default=None,
+                help=help_text,
+            )
+        elif opt.minimum is not None:
+            parser.add_argument(
+                *flags,
+                dest=name,
+                type=_min_int(opt.minimum),
+                default=opt.default,
+                required=opt.required,
+                help=help_text,
+            )
+        else:
+            parser.add_argument(
+                *flags,
+                dest=name,
+                type=str,
+                default=opt.default,
+                required=opt.required,
+                help=help_text,
+            )

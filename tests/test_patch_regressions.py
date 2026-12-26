@@ -481,7 +481,7 @@ def test_action_summary_preserves_crlf_and_bare_cr_bytes_when_reused(
 def test_finalize_report_result_marks_markdown_unreusable_when_file_write_fails(
     tmp_path,
 ):
-    from insomnia_run.main import _finalize_report_result, _report_redactor
+    from insomnia_run.engine import finalize_report_result, report_redactor
 
     report = InsoRunReport(
         plan_end=1,
@@ -491,7 +491,7 @@ def test_finalize_report_result_marks_markdown_unreusable_when_file_write_fails(
     )
     bad_md = tmp_path / "md_dir"
     bad_md.mkdir()
-    result = _finalize_report_result(
+    result = finalize_report_result(
         report,
         workflow_url=None,
         include_raw_output=False,
@@ -502,7 +502,7 @@ def test_finalize_report_result_marks_markdown_unreusable_when_file_write_fails(
             "JUnit": None,
             "raw": None,
         },
-        redactor=_report_redactor([]),
+        redactor=report_redactor([]),
         annotations=False,
         emit_markdown=False,
     )

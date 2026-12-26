@@ -9,9 +9,8 @@ import sys
 import time
 
 import pytest
-from typer.testing import CliRunner
 
-from insomnia_run.main import app
+from _cli_helper import invoke_cli
 from insomnia_run.runner import InsoConfigurationError, InsoRunner
 
 
@@ -76,7 +75,7 @@ def test_cli_errors_redact_diagnostics_with_or_without_raw_publication(
     if include_raw:
         args.append("--include-raw-output")
 
-    result = CliRunner().invoke(app, args)
+    result = invoke_cli(args)
 
     assert result.exit_code == 3, result.output
     payload = json.loads(result.stderr)
@@ -97,9 +96,7 @@ def test_cli_errors_redact_diagnostics_with_or_without_raw_publication(
 def test_cli_reports_preserve_unicode_and_replace_invalid_bytes(fake_inso, command):
     fake_inso(stdout=b"1..1\nok 1 - caf\xc3\xa9 \xff\n")
 
-    result = CliRunner().invoke(
-        app, [command, "-w", "fixture", "--output-format", "json"]
-    )
+    result = invoke_cli([command, "-w", "fixture", "--output-format", "json"])
 
     assert result.exit_code == 0, result.output
     assert json.loads(result.stderr)["results"][0]["description"] == "caf\u00e9 \ufffd"
@@ -116,9 +113,7 @@ def test_successful_process_with_missing_or_incomplete_tap_fails_cli(
 ):
     fake_inso(stdout=output.encode())
 
-    result = CliRunner().invoke(
-        app, [command, "-w", "fixture", "--output-format", "json"]
-    )
+    result = invoke_cli([command, "-w", "fixture", "--output-format", "json"])
 
     assert result.exit_code == 3, result.output
     payload = json.loads(result.stderr)
@@ -130,9 +125,7 @@ def test_successful_process_with_missing_or_incomplete_tap_fails_cli(
 def test_successful_collection_without_assertions_has_a_neutral_empty_report(fake_inso):
     fake_inso(stdout=b"[network] Response succeeded\n")
 
-    result = CliRunner().invoke(
-        app, ["run-collection", "-w", "fixture", "--output-format", "json"]
-    )
+    result = invoke_cli(["run-collection", "-w", "fixture", "--output-format", "json"])
 
     assert result.exit_code == 0, result.output
     assert json.loads(result.stderr)["results"] == []
@@ -142,9 +135,7 @@ def test_successful_collection_without_assertions_has_a_neutral_empty_report(fak
 
 
 def test_test_suite_requires_tap_even_when_the_process_exits_successfully(fake_inso):
-    result = CliRunner().invoke(
-        app, ["run-test", "-w", "fixture", "--output-format", "json"]
-    )
+    result = invoke_cli(["run-test", "-w", "fixture", "--output-format", "json"])
 
     assert result.exit_code == 3, result.output
     payload = json.loads(result.stderr)

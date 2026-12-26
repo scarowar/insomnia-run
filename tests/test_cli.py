@@ -6,9 +6,8 @@ from unittest.mock import patch
 from xml.etree import ElementTree
 
 import pytest
-from typer.testing import CliRunner
 
-from insomnia_run.main import app
+from _cli_helper import invoke_cli
 from insomnia_run.models import InsoResult, InsoRunReport, InsoStatus
 
 
@@ -67,7 +66,7 @@ def test_cli_startup_diagnostic_does_not_echo_os_error_details(command, error_ty
         "insomnia_run.runner.subprocess.Popen",
         side_effect=error_type(secret * 1000),
     ):
-        result = CliRunner().invoke(app, [command, "-w", "fixture"])
+        result = invoke_cli([command, "-w", "fixture"])
 
     assert result.exit_code == 2
     assert result.stdout == ""
@@ -109,8 +108,8 @@ def test_cli_reports_and_exit_codes(tmp_path, command, method, failed, include_r
     ]
     if include_raw:
         args.append("--include-raw-output")
-    with patch(f"insomnia_run.main.InsoRunner.{method}", return_value=report):
-        result = CliRunner().invoke(app, args)
+    with patch(f"insomnia_run.engine.InsoRunner.{method}", return_value=report):
+        result = invoke_cli(args)
 
     assert result.exit_code == int(failed), result.output
     payload = json.loads(result.stderr)
@@ -121,10 +120,8 @@ def test_cli_reports_and_exit_codes(tmp_path, command, method, failed, include_r
 
 
 def test_invalid_env_var_does_not_execute_inso():
-    with patch("insomnia_run.main.InsoRunner.run_collection") as run:
-        result = CliRunner().invoke(
-            app, ["run-collection", "-w", "fixture", "--env-var", "invalid"]
-        )
+    with patch("insomnia_run.engine.InsoRunner.run_collection") as run:
+        result = invoke_cli(["run-collection", "-w", "fixture", "--env-var", "invalid"])
 
     assert result.exit_code == 2
     run.assert_not_called()
@@ -132,11 +129,11 @@ def test_invalid_env_var_does_not_execute_inso():
 
 def test_junit_write_failure_does_not_return_success(tmp_path):
     with patch(
-        "insomnia_run.main.InsoRunner.run_collection",
+        "insomnia_run.engine.InsoRunner.run_collection",
         return_value=InsoRunReport(plan_end=0),
     ):
-        result = CliRunner().invoke(
-            app, ["run-collection", "-w", "fixture", "--junit-output", str(tmp_path)]
+        result = invoke_cli(
+            ["run-collection", "-w", "fixture", "--junit-output", str(tmp_path)]
         )
 
     assert result.exit_code == 2
@@ -187,7 +184,7 @@ def test_unexpected_cli_error_does_not_print_secret_locals():
 from unittest.mock import patch
 from insomnia_run.main import main
 
-with patch('insomnia_run.main.InsoRunner.run_collection', side_effect=RuntimeError('Unexpected failure')):
+with patch('insomnia_run.runner.InsoRunner.run_collection', side_effect=RuntimeError('Unexpected failure')):
     main()
 """
     result = subprocess.run(
@@ -228,7 +225,7 @@ def test_environment_override_occurrences_reach_inso_unchanged(tmp_path, monkeyp
     for override in overrides:
         args.extend(["--env-var", override])
 
-    result = CliRunner().invoke(app, args)
+    result = invoke_cli(args)
 
     assert result.exit_code == 0, result.output
     arguments = json.loads(captured.read_text())
@@ -240,11 +237,11 @@ def test_environment_override_occurrences_reach_inso_unchanged(tmp_path, monkeyp
 @pytest.mark.parametrize("count", ["0", "-1"])
 def test_invalid_iteration_count_is_rejected_before_execution(count):
     with patch(
-        "insomnia_run.main.InsoRunner.run_collection",
+        "insomnia_run.engine.InsoRunner.run_collection",
         return_value=InsoRunReport(plan_end=0),
     ) as run:
-        result = CliRunner().invoke(
-            app, ["run-collection", "-w", "fixture", "--iteration-count", count]
+        result = invoke_cli(
+            ["run-collection", "-w", "fixture", "--iteration-count", count]
         )
 
     assert result.exit_code == 2
@@ -254,9 +251,7 @@ def test_invalid_iteration_count_is_rejected_before_execution(count):
 def test_invalid_env_var_error_does_not_echo_a_secret_value():
     secret = "PRIVACY_SENTINEL_WITHOUT_EQUALS"
 
-    result = CliRunner().invoke(
-        app, ["run-collection", "-w", "fixture", "--env-var", secret]
-    )
+    result = invoke_cli(["run-collection", "-w", "fixture", "--env-var", secret])
 
     assert result.exit_code == 2
     assert secret not in result.output
@@ -283,23 +278,21 @@ def test_invalid_numeric_limits_are_rejected_before_execution(
     command, method, option, value
 ):
     with patch(
-        f"insomnia_run.main.InsoRunner.{method}",
+        f"insomnia_run.engine.InsoRunner.{method}",
         return_value=InsoRunReport(plan_end=0),
     ) as run:
-        result = CliRunner().invoke(app, [command, "-w", "fixture", option, value])
+        result = invoke_cli([command, "-w", "fixture", option, value])
 
     assert result.exit_code == 2
     run.assert_not_called()
 
 
 def test_repeated_cli_invocations_do_not_reuse_options():
-    runner = CliRunner()
     with patch(
-        "insomnia_run.main.InsoRunner.run_collection",
+        "insomnia_run.engine.InsoRunner.run_collection",
         return_value=InsoRunReport(plan_end=0),
     ) as execute:
-        first = runner.invoke(
-            app,
+        first = invoke_cli(
             [
                 "run-collection",
                 "-w",
@@ -309,9 +302,9 @@ def test_repeated_cli_invocations_do_not_reuse_options():
                 "MODE=one",
                 "--env-var",
                 "MODE=two",
-            ],
+            ]
         )
-        second = runner.invoke(app, ["run-collection", "-w", "second.yaml"])
+        second = invoke_cli(["run-collection", "-w", "second.yaml"])
     assert first.exit_code == second.exit_code == 0
     first_options, second_options = [call.args[0] for call in execute.call_args_list]
     assert first_options.bail
@@ -319,3 +312,51 @@ def test_repeated_cli_invocations_do_not_reuse_options():
     assert second_options.working_dir == "second.yaml"
     assert not second_options.bail
     assert second_options.env_var is None
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["SECRET_COMMAND_CANARY"],
+        ["run-collection", "-w", "fixture", "--unknown-SECRET_FLAG_CANARY"],
+        ["run-collection", "-w", "fixture", "--delay-request", "SECRET_INT_CANARY"],
+        ["run-collection", "-w", "fixture", "--bail=SECRET_BOOL_CANARY"],
+        ["--ver=SECRET_ROOT_CANARY"],
+    ],
+)
+def test_argparse_errors_never_echo_secret_canaries(args):
+    result = invoke_cli(args)
+    assert result.exit_code == 2
+    assert "CANARY" not in result.stdout
+    assert "CANARY" not in result.stderr
+
+
+def test_sanitize_argparse_error_handles_all_four_templates():
+    from insomnia_run.main import _sanitize_argparse_error
+
+    secret = "SECRET_TEMPLATE_CANARY"
+    samples = [
+        f"unrecognized arguments: --flag={secret}\nextra",
+        f"argument --num: invalid int value: '{secret}'",
+        f"argument command: invalid choice: '{secret}' (choose from 'run-collection', 'run-test')",
+        f"argument --bail: ignored explicit argument '{secret}'",
+    ]
+    for sample in samples:
+        sanitized = _sanitize_argparse_error(sample)
+        assert secret not in sanitized
+
+
+def test_cli_modules_do_not_import_removed_frameworks():
+    code = (
+        "import sys; "
+        "import insomnia_run.main, insomnia_run.engine, insomnia_run.action_runtime; "
+        "forbidden = [m for m in ('typer', 'click', 'rich', 'pydantic') if m in sys.modules]; "
+        "assert not forbidden, forbidden"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

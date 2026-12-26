@@ -1,0 +1,354 @@
+"""Core execution, redaction, rendering, and report-writing pipeline."""
+
+import os
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from .models import InsoCollectionOptions, InsoRunReport, InsoStatus, InsoTestOptions
+from .privacy import PROXY_ENV_VARS, Redactor, proxy_credentials
+from .publication import failure_annotations
+from .report_files import validate_destination, write_report_file
+from .reporter import Reporter, _DEFAULT_GENERATE_MARKDOWN
+from .runner import InsoConfigurationError, InsoRunner
+
+SUPPORTED_OUTPUT_FORMATS = frozenset({"json"})
+_PROGRESS_INTERVAL_SECONDS = 15
+_MSG_UNABLE_TO_EXECUTE = (
+    "Unable to execute Inso CLI. Check installation and executable permissions."
+)
+_MSG_LEGACY_VERBOSE = "Legacy run-test does not support --verbose because script logs can spoof TAP results."
+_MSG_INVALID_CONFIG = "Invalid Inso configuration. Check command options."
+_KEY_RAW_OUTPUT = "raw_output"
+
+
+class InsoStartupError(RuntimeError):
+    """Inso binary could not be executed."""
+
+
+@dataclass
+class ReportOptions:
+    workflow_url: str | None = None
+    output_format: str | None = None
+    include_raw_output: bool = False
+    junit_output: str | None = None
+    json_output: str | None = None
+    markdown_output: str | None = None
+    raw_output_file: str | None = None
+    redact_value: list[str] | None = None
+    progress: bool = False
+    annotations: bool = False
+
+    @property
+    def destinations(self) -> dict[str, str | None]:
+        return {
+            "JUnit": self.junit_output,
+            "JSON": self.json_output,
+            "Markdown": self.markdown_output,
+            "raw": self.raw_output_file,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RunOutcome:
+    exit_code: int
+    markdown_reusable: bool
+
+
+def _echo(message: str, *, err: bool = False, nl: bool = True) -> None:
+    stream = sys.stderr if err else sys.stdout
+    stream.write(f"{message}\n" if nl else message)
+    stream.flush()
+
+
+def _write_destination_error(name: str) -> str:
+    return f"Unable to write {name} report. Check destination paths and permissions."
+
+
+def validate_output_format(output_format: Optional[str]) -> None:
+    if not output_format:
+        return
+    if output_format.lower() not in SUPPORTED_OUTPUT_FORMATS:
+        raise InsoConfigurationError(
+            f"Unsupported output format: '{output_format}'. Currently supported: json"
+        )
+
+
+def emit_machine_readable_output(
+    report: Any, output_format: Optional[str], *, include_raw_output: bool = False
+) -> None:
+    """Emit JSON to stderr, leaving stdout for Markdown."""
+    if not output_format:
+        return
+    validate_output_format(output_format)
+    if output_format.lower() == "json":
+        json_report = report.model_dump_json(
+            indent=2, exclude=None if include_raw_output else {_KEY_RAW_OUTPUT}
+        )
+        _echo(json_report, err=True)
+
+
+def validate_report_destinations(
+    destinations: Mapping[str, Optional[str]],
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    for name, path in destinations.items():
+        if path is None:
+            continue
+        others = [
+            other
+            for other_name, other in destinations.items()
+            if other_name != name and other is not None
+        ]
+        try:
+            validate_destination(path, environ=environ, other_paths=others)
+        except (OSError, ValueError):
+            raise InsoConfigurationError(_write_destination_error(name)) from None
+
+
+def report_redactor(
+    values: Optional[list[str]],
+    *,
+    env_vars: list[str] | Mapping[str, str] | None = None,
+    proxies: tuple[Optional[str], ...] = (),
+) -> Redactor:
+    secrets = list(values or [])
+    proxies += tuple(
+        os.environ.get(name) for name in PROXY_ENV_VARS if not name.startswith("INPUT_")
+    )
+    secrets.extend(proxy_credentials(proxies))
+    return Redactor(values=secrets, env_vars=env_vars)
+
+
+@contextmanager
+def _execution_progress(enabled: bool, *, err: bool) -> Iterator[None]:
+    if not enabled:
+        yield
+        return
+    started = time.monotonic()
+    stopped = threading.Event()
+
+    def heartbeat() -> None:
+        while not stopped.wait(_PROGRESS_INTERVAL_SECONDS):
+            _echo(
+                f"Inso is running ({int(time.monotonic() - started)}s elapsed).",
+                err=err,
+            )
+
+    _echo("Starting Inso execution.", err=err)
+    worker = threading.Thread(target=heartbeat, name="insomnia-progress", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        worker.join()
+        _echo(
+            f"Inso execution finished ({int(time.monotonic() - started)}s elapsed).",
+            err=err,
+        )
+
+
+def execute_report(
+    operation: Callable[[], InsoRunReport], *, progress: bool, json_stderr: bool
+) -> InsoRunReport:
+    try:
+        with _execution_progress(progress, err=not json_stderr):
+            return operation()
+    except OSError:
+        _echo(_MSG_UNABLE_TO_EXECUTE, err=True)
+        raise InsoStartupError("Unable to execute Inso CLI.") from None
+    except InsoConfigurationError:
+        raise
+    except ValueError:
+        raise InsoConfigurationError(_MSG_INVALID_CONFIG) from None
+
+
+def _render_markdown_safely(
+    reporter: Reporter,
+    report: InsoRunReport,
+    *,
+    workflow_url: Optional[str],
+    include_raw_output: bool,
+) -> tuple[str, bool, bool]:
+    try:
+        if (
+            "generate_markdown" not in reporter.__dict__
+            and type(reporter).generate_markdown is _DEFAULT_GENERATE_MARKDOWN
+        ):
+            rendered = reporter._render_markdown(
+                report,
+                workflow_url=workflow_url,
+                include_raw_output=include_raw_output,
+            )
+            return rendered.text, rendered.truncated, False
+        markdown = reporter.generate_markdown(
+            report,
+            workflow_url=workflow_url,
+            include_raw_output=include_raw_output,
+        )
+        return markdown, True, False
+    except (OSError, ValueError):
+        return "Unable to generate Markdown report.", True, True
+
+
+def _write_report_files(
+    destinations: Mapping[str, Optional[str]],
+    serializers: Mapping[str, Callable[[], str]],
+    *,
+    json_stderr: bool,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    write_failed = False
+    for name, path in destinations.items():
+        if path is None:
+            continue
+        try:
+            write_report_file(
+                path,
+                serializers[name](),
+                environ=environ,
+                other_paths=[
+                    other
+                    for other_name, other in destinations.items()
+                    if other_name != name and other is not None
+                ],
+            )
+        except (OSError, ValueError):
+            _echo(_write_destination_error(name), err=not json_stderr)
+            write_failed = True
+    return write_failed
+
+
+def emit_annotations(report: InsoRunReport, *, err: bool) -> None:
+    messages = [report.run_error.message] if report.run_error else []
+    contexts = {}
+    for execution in report.executions:
+        label = execution.name
+        if execution.iteration is not None:
+            label += f" / Iteration {execution.iteration + 1}"
+        contexts[execution.id] = label
+    for result in report.results:
+        if result.status != InsoStatus.FAIL:
+            continue
+        message = (
+            f"{result.description}: {result.message}"
+            if result.message
+            else result.description
+        )
+        if result.execution_id in contexts:
+            message = f"{contexts[result.execution_id]}: {message}"
+        messages.append(message)
+    for command in failure_annotations(messages):
+        _echo(command, err=err)
+
+
+def finalize_report_result(
+    report: InsoRunReport,
+    *,
+    workflow_url: Optional[str],
+    include_raw_output: bool,
+    output_format: Optional[str],
+    destinations: Mapping[str, Optional[str]],
+    redactor: Redactor,
+    annotations: bool,
+    emit_markdown: bool = True,
+    trusted_workflow_url: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> RunOutcome:
+    reporter = Reporter()
+    report = report.model_copy(update={"run_error": report.evidence_error})
+    if not include_raw_output and not destinations.get("raw"):
+        report = report.model_copy(update={_KEY_RAW_OUTPUT: None})
+    report = redactor.redact_report(report)
+    if report.raw_output:
+        # Redact complete values before a byte boundary can split a credential.
+        report.raw_output = report.raw_output.encode("utf-8")[-1024 * 1024 :].decode(
+            "utf-8", errors="ignore"
+        )
+    emit_machine_readable_output(
+        report, output_format, include_raw_output=include_raw_output
+    )
+    if workflow_url and not trusted_workflow_url:
+        workflow_url = redactor.redact(workflow_url)
+    markdown, truncated, write_failed = _render_markdown_safely(
+        reporter,
+        report,
+        workflow_url=workflow_url,
+        include_raw_output=include_raw_output,
+    )
+    if emit_markdown:
+        _echo(markdown, nl=False)
+    serializers: dict[str, Callable[[], str]] = {
+        "JUnit": lambda: reporter.generate_junit(report),
+        "JSON": lambda: (
+            report.model_dump_json(
+                indent=2, exclude=None if include_raw_output else {_KEY_RAW_OUTPUT}
+            )
+            + "\n"
+        ),
+        "Markdown": lambda: markdown,
+        "raw": lambda: report.raw_output or "",
+    }
+    files_failed = _write_report_files(
+        destinations, serializers, json_stderr=bool(output_format), environ=environ
+    )
+    if annotations:
+        emit_annotations(report, err=not bool(output_format))
+    exit_code = 2 if (write_failed or files_failed) else report.exit_code
+    return RunOutcome(
+        exit_code=exit_code,
+        markdown_reusable=not write_failed and not files_failed and not truncated,
+    )
+
+
+def execute_run(
+    options: InsoCollectionOptions | InsoTestOptions,
+    reporting: ReportOptions,
+    *,
+    verified_version: str | None = None,
+    emit_markdown: bool = True,
+    trusted_workflow_url: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> RunOutcome:
+    validate_output_format(reporting.output_format)
+    validate_report_destinations(reporting.destinations, environ=environ)
+    if isinstance(options, InsoTestOptions) and options.verbose:
+        raise InsoConfigurationError(_MSG_LEGACY_VERBOSE)
+    redactor = report_redactor(
+        reporting.redact_value,
+        env_vars=options.env_var
+        if isinstance(options, InsoCollectionOptions)
+        else None,
+        proxies=(options.http_proxy, options.https_proxy),
+    )
+    runner = InsoRunner(verified_version=verified_version, redactor=redactor)
+    try:
+        report = execute_report(
+            lambda: (
+                runner.run_collection(options)
+                if isinstance(options, InsoCollectionOptions)
+                else runner.run_test(options)
+            ),
+            progress=reporting.progress,
+            json_stderr=bool(reporting.output_format),
+        )
+    except InsoStartupError:
+        return RunOutcome(exit_code=2, markdown_reusable=False)
+    return finalize_report_result(
+        report,
+        workflow_url=reporting.workflow_url,
+        include_raw_output=reporting.include_raw_output,
+        output_format=reporting.output_format,
+        destinations=reporting.destinations,
+        redactor=redactor,
+        annotations=reporting.annotations,
+        emit_markdown=emit_markdown,
+        trusted_workflow_url=trusted_workflow_url,
+        environ=environ,
+    )

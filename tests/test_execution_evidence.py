@@ -3,9 +3,8 @@ from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 
 import pytest
-import typer
 
-from insomnia_run.main import _execute_report
+from insomnia_run.engine import execute_report
 from insomnia_run.models import InsoCollectionOptions, InsoTestOptions
 from insomnia_run.runner import InsoConfigurationError, InsoRunner
 
@@ -204,9 +203,9 @@ def test_legacy_verbose_diagnostic_survives_execution_boundary(monkeypatch):
     options = InsoTestOptions(working_dir="private-working-directory", verbose=True)
 
     with pytest.raises(
-        typer.BadParameter, match="Legacy run-test does not support --verbose"
+        InsoConfigurationError, match="Legacy run-test does not support --verbose"
     ):
-        _execute_report(
+        execute_report(
             lambda: runner.run_test(options), progress=False, json_stderr=False
         )
 
