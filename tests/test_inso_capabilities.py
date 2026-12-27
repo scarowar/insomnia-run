@@ -200,10 +200,21 @@ def test_capability_cache_resists_directory_swap_to_outside_root(tmp_path, monke
     (outside / ".capability-cache.json").write_text(
         json.dumps({"fingerprint": fingerprint, "native_report": False})
     )
-    cache_dir.rename(root / "moved")
-    cache_dir.symlink_to(outside, target_is_directory=True)
+    original_open_child_dir = InsoRunner._open_child_dir
+    swapped = False
+
+    def swap_then_open(parent_fd, name, flags, *, create):
+        nonlocal swapped
+        if not swapped and name == cache_dir.name:
+            swapped = True
+            cache_dir.rename(root / "moved")
+            cache_dir.symlink_to(outside, target_is_directory=True)
+        return original_open_child_dir(parent_fd, name, flags, create=create)
+
+    monkeypatch.setattr(InsoRunner, "_open_child_dir", staticmethod(swap_then_open))
 
     assert runner._supports_native_report() is True
+    assert swapped is True
     assert len(calls) == 1
     assert (
         json.loads((outside / ".capability-cache.json").read_text())["native_report"]

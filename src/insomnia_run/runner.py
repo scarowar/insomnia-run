@@ -409,7 +409,7 @@ class InsoRunner:
                 "'inso run collection --help' succeeds, then retry."
             )
         supported = bool(re.search(r"^\s+(?:-\w,\s+)?--output\b", result.stdout, re.M))
-        if fingerprint is not None:
+        if fingerprint is not None and self._inso_fingerprint() == fingerprint:
             self._write_capability_cache(fingerprint, supported)
         return supported
 

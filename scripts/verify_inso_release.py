@@ -171,7 +171,13 @@ def _stat_reuse_target(install_dir: Path) -> os.stat_result:
 def _record_reuse_marker(install_dir: Path, version: str) -> None:
     st = _stat_reuse_target(install_dir)
     payload = json.dumps(
-        {"version": version, "size": st.st_size, "mtime_ns": st.st_mtime_ns},
+        {
+            "version": version,
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "ctime_ns": st.st_ctime_ns,
+            "ino": st.st_ino,
+        },
         separators=(",", ":"),
     ).encode("utf-8")
     temp_name = f".verified-{secrets.token_hex(8)}"
@@ -207,6 +213,8 @@ def _check_reuse_marker(install_dir: Path, version: str) -> bool:
         and data.get("version") == version
         and data.get("size") == st.st_size
         and data.get("mtime_ns") == st.st_mtime_ns
+        and data.get("ctime_ns") == st.st_ctime_ns
+        and data.get("ino") == st.st_ino
     )
 
 
@@ -292,7 +300,14 @@ def _scratch_subdir(parent: int, prefix: str) -> Iterator[tuple[str, int]]:
     name = f"{prefix}{secrets.token_hex(12)}"
     os.mkdir(name, mode=0o700, dir_fd=parent)
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-    scratch_fd = os.open(name, flags, dir_fd=parent)
+    try:
+        scratch_fd = os.open(name, flags, dir_fd=parent)
+    except BaseException:
+        try:
+            os.rmdir(name, dir_fd=parent)
+        except OSError:
+            pass
+        raise
     try:
         yield name, scratch_fd
     finally:
@@ -346,9 +361,9 @@ def _download_and_stage_binary(
             if extracted is None:
                 raise ValueError(BINARY_SHA_ERROR)
             os.replace(
-                f"{scratch_name}/{_INSO_BINARY_NAME}",
                 _INSO_BINARY_NAME,
-                src_dir_fd=parent,
+                _INSO_BINARY_NAME,
+                src_dir_fd=scratch_fd,
                 dst_dir_fd=parent,
             )
             if commit is not None:
