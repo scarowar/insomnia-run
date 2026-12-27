@@ -1241,11 +1241,14 @@ def test_staged_verified_binary_file_verifies_digest_and_preserves_prior(tmp_pat
     existing.write_bytes(b"prior-inso")
     existing.chmod(0o700)
 
-    with pytest.raises(ValueError, match="SHA-256"):
+    def _stage_and_commit():
         with runtime_bundle.staged_verified_binary_file(
             io.BytesIO(b"tampered"), digest, install_dir
         ) as commit:
             commit()
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        _stage_and_commit()
     assert existing.read_bytes() == b"prior-inso"
     assert sorted(p.name for p in install_dir.iterdir()) == ["inso"]
 
@@ -1257,3 +1260,56 @@ def test_staged_verified_binary_file_verifies_digest_and_preserves_prior(tmp_pat
     assert target == install_dir / "inso"
     assert target.read_bytes() == payload
     assert (target.stat().st_mode & 0o777) == 0o700
+
+
+def test_download_and_stage_binary_parent_swap_preserves_outside_scratch(
+    tmp_path, monkeypatch, capsys
+):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    binary = b"verified-inso"
+    raw = _make_tar_stream([("inso", binary, "file")]).getvalue()
+    archive_digest = hashlib.sha256(raw).hexdigest()
+    binary_digest = hashlib.sha256(binary).hexdigest()
+    source = tmp_path / "source.tar.xz"
+    source.write_bytes(raw)
+    original_extract = verify_inso_release.extract_single_binary_from_stream
+    outside_sentinel: Path | None = None
+
+    def extract_then_swap(stream, extract_dir, **kwargs):
+        nonlocal outside_sentinel
+        result = original_extract(stream, extract_dir, **kwargs)
+        mirrored = outside / extract_dir.name
+        mirrored.mkdir()
+        outside_sentinel = mirrored / "sentinel"
+        outside_sentinel.write_bytes(b"keep")
+        cache_dir.rename(runner / "previous")
+        cache_dir.symlink_to(outside, target_is_directory=True)
+        return result
+
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    monkeypatch.setattr(
+        verify_inso_release,
+        "extract_single_binary_from_stream",
+        extract_then_swap,
+    )
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=runner / "bin",
+        download_token_origin="",
+        download_origin=[],
+        offline_install=False,
+    )
+    with pytest.raises(ValueError, match="parent changed during writing"):
+        verify_inso_release._install_cached_release(
+            args, str(source), archive_digest, binary_digest=binary_digest
+        )
+    assert outside_sentinel is not None
+    assert outside_sentinel.read_bytes() == b"keep"
+    assert not (runner / "bin" / "inso").exists()
+    assert not capsys.readouterr().out

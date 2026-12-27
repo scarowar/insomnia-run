@@ -1,7 +1,7 @@
 """Install an Inso binary only from an explicitly verified release archive."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -10,8 +10,7 @@ import re
 import secrets
 import stat
 import tarfile
-import tempfile
-from typing import BinaryIO, Callable
+from typing import BinaryIO, Callable, Iterator
 import zipfile
 
 from install_runtime import download_archive
@@ -195,9 +194,11 @@ def _record_reuse_marker(install_dir: Path, version: str) -> None:
 
 def _check_reuse_marker(install_dir: Path, version: str) -> bool:
     st = _stat_reuse_target(install_dir)
-    with open_directory(install_dir.parent, create=False) as parent:
-        with regular_file(Path(_REUSE_MARKER), dir_fd=parent) as stream:
-            raw = stream.read(_REUSE_MARKER_MAX_BYTES + 1)
+    with (
+        open_directory(install_dir.parent, create=False) as parent,
+        regular_file(Path(_REUSE_MARKER), dir_fd=parent) as stream,
+    ):
+        raw = stream.read(_REUSE_MARKER_MAX_BYTES + 1)
     if len(raw) > _REUSE_MARKER_MAX_BYTES:
         return False
     data = json.loads(raw)
@@ -269,6 +270,35 @@ def _try_install_binary_from_cache(
         return None
 
 
+def _cleanup_scratch_subdir(parent: int, name: str, scratch_fd: int) -> None:
+    try:
+        with os.scandir(scratch_fd) as entries:
+            for entry in entries:
+                try:
+                    os.unlink(entry.name, dir_fd=scratch_fd)
+                except FileNotFoundError:
+                    pass
+    except OSError:
+        pass
+    os.close(scratch_fd)
+    try:
+        os.rmdir(name, dir_fd=parent)
+    except OSError:
+        pass
+
+
+@contextmanager
+def _scratch_subdir(parent: int, prefix: str) -> Iterator[tuple[str, int]]:
+    name = f"{prefix}{secrets.token_hex(12)}"
+    os.mkdir(name, mode=0o700, dir_fd=parent)
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    scratch_fd = os.open(name, flags, dir_fd=parent)
+    try:
+        yield name, scratch_fd
+    finally:
+        _cleanup_scratch_subdir(parent, name, scratch_fd)
+
+
 def _download_and_stage_binary(
     parent: int,
     args: argparse.Namespace,
@@ -278,24 +308,24 @@ def _download_and_stage_binary(
 ) -> None:
     temp_archive = args.cache_directory / f".insomnia-archive-{secrets.token_hex(12)}"
     with ExitStack() as stack:
-        extract_dir = Path(
-            stack.enter_context(
-                tempfile.TemporaryDirectory(
-                    prefix=".insomnia-extract-", dir=args.cache_directory
-                )
-            )
+        scratch_name, scratch_fd = stack.enter_context(
+            _scratch_subdir(parent, ".insomnia-extract-")
         )
+        extract_dir = args.cache_directory / scratch_name
         commit: Callable[[], Path] | None = None
         extracted: Path | None = None
 
         def _extract_and_verify(stream: BinaryIO) -> None:
             nonlocal commit, extracted
-            extracted = extract_single_binary_from_stream(stream, extract_dir)
+            extracted = extract_single_binary_from_stream(
+                stream, extract_dir, destination_dir_fd=scratch_fd
+            )
+            target = Path(_INSO_BINARY_NAME)
             if args.install_dir is None:
-                if sha256_file(extracted) != binary_digest:
+                if sha256_file(target, dir_fd=scratch_fd) != binary_digest:
                     raise ValueError(BINARY_SHA_ERROR)
                 return
-            source = stack.enter_context(regular_file(extracted))
+            source = stack.enter_context(regular_file(target, dir_fd=scratch_fd))
             commit = stack.enter_context(
                 staged_verified_binary_file(source, binary_digest, args.install_dir)
             )
@@ -316,7 +346,7 @@ def _download_and_stage_binary(
             if extracted is None:
                 raise ValueError(BINARY_SHA_ERROR)
             os.replace(
-                f"{extract_dir.name}/{_INSO_BINARY_NAME}",
+                f"{scratch_name}/{_INSO_BINARY_NAME}",
                 _INSO_BINARY_NAME,
                 src_dir_fd=parent,
                 dst_dir_fd=parent,
@@ -400,7 +430,7 @@ def _handle_reuse_mode(
         if not _check_reuse_marker(args.install_dir, args.inso_version):
             parser.exit(1, "Verified Inso binary is not reusable\n")
         return True
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         parser.exit(1, "Verified Inso binary is not reusable\n")
 
 

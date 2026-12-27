@@ -133,3 +133,80 @@ def test_capability_cache_fails_open_on_symlink_escape_or_corrupt_json(
     )
     assert runner2._supports_native_report() is True
     assert len(calls) == 2
+
+
+def test_capability_cache_rejects_deeply_nested_json_and_fifo(tmp_path, monkeypatch):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    inso = fake_bin / "inso"
+    inso.write_text("#!/bin/sh\necho '  --output <file>'\n")
+    inso.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin))
+    cache_dir = tmp_path / "insomnia-run-inso"
+    cache_dir.mkdir()
+    cache_file = cache_dir / ".capability-cache.json"
+    calls = []
+
+    def execute(cmd, timeout):
+        calls.append(cmd)
+        return CompletedProcess(cmd, 0, "  --output <file>\n", "")
+
+    monkeypatch.setattr(InsoRunner, "_run_command", staticmethod(execute))
+    runner = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=cache_dir,
+        capability_cache_root=tmp_path,
+    )
+
+    cache_file.write_text("[" * 1100 + "0" + "]" * 1100)
+    assert runner._supports_native_report() is True
+    assert len(calls) == 1
+
+    cache_file.unlink()
+    import os
+
+    os.mkfifo(cache_file)
+    assert runner._supports_native_report() is True
+    assert len(calls) == 2
+
+
+def test_capability_cache_resists_directory_swap_to_outside_root(tmp_path, monkeypatch):
+    import os
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    inso = fake_bin / "inso"
+    inso.write_text("#!/bin/sh\necho '  --output <file>'\n")
+    inso.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin))
+    root = tmp_path / "runner"
+    cache_dir = root / "insomnia-run-inso"
+    cache_dir.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    calls = []
+
+    def execute(cmd, timeout):
+        calls.append(cmd)
+        return CompletedProcess(cmd, 0, "  --output <file>\n", "")
+
+    monkeypatch.setattr(InsoRunner, "_run_command", staticmethod(execute))
+    runner = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=cache_dir,
+        capability_cache_root=root,
+    )
+    fingerprint = runner._inso_fingerprint()
+    (outside / ".capability-cache.json").write_text(
+        json.dumps({"fingerprint": fingerprint, "native_report": False})
+    )
+    cache_dir.rename(root / "moved")
+    cache_dir.symlink_to(outside, target_is_directory=True)
+
+    assert runner._supports_native_report() is True
+    assert len(calls) == 1
+    assert (
+        json.loads((outside / ".capability-cache.json").read_text())["native_report"]
+        is False
+    )
+    assert os.path.islink(cache_dir)

@@ -261,18 +261,37 @@ class InsoRunner:
             )
             return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
 
-    def _confined_cache_dir(self) -> Path | None:
+    @staticmethod
+    def _open_child_dir(parent_fd: int, name: str, flags: int, *, create: bool) -> int:
+        try:
+            return os.open(name, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if not create:
+                raise
+            os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+            return os.open(name, flags, dir_fd=parent_fd)
+
+    def _open_capability_cache_dir(self, *, create: bool) -> int | None:
         cache_dir = self._capability_cache_dir
         root = self._capability_cache_root
         if cache_dir is None or root is None:
             return None
-        resolved_root = root.resolve(strict=True)
-        resolved = cache_dir.resolve()
-        if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
+        abs_root = Path(os.path.abspath(root))
+        abs_cache = Path(os.path.abspath(cache_dir))
+        if abs_cache == abs_root or not abs_cache.is_relative_to(abs_root):
             return None
-        if cache_dir.is_symlink():
-            return None
-        return cache_dir
+        relative = abs_cache.relative_to(abs_root)
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(root.resolve(strict=True), dir_flags)
+        try:
+            for part in relative.parts:
+                child = self._open_child_dir(descriptor, part, dir_flags, create=create)
+                os.close(descriptor)
+                descriptor = child
+            return descriptor
+        except BaseException:
+            os.close(descriptor)
+            raise
 
     @staticmethod
     def _inso_fingerprint() -> list[str | int] | None:
@@ -288,18 +307,24 @@ class InsoRunner:
 
     def _read_capability_cache(self, fingerprint: list[str | int]) -> bool | None:
         try:
-            cache_dir = self._confined_cache_dir()
-            if cache_dir is None or not cache_dir.is_dir():
+            dir_fd = self._open_capability_cache_dir(create=False)
+            if dir_fd is None:
                 return None
-            cache_file = cache_dir / ".capability-cache.json"
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(cache_file, flags)
             try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    return None
-                raw = os.read(fd, _MAX_CAPABILITY_CACHE_BYTES + 1)
+                flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                )
+                fd = os.open(".capability-cache.json", flags, dir_fd=dir_fd)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        return None
+                    raw = os.read(fd, _MAX_CAPABILITY_CACHE_BYTES + 1)
+                finally:
+                    os.close(fd)
             finally:
-                os.close(fd)
+                os.close(dir_fd)
             if len(raw) > _MAX_CAPABILITY_CACHE_BYTES:
                 return None
             data = json.loads(raw)
@@ -309,7 +334,7 @@ class InsoRunner:
                 and isinstance(data.get("native_report"), bool)
             ):
                 return data["native_report"]
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         return None
 
@@ -317,15 +342,13 @@ class InsoRunner:
         self, fingerprint: list[str | int], supported: bool
     ) -> None:
         try:
-            cache_dir = self._confined_cache_dir()
-            if cache_dir is None:
+            dir_fd = self._open_capability_cache_dir(create=True)
+            if dir_fd is None:
                 return
-            cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             payload = json.dumps(
                 {"fingerprint": fingerprint, "native_report": supported},
                 separators=(",", ":"),
             ).encode()
-            dir_fd = os.open(cache_dir, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             temp_name = f".capability-{secrets.token_hex(8)}"
             try:
                 flags = (
@@ -357,7 +380,10 @@ class InsoRunner:
         if self._verified_version in {"12.2.0", "12.6.0", "13.1.0", "13.3.1"}:
             return True
         fingerprint = (
-            self._inso_fingerprint() if self._capability_cache_dir is not None else None
+            self._inso_fingerprint()
+            if self._capability_cache_dir is not None
+            and self._capability_cache_root is not None
+            else None
         )
         if fingerprint is not None:
             cached = self._read_capability_cache(fingerprint)

@@ -1,6 +1,6 @@
 """Verify runtime identities and extract only bounded regular archive files."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import gzip
@@ -425,13 +425,18 @@ def staged_single_binary_from_stream(
     binary_name: str = "inso",
     max_bytes: int = MAX_ARCHIVE_BYTES,
     max_members: int = MAX_ARCHIVE_MEMBERS,
+    destination_dir_fd: int | None = None,
 ) -> Iterator[Callable[[], Path]]:
     """Validate an archive stream, stage one binary, and yield a commit callable."""
     _validate_binary_name(binary_name)
-    if destination.is_symlink():
+    if destination_dir_fd is None and destination.is_symlink():
         raise ValueError("Inso destination must not be a symlink")
     staged = f".{binary_name}-{secrets.token_hex(12)}"
-    with open_directory(destination, create=True) as parent:
+    with (
+        open_directory(destination, create=True)
+        if destination_dir_fd is None
+        else nullcontext(destination_dir_fd)
+    ) as parent:
         _check_existing_binary(parent, binary_name)
         staged_fd: int | None = None
 
@@ -447,7 +452,8 @@ def staged_single_binary_from_stream(
             staged_fd = _stage_binary_file(parent, staged, member_stream, size)
 
         def commit() -> Path:
-            require_directory_identity(destination, parent)
+            if destination_dir_fd is None:
+                require_directory_identity(destination, parent)
             os.replace(staged, binary_name, src_dir_fd=parent, dst_dir_fd=parent)
             return destination / binary_name
 
@@ -484,6 +490,7 @@ def extract_single_binary_from_stream(
     binary_name: str = "inso",
     max_bytes: int = MAX_ARCHIVE_BYTES,
     max_members: int = MAX_ARCHIVE_MEMBERS,
+    destination_dir_fd: int | None = None,
 ) -> Path:
     """Validate an entire archive stream and atomically install one binary."""
     with staged_single_binary_from_stream(
@@ -492,6 +499,7 @@ def extract_single_binary_from_stream(
         binary_name=binary_name,
         max_bytes=max_bytes,
         max_members=max_members,
+        destination_dir_fd=destination_dir_fd,
     ) as commit:
         return commit()
 
