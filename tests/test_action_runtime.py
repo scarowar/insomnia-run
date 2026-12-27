@@ -1059,3 +1059,52 @@ def test_run_insomnia_direct_python_ib_and_no_pycache(run_action, tmp_path):
 
     venv_run = run_action()
     assert venv_run.returncode == 0, venv_run.stderr
+
+
+def test_read_action_report_rejects_same_size_tampering_and_oserror(
+    tmp_path, monkeypatch
+):
+    from insomnia_run import action_runtime
+    from insomnia_run.engine import RunOutcome
+    from insomnia_run.models import InsoResult, InsoRunReport, InsoStatus
+
+    (tmp_path / "report.md").write_text("# report\n", encoding="utf-8")
+    (tmp_path / "junit.xml").write_text("<testsuite/>\n", encoding="utf-8")
+    report = InsoRunReport(
+        plan_end=1,
+        results=[InsoResult(id=1, status=InsoStatus.PASS, description="ok")],
+    )
+    valid = report.model_dump_json(indent=2) + "\n"
+    size = len(valid.encode("utf-8"))
+    outcome = RunOutcome(
+        exit_code=0, markdown_reusable=True, report=report, json_payload=valid
+    )
+    json_file = tmp_path / "report.json"
+
+    for content, expected_code in (
+        (valid.encode("utf-8"), 0),
+        (b"{" * size, 2),
+        (valid.replace('"PASS"', '"FAIL"').encode("utf-8"), 2),
+        (b"\xff" * size, 2),
+    ):
+        json_file.write_bytes(content)
+        loaded, _, _, code = action_runtime._read_action_report(
+            {}, tmp_path, 0, outcome=outcome
+        )
+        assert code == expected_code
+        if expected_code == 0:
+            assert loaded is report
+
+    orig_read_bytes = Path.read_bytes
+
+    def fail_read(self):
+        if self == json_file:
+            raise PermissionError("EACCES")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    loaded, _, _, code = action_runtime._read_action_report(
+        {}, tmp_path, 0, outcome=outcome
+    )
+    assert loaded is None
+    assert code == 2

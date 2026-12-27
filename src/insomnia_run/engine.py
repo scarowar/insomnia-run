@@ -10,8 +10,12 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from .models import InsoCollectionOptions, InsoRunReport, InsoStatus, InsoTestOptions
-from .privacy import PROXY_ENV_VARS, Redactor, proxy_credentials
-from .publication import failure_annotations
+from .privacy import (
+    PROXY_ENV_VARS,
+    Redactor,
+    failure_annotations,
+    proxy_credentials,
+)
 from .report_files import validate_destination, write_report_file
 from .reporter import Reporter, _DEFAULT_GENERATE_MARKDOWN
 from .runner import InsoConfigurationError, InsoRunner
@@ -57,6 +61,8 @@ class ReportOptions:
 class RunOutcome:
     exit_code: int
     markdown_reusable: bool
+    report: InsoRunReport | None = None
+    json_payload: str = ""
 
 
 def _echo(message: str, *, err: bool = False, nl: bool = True) -> None:
@@ -87,17 +93,25 @@ def validate_output_format(output_format: Optional[str]) -> None:
 
 
 def emit_machine_readable_output(
-    report: Any, output_format: Optional[str], *, include_raw_output: bool = False
+    report: Any,
+    output_format: Optional[str],
+    *,
+    include_raw_output: bool = False,
+    json_report: str | None = None,
 ) -> None:
     """Emit JSON to stderr, leaving stdout for Markdown."""
     if not output_format:
         return
     validate_output_format(output_format)
     if output_format.lower() == "json":
-        json_report = report.model_dump_json(
-            indent=2, exclude=None if include_raw_output else {_KEY_RAW_OUTPUT}
+        payload = (
+            json_report
+            if json_report is not None
+            else report.model_dump_json(
+                indent=2, exclude=None if include_raw_output else {_KEY_RAW_OUTPUT}
+            )
         )
-        _echo(json_report, err=True)
+        _echo(payload, err=True)
 
 
 def validate_report_destinations(
@@ -267,6 +281,37 @@ def emit_annotations(report: InsoRunReport, *, err: bool) -> None:
         _echo(command, err=err)
 
 
+def _redact_report(
+    report: InsoRunReport, redactor: Redactor, *, in_place: bool
+) -> InsoRunReport:
+    if (
+        in_place
+        and getattr(redactor.redact_report, "__func__", None) is Redactor.redact_report
+    ):
+        redacted = redactor.redact_report(report, in_place=True)
+    else:
+        redacted = redactor.redact_report(report)
+    if redacted.raw_output:
+        redacted.raw_output = redacted.raw_output.encode("utf-8")[
+            -1024 * 1024 :
+        ].decode("utf-8", errors="ignore")
+    return redacted
+
+
+def _json_cache(
+    report: InsoRunReport, *, include_raw_output: bool
+) -> tuple[Callable[[], str], list[str]]:
+    holder: list[str] = []
+    exclude = None if include_raw_output else {_KEY_RAW_OUTPUT}
+
+    def _serialize() -> str:
+        if not holder:
+            holder.append(report.model_dump_json(indent=2, exclude=exclude))
+        return holder[0]
+
+    return _serialize, holder
+
+
 def finalize_report_result(
     report: InsoRunReport,
     *,
@@ -279,20 +324,24 @@ def finalize_report_result(
     emit_markdown: bool = True,
     trusted_workflow_url: bool = False,
     environ: Mapping[str, str] | None = None,
+    in_place_redaction: bool = False,
 ) -> RunOutcome:
     reporter = Reporter()
     report = report.model_copy(update={"run_error": report.evidence_error})
     if not include_raw_output and not destinations.get("raw"):
         report = report.model_copy(update={_KEY_RAW_OUTPUT: None})
-    report = redactor.redact_report(report)
-    if report.raw_output:
-        # Redact complete values before a byte boundary can split a credential.
-        report.raw_output = report.raw_output.encode("utf-8")[-1024 * 1024 :].decode(
-            "utf-8", errors="ignore"
-        )
-    emit_machine_readable_output(
-        report, output_format, include_raw_output=include_raw_output
+    report = _redact_report(report, redactor, in_place=in_place_redaction)
+    serialized_json, json_holder = _json_cache(
+        report, include_raw_output=include_raw_output
     )
+    if output_format:
+        precomputed = serialized_json() if output_format.lower() == "json" else None
+        emit_machine_readable_output(
+            report,
+            output_format,
+            include_raw_output=include_raw_output,
+            json_report=precomputed,
+        )
     if workflow_url and not trusted_workflow_url:
         workflow_url = redactor.redact(workflow_url)
     markdown, truncated, write_failed = _render_markdown_safely(
@@ -305,12 +354,7 @@ def finalize_report_result(
         _echo(markdown, nl=False)
     serializers: dict[str, Callable[[], str]] = {
         "JUnit": lambda: reporter.generate_junit(report),
-        "JSON": lambda: (
-            report.model_dump_json(
-                indent=2, exclude=None if include_raw_output else {_KEY_RAW_OUTPUT}
-            )
-            + "\n"
-        ),
+        "JSON": lambda: serialized_json() + "\n",
         "Markdown": lambda: markdown,
         "raw": lambda: report.raw_output or "",
     }
@@ -323,6 +367,8 @@ def finalize_report_result(
     return RunOutcome(
         exit_code=exit_code,
         markdown_reusable=not write_failed and not files_failed and not truncated,
+        report=report,
+        json_payload=(json_holder[0] + "\n") if json_holder else "",
     )
 
 
@@ -347,7 +393,12 @@ def execute_run(
         proxies=(options.http_proxy, options.https_proxy),
         environ=environ,
     )
-    runner = InsoRunner(verified_version=verified_version, redactor=redactor)
+    capture_raw = reporting.include_raw_output or bool(reporting.raw_output_file)
+    runner = InsoRunner(
+        verified_version=verified_version,
+        redactor=redactor,
+        capture_raw=capture_raw,
+    )
     try:
         report = execute_report(
             lambda: (
@@ -360,6 +411,7 @@ def execute_run(
         )
     except InsoStartupError:
         return RunOutcome(exit_code=2, markdown_reusable=False)
+    owns_report = runner.consume_fresh_report(report)
     return finalize_report_result(
         report,
         workflow_url=reporting.workflow_url,
@@ -371,4 +423,5 @@ def execute_run(
         emit_markdown=emit_markdown,
         trusted_workflow_url=trusted_workflow_url,
         environ=environ,
+        in_place_redaction=owns_report,
     )

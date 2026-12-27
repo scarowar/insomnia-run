@@ -16,6 +16,7 @@ from .models import (
 from .native import validate_capture_headers
 from .runner import InsoConfigurationError
 
+_UTF8 = "utf-8"
 _JSON_REPORT = "report.json"
 _MARKDOWN_REPORT = "report.md"
 _JUNIT_REPORT = "junit.xml"
@@ -36,7 +37,7 @@ def convenience_json(payload: str, *, requested: bool) -> tuple[str, bool]:
 
 
 def write_outputs(path: Path, values: dict[str, str]) -> None:
-    with path.open("a", encoding="utf-8") as output:
+    with path.open("a", encoding=_UTF8) as output:
         for key, value in values.items():
             delimiter = secrets.token_hex(32)
             while delimiter in value:
@@ -199,7 +200,7 @@ def _artifact_options_valid(env: dict[str, str]) -> bool:
 def _read_raw_markdown(markdown_file: Path) -> str:
     if not markdown_file.is_file():
         return ""
-    with markdown_file.open(encoding="utf-8", newline="") as handle:
+    with markdown_file.open(encoding=_UTF8, newline="") as handle:
         return handle.read()
 
 
@@ -215,15 +216,29 @@ def _required_report_files(
 
 
 def _read_action_report(
-    env: dict[str, str], report_dir: Path, code: int
+    env: dict[str, str],
+    report_dir: Path,
+    code: int,
+    *,
+    outcome: RunOutcome | None = None,
 ) -> tuple[InsoRunReport | None, str, str, int]:
     report = None
     payload = ""
     json_file, markdown_file = report_dir / _JSON_REPORT, report_dir / _MARKDOWN_REPORT
     if json_file.is_file():
         try:
-            payload = json_file.read_text(encoding="utf-8")
-            report = InsoRunReport.model_validate_json(payload)
+            raw_bytes = json_file.read_bytes()
+            if (
+                outcome is not None
+                and outcome.report is not None
+                and outcome.json_payload
+                and raw_bytes == outcome.json_payload.encode(_UTF8)
+            ):
+                report = outcome.report
+                payload = outcome.json_payload
+            else:
+                payload = raw_bytes.decode(_UTF8)
+                report = InsoRunReport.model_validate_json(payload)
         except (ValueError, OSError):
             code = 2
     else:
@@ -256,7 +271,7 @@ def _copy_junit_report(
         try:
             junit = write_report_file(
                 env["JUNIT_OUTPUT_FILE"],
-                junit.read_text(encoding="utf-8"),
+                junit.read_text(encoding=_UTF8),
                 environ=env,
                 other_paths=[report_dir / name for name in _REPORT_FILES],
             )
@@ -326,7 +341,7 @@ def _write_job_summary(
     if (
         report is not None
         and rendered_markdown is not None
-        and len(rendered_markdown.encode("utf-8")) <= remaining
+        and len(rendered_markdown.encode(_UTF8)) <= remaining
     ):
         summary_markdown = rendered_markdown
     elif report is not None:
@@ -340,7 +355,7 @@ def _write_job_summary(
         )
     else:
         summary_markdown = ""
-    with summary_path.open("a", encoding="utf-8", newline="") as summary:
+    with summary_path.open("a", encoding=_UTF8, newline="") as summary:
         summary.write(summary_markdown)
 
 
@@ -429,8 +444,14 @@ def run_action(env: dict[str, str]) -> int:
         shutil.rmtree(report_dir)
         print(f"::error::{error}")
         return 2
-    code, markdown_reusable = _unpack_run_result(_run_reports(env, report_dir, options))
-    report, payload, markdown, code = _read_action_report(env, report_dir, code)
+    raw_outcome = _run_reports(env, report_dir, options)
+    code, markdown_reusable = _unpack_run_result(raw_outcome)
+    report, payload, markdown, code = _read_action_report(
+        env,
+        report_dir,
+        code,
+        outcome=raw_outcome if isinstance(raw_outcome, RunOutcome) else None,
+    )
     json_value, omitted = convenience_json(
         payload if report else "",
         requested=env.get("OUTPUT_FORMAT", "").lower() == "json",

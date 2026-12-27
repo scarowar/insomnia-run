@@ -598,7 +598,7 @@ def _resolve_inso_status(raw: Any) -> Optional[InsoStatus]:
     return None
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class InsoResult(DataModel):
     id: int
     status: InsoStatus
@@ -627,7 +627,7 @@ class InsoResult(DataModel):
             and _is_opt_int(self.execution_id)
         ):
             return
-        super().__post_init__()
+        super(InsoResult, self).__post_init__()
 
     @classmethod
     def model_validate(cls, data: Any) -> "InsoResult":
@@ -656,10 +656,10 @@ class InsoResult(DataModel):
                 instance.duration_seconds = dur
                 instance.execution_id = exec_id
                 return instance
-        return super().model_validate(data)
+        return super(InsoResult, cls).model_validate(data)
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class RequestExecution(DataModel):
     id: int
     request_id: Optional[str] = None
@@ -694,7 +694,7 @@ class RequestExecution(DataModel):
             and _is_str_dict(self.headers)
         ):
             return
-        super().__post_init__()
+        super(RequestExecution, self).__post_init__()
 
     @classmethod
     def model_validate(cls, data: Any) -> "RequestExecution":
@@ -730,10 +730,10 @@ class RequestExecution(DataModel):
                 instance.duration_seconds = dur
                 instance.headers = headers if raw_headers is _MISSING else dict(headers)
                 return instance
-        return super().model_validate(data)
+        return super(RequestExecution, cls).model_validate(data)
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class RunError(DataModel):
     kind: Literal["execution", "timeout", "protocol"]
     message: str
@@ -841,7 +841,7 @@ def _report_json_defs() -> dict[str, Any]:
     }
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class InsoRunReport(DataModel):
     schema_version: Literal[1] = 1
     run_type: RunType = RunType.COLLECTION

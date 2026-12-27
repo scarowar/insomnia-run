@@ -211,6 +211,7 @@ class InsoRunner:
         verified_version: str | None = None,
         redactor: Redactor | None = None,
         capability_probe_timeout: int = 15,
+        capture_raw: bool = True,
     ):
         if type(capability_probe_timeout) is not int or not (
             _MIN_CAPABILITY_PROBE_TIMEOUT
@@ -224,6 +225,8 @@ class InsoRunner:
         self._verified_version = verified_version
         self._redactor = redactor or Redactor()
         self._capability_probe_timeout = capability_probe_timeout
+        self._capture_raw = capture_raw
+        self._last_fresh_report: InsoRunReport | None = None
 
     @staticmethod
     def _run_command(cmd: list[str], timeout: int):
@@ -389,6 +392,11 @@ class InsoRunner:
                 ),
             )
 
+    def consume_fresh_report(self, report: InsoRunReport) -> bool:
+        owned = report is self._last_fresh_report
+        self._last_fresh_report = None
+        return owned
+
     def _completed_report(
         self,
         result: subprocess.CompletedProcess[str],
@@ -418,13 +426,17 @@ class InsoRunner:
                 kind="execution",
                 message=self._execution_error_message(result, options),
             )
+        self._last_fresh_report = report
         return report
 
     def _execution_error_message(
         self, result: subprocess.CompletedProcess[str], options
     ) -> str:
-        redactor = Redactor(
-            self._redactor.values, env_vars=getattr(options, "env_var", None)
+        env_vars = getattr(options, "env_var", None)
+        redactor = (
+            self._redactor
+            if not env_vars
+            else Redactor(self._redactor.values, env_vars=env_vars)
         )
         lines = [
             line.strip()
@@ -486,7 +498,9 @@ class InsoRunner:
                 + (f" {report.run_error.message}" if report.run_error else "")
             ),
         )
-        report.raw_output = stdout + stderr
+        if self._capture_raw:
+            report.raw_output = stdout + stderr
+        self._last_fresh_report = report
         return report
 
     def _execute(
@@ -496,6 +510,7 @@ class InsoRunner:
         run_type: RunType,
         native_path: Path | None = None,
     ) -> InsoRunReport:
+        self._last_fresh_report = None
         started = time.monotonic()
         try:
             result = self._run_command(cmd, options.execution_timeout)
@@ -511,7 +526,8 @@ class InsoRunner:
             report = self._timeout_report(error, options, native_path)
         else:
             report = self._completed_report(result, options, run_type, native_path)
-            report.raw_output = result.stdout + result.stderr
+            if self._capture_raw:
+                report.raw_output = result.stdout + result.stderr
         report.duration_seconds = time.monotonic() - started
         report.run_type = run_type
         report.target_name = options.identifier

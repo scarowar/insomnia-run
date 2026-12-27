@@ -4,7 +4,15 @@ from dataclasses import dataclass, field
 from .models import InsoResult, InsoRunReport, InsoStatus, RunError
 
 
-@dataclass
+_VERSION_RE = re.compile(r"^TAP version (\d+)$")
+_PLAN_RE = re.compile(r"^(\d+)\.\.(\d+)(?:\s+#.*)?$")
+_TEST_LINE_RE = re.compile(r"^(ok|not ok)\s+(\d+)(?:\s+(?:-\s+)?(.*))?$")
+_SKIP_DIRECTIVE_RE = re.compile(r"#\s*SKIP(?:\s|$)", re.IGNORECASE)
+_BAILOUT_RE = re.compile(r"^Bail out!", re.IGNORECASE)
+_DIAG_START_RE = re.compile(r"([ \t]+)---")
+
+
+@dataclass(slots=True)
 class _TapState:
     report: InsoRunReport = field(default_factory=lambda: InsoRunReport(plan_end=0))
     planned_tests: int = 0
@@ -63,7 +71,7 @@ class _TapState:
         return self.report
 
 
-@dataclass
+@dataclass(slots=True)
 class _TapDiagnostics:
     previous: InsoResult | None = None
     lines: list[str] | None = None
@@ -84,28 +92,29 @@ class _TapDiagnostics:
                 self.lines.append(raw_line[len(self.indent) :])
                 return True
             self.flush()
-        start = re.fullmatch(r"([ \t]+)---", raw_line)
         if (
-            start
-            and self.previous is not None
+            self.previous is not None
             and self.previous.status == InsoStatus.FAIL
+            and raw_line.endswith("---")
         ):
-            self.indent, self.lines = start[1], []
-            return True
+            start = _DIAG_START_RE.fullmatch(raw_line)
+            if start is not None:
+                self.indent, self.lines = start[1], []
+                return True
         self.previous = None
         return False
 
 
 class TapParser:
-    VERSION = r"^TAP version (\d+)$"
-    PLAN = r"^(\d+)\.\.(\d+)(?:\s+#.*)?$"
-    TEST_LINE = r"^(ok|not ok)\s+(\d+)(?:\s+(?:-\s+)?(.*))?$"
-    SKIP_DIRECTIVE = r"#\s*SKIP(?:\s|$)"
-    BAILOUT = r"^Bail out!"
+    VERSION = _VERSION_RE.pattern
+    PLAN = _PLAN_RE.pattern
+    TEST_LINE = _TEST_LINE_RE.pattern
+    SKIP_DIRECTIVE = _SKIP_DIRECTIVE_RE.pattern
+    BAILOUT = _BAILOUT_RE.pattern
 
     def _result(self, match: re.Match[str], result_id: int) -> InsoResult:
         description = match.group(3) or ""
-        if re.search(self.SKIP_DIRECTIVE, description, re.IGNORECASE):
+        if "#" in description and _SKIP_DIRECTIVE_RE.search(description):
             status = InsoStatus.SKIP
         elif match.group(1) == "ok":
             status = InsoStatus.PASS
@@ -113,36 +122,43 @@ class TapParser:
             status = InsoStatus.FAIL
         return InsoResult(id=result_id, status=status, description=description)
 
+    def _parse_protocol_line(
+        self, line: str, state: _TapState, diagnostics: _TapDiagnostics
+    ) -> bool:
+        first = line[0]
+        if first in ("B", "b") and _BAILOUT_RE.search(line):
+            return True
+        if first == "T":
+            match = _VERSION_RE.search(line)
+            if match:
+                state.start_version(int(match.group(1)))
+            return False
+        if first.isdigit():
+            match = _PLAN_RE.search(line)
+            if match:
+                state.add_plan(int(match.group(1)), int(match.group(2)))
+            return False
+        if first in ("o", "n"):
+            match = _TEST_LINE_RE.search(line)
+            if match:
+                result = self._result(match, len(state.report.results) + 1)
+                state.add_result(int(match.group(2)), result)
+                diagnostics.previous = result
+        return False
+
     def parse(self, output: str, *, require_tap: bool = False) -> InsoRunReport:
         state = _TapState()
         bailed_out = False
         diagnostics = _TapDiagnostics()
-        for raw_line in re.split(r"\r\n|\r|\n", output):
+        if "\r" in output:
+            output = output.replace("\r\n", "\n").replace("\r", "\n")
+        for raw_line in output.split("\n"):
             if diagnostics.consume(raw_line):
                 continue
-            # Mocha TAP12 diagnostics are indented; only column-zero lines are protocol.
             line = raw_line.rstrip()
-
-            if re.search(self.BAILOUT, line, re.IGNORECASE):
+            if line and self._parse_protocol_line(line, state, diagnostics):
                 bailed_out = True
                 break
-
-            match = re.search(self.VERSION, line)
-            if match:
-                state.start_version(int(match.group(1)))
-                continue
-
-            match = re.search(self.PLAN, line)
-            if match:
-                state.add_plan(int(match.group(1)), int(match.group(2)))
-                continue
-
-            match = re.search(self.TEST_LINE, line)
-            if match:
-                # Collection requests each emit their own TAP plan and restart IDs.
-                result = self._result(match, len(state.report.results) + 1)
-                state.add_result(int(match.group(2)), result)
-                diagnostics.previous = result
 
         diagnostics.flush()
         return state.finish(require_tap=require_tap, bailed_out=bailed_out)

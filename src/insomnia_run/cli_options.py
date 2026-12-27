@@ -2,9 +2,8 @@
 
 import argparse
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 import re
-from typing import Any
+from typing import Any, NamedTuple
 
 _ASCII_INT_RE = re.compile(r"\A[+-]?\d+\Z", re.ASCII)
 
@@ -26,8 +25,7 @@ def _min_int(minimum: int) -> Callable[[str], int]:
     return _parse
 
 
-@dataclass(frozen=True)
-class _Option:
+class _Option(NamedTuple):
     flags: str
     help: str
     default: Any = None

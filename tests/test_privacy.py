@@ -8,7 +8,13 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from insomnia_run.models import DataModel, InsoResult, InsoRunReport, InsoStatus
+from insomnia_run.models import (
+    DataModel,
+    InsoCollectionOptions,
+    InsoResult,
+    InsoRunReport,
+    InsoStatus,
+)
 from insomnia_run.privacy import (
     Redactor,
     escape_workflow_command,
@@ -374,3 +380,72 @@ def test_proxy_credentials_preserves_raw_authority_userinfo(
 @settings(max_examples=20, deadline=None)
 def test_proxy_credentials_ignores_at_outside_authority(suffix):
     assert proxy_credentials([f"http://proxy.example.test:8080{suffix}"]) == []
+
+
+def test_redact_report_in_place_vs_copy_and_unicode_prefilter():
+    report = InsoRunReport(
+        plan_end=1,
+        results=[
+            InsoResult(
+                id=1,
+                status=InsoStatus.PASS,
+                description="check",
+                message="x-amz-credential=AKIA123456 \u017fecret=unicodeval api_\u212aey=kelvin",
+            )
+        ],
+    )
+    copied = Redactor(["AKIA123456"]).redact_report(report)
+    assert "AKIA123456" in (report.results[0].message or "")
+    assert "AKIA123456" not in (copied.results[0].message or "")
+    assert "unicodeval" not in (copied.results[0].message or "")
+    assert "kelvin" not in (copied.results[0].message or "")
+
+    mutated = Redactor(["AKIA123456"]).redact_report(report, in_place=True)
+    assert mutated is report
+    assert "AKIA123456" not in (report.results[0].message or "")
+    assert "unicodeval" not in (report.results[0].message or "")
+    assert "kelvin" not in (report.results[0].message or "")
+
+
+def test_redact_known_overlap_with_existing_marker_and_surrogates():
+    redactor = Redactor(["abcd", "bcde"])
+    assert redactor.redact("xxabcde\ud800yy") == "xx[REDACTED]\ufffdyy"
+    assert redactor.redact("xx[REDACTED]e") == "xx[REDACTED]e"
+    assert redactor.redact("[REDACTED]bcde") == "[REDACTED][REDACTED]"
+    assert Redactor(["D]b"]).redact("[REDACTED]bcde") == "[REDACTED]cde"
+    assert redactor.redact("plain text with no secrets") == "plain text with no secrets"
+
+
+def test_stubbed_completed_report_is_not_mutated_in_place(monkeypatch):
+    import subprocess
+    from insomnia_run import engine, runner
+
+    caller_report = InsoRunReport(
+        plan_end=1,
+        results=[
+            InsoResult(
+                id=1,
+                status=InsoStatus.PASS,
+                description="check",
+                message="Authorization: Bearer supersecretvalue",
+            )
+        ],
+    )
+    cp = subprocess.CompletedProcess(
+        args=["inso"],
+        returncode=0,
+        stdout="TAP version 13\n1..1\nok 1 - a\n",
+        stderr="",
+    )
+    monkeypatch.setattr(runner.InsoRunner, "_supports_native_report", lambda _: False)
+    monkeypatch.setattr(runner.InsoRunner, "_run_command", lambda *_: cp)
+    monkeypatch.setattr(
+        runner.InsoRunner, "_completed_report", lambda *_: caller_report
+    )
+    monkeypatch.setattr(engine, "_echo", lambda *_, **__: None)
+    engine.execute_run(
+        InsoCollectionOptions(working_dir=".", identifier="wrk_1"),
+        engine.ReportOptions(redact_value=["supersecretvalue"]),
+        emit_markdown=False,
+    )
+    assert caller_report.results[0].message == "Authorization: Bearer supersecretvalue"
