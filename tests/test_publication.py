@@ -50,8 +50,30 @@ def scope():
     )
 
 
+def _rest_repo_to_gql(branch):
+    repo = branch.get("repo") if isinstance(branch, dict) else None
+    if not isinstance(repo, dict):
+        return None
+    return {"databaseId": repo.get("id"), "nameWithOwner": repo.get("full_name")}
+
+
+def _rest_user_to_gql(user):
+    if not isinstance(user, dict):
+        return None
+    login = user.get("login")
+    is_bot = isinstance(login, str) and login.lower().endswith("[bot]")
+    clean_login = login[:-5] if is_bot else login
+    result = {
+        "__typename": "Bot" if is_bot else "User",
+        "login": clean_login,
+    }
+    if "id" in user:
+        result["databaseId"] = user["id"]
+    return result
+
+
 class FakeTransport:
-    def __init__(self, context, pages=None):
+    def __init__(self, context, pages=None, *, force_has_previous=False):
         self.pull = context.event["pull_request"]
         self.issue = {
             "id": 80,
@@ -64,14 +86,63 @@ class FakeTransport:
             },
         }
         self.pages = pages or [[]]
+        self.force_has_previous = force_has_previous
         self.calls = []
         self.author = {"databaseId": 42, "login": "publisher[bot]"}
+        self.repository_id = context.event["repository"]["id"]
+        self.repository_name = context.event["repository"]["full_name"]
+
+    def _graphql_response(self, payload):
+        query = payload.get("query", "") if isinstance(payload, dict) else ""
+        if "pullRequest" not in query:
+            return ApiResponse(200, {"data": {"viewer": self.author}})
+        has_previous = self.force_has_previous or len(self.pages) > 1
+        if has_previous:
+            nodes = []
+        else:
+            page0 = self.pages[0]
+            nodes = (
+                [
+                    {
+                        "databaseId": entry.get("id"),
+                        "body": entry.get("body"),
+                        "author": _rest_user_to_gql(entry.get("user")),
+                    }
+                    if isinstance(entry, dict)
+                    else entry
+                    for entry in page0
+                ]
+                if isinstance(page0, list)
+                else page0
+            )
+        return ApiResponse(
+            200,
+            {
+                "data": {
+                    "viewer": self.author,
+                    "repository": {
+                        "databaseId": self.repository_id,
+                        "nameWithOwner": self.repository_name,
+                        "pullRequest": {
+                            "number": self.pull.get("number"),
+                            "author": _rest_user_to_gql(self.pull.get("user")),
+                            "headRepository": _rest_repo_to_gql(self.pull.get("head")),
+                            "baseRepository": _rest_repo_to_gql(self.pull.get("base")),
+                            "comments": {
+                                "pageInfo": {"hasPreviousPage": has_previous},
+                                "nodes": nodes,
+                            },
+                        },
+                    },
+                }
+            },
+        )
 
     def __call__(self, method, url, headers, body):
         payload = json.loads(body) if body else None
         self.calls.append((method, url, headers, payload))
         if url.endswith("/graphql"):
-            return ApiResponse(200, {"data": {"viewer": self.author}})
+            return self._graphql_response(payload)
         if "/pulls/" in url:
             return (
                 ApiResponse(200, self.pull)
@@ -212,7 +283,8 @@ def test_same_generation_same_body_does_not_write(context, scope):
         f"{comment_marker(scope)}\n<!-- insomnia-run:generation:v1:2:1 -->\n\nnew report"
     )
     assert publish(context, scope, transport).status == "unchanged"
-    assert transport.calls[-1][0] == "GET"
+    assert len(transport.calls) == 1
+    assert transport.calls[0][1].endswith("/graphql")
 
 
 def test_marker_is_stable_for_matrix_key_order_and_hides_inputs(scope):
@@ -353,10 +425,13 @@ def test_pr_repository_identity_is_required_at_each_boundary(
         publish(trigger, scope, transport, issue_number=issue_number).status
         == "skipped"
     )
-    assert all(call[0] == "GET" for call in transport.calls)
     if source == "event":
         assert transport.calls == []
+    elif issue_number is None:
+        assert len(transport.calls) == 1
+        assert transport.calls[0][1].endswith("/graphql")
     else:
+        assert all(call[0] == "GET" for call in transport.calls)
         assert transport.calls[-1][1].endswith("/pulls/8")
 
 
@@ -844,7 +919,7 @@ def test_graphql_partial_error_never_publishes(context, scope):
         return fallback(method, url, headers, body)
 
     assert publish(context, scope, transport).status == "warning"
-    assert len(fallback.calls) == 1
+    assert fallback.calls == []
 
 
 def test_api_cannot_substitute_different_pr(context, scope):
@@ -885,12 +960,16 @@ def test_mutation_replies_require_numeric_comment_identity(
 
 
 class FakeClientResponse:
-    def __init__(self, status=200, payload=b"{}", *, will_close=False):
+    def __init__(self, status=200, payload=b"{}", *, will_close=False, headers=None):
         self.status = status
         self.payload = payload
         self.read_sizes = []
         self.closed = False
         self.will_close = will_close
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+    def getheader(self, name, default=None):
+        return self.headers.get(name.lower(), default)
 
     def isclosed(self):
         return self.closed
@@ -1215,7 +1294,35 @@ def test_publish_pr_comment_reuses_single_tls_handshake_on_loopback(
             requests_seen.append(("POST", self.path))
             if self.path.endswith("/graphql"):
                 self._send_json(
-                    200, {"data": {"viewer": {"databaseId": 77, "login": "bot"}}}
+                    200,
+                    {
+                        "data": {
+                            "viewer": {"databaseId": 77, "login": "bot"},
+                            "repository": {
+                                "databaseId": 12,
+                                "nameWithOwner": "owner/project",
+                                "pullRequest": {
+                                    "number": 8,
+                                    "author": {
+                                        "__typename": "User",
+                                        "login": "maintainer",
+                                    },
+                                    "headRepository": {
+                                        "databaseId": 12,
+                                        "nameWithOwner": "owner/project",
+                                    },
+                                    "baseRepository": {
+                                        "databaseId": 12,
+                                        "nameWithOwner": "owner/project",
+                                    },
+                                    "comments": {
+                                        "pageInfo": {"hasPreviousPage": False},
+                                        "nodes": [],
+                                    },
+                                },
+                            },
+                        }
+                    },
                 )
             else:
                 self._send_json(201, {"id": 999})
@@ -1274,8 +1381,78 @@ def test_publish_pr_comment_reuses_single_tls_handshake_on_loopback(
 
     assert result.status == "created"
     assert result.comment_id == "999"
-    assert len(requests_seen) == 4
+    assert len(requests_seen) == 2
     assert len(handshakes) == 1
+
+
+def test_https_adapter_decodes_valid_gzip_and_rejects_bad_or_oversized(monkeypatch):
+    import gzip
+
+    valid_body = gzip.compress(json.dumps({"ok": True}).encode("utf-8"))
+    response = FakeClientResponse(
+        payload=valid_body, headers={"Content-Encoding": "gzip"}
+    )
+    conn = FakeConnection([response])
+    pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(pool, "_open_connection", lambda target, proxy, *_: conn)
+    with pool:
+        result = pool(
+            "GET", "https://api.github.com/ok", {"Accept-Encoding": "gzip"}, None
+        )
+    assert result.data == {"ok": True}
+
+    bomb = gzip.compress(b"a" * (publication._MAX_RESPONSE_BYTES + 10))
+    for bad_payload, encoding in [
+        (bomb, "gzip"),
+        (b"not-gzip", "gzip"),
+        (valid_body + b"trailing", "gzip"),
+        (b"{}", "br"),
+    ]:
+        bad_resp = FakeClientResponse(
+            payload=bad_payload, headers={"Content-Encoding": encoding}
+        )
+        bad_conn = FakeConnection([bad_resp])
+        bad_pool = publication._PooledHttpsTransport()
+        monkeypatch.setattr(
+            bad_pool, "_open_connection", lambda target, proxy, *_: bad_conn
+        )
+        with bad_pool:
+            with pytest.raises(ValueError):
+                bad_pool("GET", "https://api.github.com/bad", {}, None)
+        assert bad_resp.closed
+        assert bad_conn.closed
+
+
+def test_graphql_has_previous_page_falls_back_to_rest_pages(context, scope):
+    transport = FakeTransport(
+        context,
+        [[old_comment(scope)]],
+        force_has_previous=True,
+    )
+    result = publish(context, scope, transport)
+    assert result.status == "updated"
+    assert any(call[0] == "GET" and "/comments?" in call[1] for call in transport.calls)
+
+
+def test_graphql_skips_dependabot_bot_and_deleted_head_repo(context, scope):
+    transport = FakeTransport(context)
+    transport.pull = {**transport.pull, "user": {"login": "dependabot[bot]"}}
+    assert publish(context, scope, transport).status == "skipped"
+    assert len(transport.calls) == 1
+
+    transport_deleted = FakeTransport(context)
+    transport_deleted.pull = {**transport_deleted.pull, "head": {"repo": None}}
+    assert publish(context, scope, transport_deleted).status == "skipped"
+    assert len(transport_deleted.calls) == 1
+
+
+def test_graphql_ignores_comment_with_deleted_author(context, scope):
+    ghost = old_comment(scope, user=None)
+    transport = FakeTransport(context, [[ghost]])
+    result = publish(context, scope, transport)
+    assert result.status == "created"
+    assert len(transport.calls) == 2
+    assert transport.calls[0][2]["Accept-Encoding"] == "gzip"
 
 
 @pytest.fixture

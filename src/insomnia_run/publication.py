@@ -25,6 +25,8 @@ COMMENT_WARNING = (
     "Insomnia Run could not publish the report comment; see the workflow report."
 )
 COMMENT_SKIP_NOTICE = "Insomnia Run skipped the report comment for an untrusted target."
+_UTF8 = "utf-8"
+_BOT_SUFFIX = "[bot]"
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _MAX_COMMENT_BYTES = 65_000
 _MAX_COMMENT_PAGES = 100
@@ -32,6 +34,7 @@ _GHES_API_PATH = "/api/v3"
 _INVALID_PR_NUMBER = "Invalid pull request number."
 _REQUEST_TIMEOUT_SECONDS = 15.0
 _HTTPS_SCHEME = "https"
+_SIZE_LIMIT_ERROR = "GitHub API response exceeded the size limit."
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _GENERATION = re.compile(
@@ -39,6 +42,22 @@ _GENERATION = re.compile(
     re.ASCII,
 )
 _DEPENDABOT = {"dependabot[bot]", "dependabot-preview[bot]"}
+_VIEWER_QUERY = "query { viewer { databaseId login } }"
+_PR_CONTEXT_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) { "
+    "viewer { databaseId login } "
+    "repository(owner: $owner, name: $name) { "
+    "databaseId nameWithOwner "
+    "pullRequest(number: $number) { "
+    "number author { __typename login } "
+    "headRepository { databaseId nameWithOwner } "
+    "baseRepository { databaseId nameWithOwner } "
+    "comments(last: 100) { "
+    "pageInfo { hasPreviousPage } "
+    "nodes { databaseId body author { "
+    "__typename login ... on User { databaseId } ... on Bot { databaseId } "
+    "} } } } } }"
+)
 
 
 @dataclass(frozen=True)
@@ -150,7 +169,7 @@ def comment_marker(scope: CommentScope) -> str:
         allow_nan=False,
         separators=(",", ":"),
     )
-    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(identity.encode(_UTF8)).hexdigest()
     return f"<!-- insomnia-run:comment:v1:{digest} -->"
 
 
@@ -301,7 +320,7 @@ def _encode_proxy_auth(
         return None
     import base64
 
-    encoded = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
+    encoded = base64.b64encode(f"{user}:{secret}".encode(_UTF8)).decode("ascii")
     return "Basic " + encoded
 
 
@@ -361,6 +380,29 @@ def _sanitize_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
             continue
         clean[key] = value
     return clean
+
+
+def _decode_response_body(data: bytes, content_encoding: str) -> bytes:
+    encoding = content_encoding.strip().lower()
+    if encoding in {"", "identity"}:
+        return data
+    if encoding != "gzip":
+        raise ValueError("Unsupported GitHub API content encoding.")
+    import zlib
+
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        decoded = decompressor.decompress(data, _MAX_RESPONSE_BYTES + 1)
+        if len(decoded) > _MAX_RESPONSE_BYTES or decompressor.unconsumed_tail:
+            raise ValueError(_SIZE_LIMIT_ERROR)
+        flushed = decompressor.flush()
+    except zlib.error as error:
+        raise ValueError("Invalid compressed GitHub API response.") from error
+    if len(decoded) + len(flushed) > _MAX_RESPONSE_BYTES:
+        raise ValueError(_SIZE_LIMIT_ERROR)
+    if not decompressor.eof or decompressor.unused_data:
+        raise ValueError("Invalid compressed GitHub API response.")
+    return decoded + flushed
 
 
 class _PooledHttpsTransport:
@@ -450,11 +492,13 @@ class _PooledHttpsTransport:
                 return ApiResponse(response.status, None), False
             data = response.read(_MAX_RESPONSE_BYTES + 1)
             if len(data) > _MAX_RESPONSE_BYTES:
-                raise ValueError("GitHub API response exceeded the size limit.")
+                raise ValueError(_SIZE_LIMIT_ERROR)
             reusable = bool(response.isclosed() and not response.will_close)
             if method == "HEAD":
                 return ApiResponse(response.status, None), reusable
-            parsed = json.loads(data)
+            content_encoding = response.getheader("Content-Encoding") or ""
+            decoded = _decode_response_body(data, content_encoding)
+            parsed = json.loads(decoded)
             return ApiResponse(response.status, parsed), reusable
         finally:
             response.close()
@@ -467,7 +511,7 @@ class _PooledHttpsTransport:
         cert_dir: str | None,
     ) -> _PoolKey:
         auth_digest = (
-            hashlib.sha256(proxy.auth_header.encode("utf-8")).hexdigest()
+            hashlib.sha256(proxy.auth_header.encode(_UTF8)).hexdigest()
             if proxy is not None and proxy.auth_header
             else ""
         )
@@ -603,8 +647,8 @@ def _owned_comment(
     if not isinstance(user, dict) or not _positive_int(user.get("id")):
         return None
     if user["id"] != author_id or _login(user).removesuffix(
-        "[bot]"
-    ) != author_login.lower().removesuffix("[bot]"):
+        _BOT_SUFFIX
+    ) != author_login.lower().removesuffix(_BOT_SUFFIX):
         return None
     if not isinstance(text, str) or not text.startswith(marker + "\n"):
         return None
@@ -708,6 +752,7 @@ def _publish(
     headers = {
         "Authorization": "Bearer " + token,
         "Accept": "application/vnd.github+json",
+        "Accept-Encoding": "gzip",
         "Content-Type": "application/json",
         "User-Agent": "insomnia-run",
         "X-GitHub-Api-Version": "2022-11-28",
@@ -715,7 +760,7 @@ def _publish(
 
     def request(method: str, url: str, payload: object = None) -> object:
         data = (
-            json.dumps(payload, ensure_ascii=True).encode("utf-8")
+            json.dumps(payload, ensure_ascii=True).encode(_UTF8)
             if payload is not None
             else None
         )
@@ -729,6 +774,10 @@ def _publish(
         if api.endswith(_GHES_API_PATH)
         else api + "/graphql"
     )
+    if issue_number is None:
+        return _publish_pr_event(
+            context, scope, generation, redacted_body, request, api, graphql
+        )
     target = _verified_target(context, issue_number, request, api)
     if target is None:
         return CommentPublication("skipped", notice=COMMENT_SKIP_NOTICE)
@@ -736,6 +785,131 @@ def _publish(
     author = _authenticated_author(request, graphql)
     return _upsert_comment(
         request, repo_url, number, author, scope, generation, redacted_body
+    )
+
+
+def _graphql_login(author: object) -> str:
+    if not isinstance(author, dict):
+        return ""
+    login = author.get("login")
+    if not isinstance(login, str) or not login:
+        return ""
+    if author.get("__typename") == "Bot" and not login.lower().endswith(_BOT_SUFFIX):
+        return login + _BOT_SUFFIX
+    return login
+
+
+def _matches_graphql_repo(repo: object, repository_id: object, full_name: str) -> bool:
+    return (
+        isinstance(repo, dict)
+        and _positive_int(repository_id)
+        and _positive_int(repo.get("databaseId"))
+        and repo["databaseId"] == repository_id
+        and str(repo.get("nameWithOwner", "")).lower() == full_name.lower()
+    )
+
+
+def _graphql_comment_to_rest(node: object) -> dict[str, Any]:
+    item = _object(node)
+    author = item.get("author")
+    user: dict[str, Any] | None = None
+    if isinstance(author, dict) and _positive_int(author.get("databaseId")):
+        user = {"id": author["databaseId"], "login": _graphql_login(author)}
+    return {"id": item.get("databaseId"), "body": item.get("body"), "user": user}
+
+
+def _parse_viewer(data: dict[str, Any]) -> tuple[int, str]:
+    viewer = _object(data.get("viewer"))
+    author_id, author_login = viewer.get("databaseId"), viewer.get("login")
+    if (
+        not _positive_int(author_id)
+        or not isinstance(author_login, str)
+        or not author_login
+    ):
+        raise ValueError("Unknown authenticated comment author.")
+    return author_id, author_login
+
+
+def _prepare_comment_body(
+    scope: CommentScope, generation: CommentGeneration, redacted_body: str
+) -> tuple[str, str]:
+    marker = comment_marker(scope)
+    body = f"{marker}\n<!-- insomnia-run:generation:v1:{generation.run_number}:{generation.run_attempt} -->\n\n{redacted_body}"
+    if len(body.encode(_UTF8)) > _MAX_COMMENT_BYTES:
+        raise ValueError("Comment exceeded the size limit.")
+    return marker, body
+
+
+def _publish_pr_event(
+    context: CommentContext,
+    scope: CommentScope,
+    generation: CommentGeneration,
+    redacted_body: str,
+    request: Callable[[str, str, object], object],
+    api: str,
+    graphql: str,
+) -> CommentPublication:
+    repository_id = _object(context.event.get("repository")).get("id")
+    if not _trusted_pr(
+        context.event.get("pull_request"), context.repository, repository_id
+    ):
+        return CommentPublication("skipped", notice=COMMENT_SKIP_NOTICE)
+    pull = _object(context.event.get("pull_request"))
+    number = pull.get("number")
+    if (
+        not _positive_int(number)
+        or type(context.event.get("number")) is not int
+        or context.event["number"] != number
+    ):
+        raise ValueError(_INVALID_PR_NUMBER)
+    marker, body = _prepare_comment_body(scope, generation, redacted_body)
+    owner, repo_name = context.repository.split("/", 1)
+    gql_response = _object(
+        request(
+            "POST",
+            graphql,
+            {
+                "query": _PR_CONTEXT_QUERY,
+                "variables": {"owner": owner, "name": repo_name, "number": number},
+            },
+        )
+    )
+    if gql_response.get("errors"):
+        raise ValueError("GitHub identity query failed.")
+    data = _object(gql_response.get("data"))
+    author = _parse_viewer(data)
+    repo = _object(data.get("repository"))
+    if not _matches_graphql_repo(repo, repository_id, context.repository):
+        raise ValueError("Mismatched repository identity.")
+    live_pull = _object(repo.get("pullRequest"))
+    if live_pull.get("number") != number:
+        raise ValueError("Mismatched pull request number.")
+    if (
+        _graphql_login(live_pull.get("author")).lower() in _DEPENDABOT
+        or not _matches_graphql_repo(
+            live_pull.get("headRepository"), repository_id, context.repository
+        )
+        or not _matches_graphql_repo(
+            live_pull.get("baseRepository"), repository_id, context.repository
+        )
+    ):
+        return CommentPublication("skipped", notice=COMMENT_SKIP_NOTICE)
+    repo_url = f"{api}/repos/{context.repository}"
+    comments = _object(live_pull.get("comments"))
+    has_prev = _object(comments.get("pageInfo")).get("hasPreviousPage")
+    if type(has_prev) is not bool:
+        raise ValueError("Invalid comment pagination state.")
+    if has_prev:
+        entries: Iterable[object] = _comment_pages(
+            request, f"{repo_url}/issues/{number}/comments"
+        )
+    else:
+        nodes = comments.get("nodes")
+        if not isinstance(nodes, list) or len(nodes) > 100:
+            raise ValueError("Invalid comment page.")
+        entries = [_graphql_comment_to_rest(node) for node in nodes]
+    return _upsert_entries(
+        request, repo_url, number, author, marker, body, generation, entries
     )
 
 
@@ -775,41 +949,24 @@ def _verified_target(
 def _authenticated_author(
     request: Callable[[str, str, object], object], graphql: str
 ) -> tuple[int, str]:
-    viewer_response = _object(
-        request("POST", graphql, {"query": "query { viewer { databaseId login } }"})
-    )
+    viewer_response = _object(request("POST", graphql, {"query": _VIEWER_QUERY}))
     if viewer_response.get("errors"):
         raise ValueError("GitHub identity query failed.")
-    viewer = _object(_object(viewer_response.get("data")).get("viewer"))
-    author_id, author_login = viewer.get("databaseId"), viewer.get("login")
-    if (
-        not _positive_int(author_id)
-        or not isinstance(author_login, str)
-        or not author_login
-    ):
-        raise ValueError("Unknown authenticated comment author.")
-
-    return author_id, author_login
+    return _parse_viewer(_object(viewer_response.get("data")))
 
 
-def _upsert_comment(
+def _upsert_entries(
     request: Callable[[str, str, object], object],
     repo_url: str,
     number: int,
     author: tuple[int, str],
-    scope: CommentScope,
+    marker: str,
+    body: str,
     generation: CommentGeneration,
-    redacted_body: str,
+    entries: Iterable[object],
 ) -> CommentPublication:
-    marker = comment_marker(scope)
-    body = f"{marker}\n<!-- insomnia-run:generation:v1:{generation.run_number}:{generation.run_attempt} -->\n\n{redacted_body}"
-    if len(body.encode("utf-8")) > _MAX_COMMENT_BYTES:
-        raise ValueError("Comment exceeded the size limit.")
     comments_url = f"{repo_url}/issues/{number}/comments"
-    existing = (
-        _owned_comment(entry, *author, marker)
-        for entry in _comment_pages(request, comments_url)
-    )
+    existing = (_owned_comment(entry, *author, marker) for entry in entries)
     latest = max((entry for entry in existing if entry is not None), default=None)
     if latest is not None:
         previous, comment_id, text = latest
@@ -827,6 +984,29 @@ def _upsert_comment(
     if not _positive_int(response.get("id")):
         raise ValueError("Invalid created comment ID.")
     return CommentPublication("created", str(response["id"]))
+
+
+def _upsert_comment(
+    request: Callable[[str, str, object], object],
+    repo_url: str,
+    number: int,
+    author: tuple[int, str],
+    scope: CommentScope,
+    generation: CommentGeneration,
+    redacted_body: str,
+) -> CommentPublication:
+    marker, body = _prepare_comment_body(scope, generation, redacted_body)
+    comments_url = f"{repo_url}/issues/{number}/comments"
+    return _upsert_entries(
+        request,
+        repo_url,
+        number,
+        author,
+        marker,
+        body,
+        generation,
+        _comment_pages(request, comments_url),
+    )
 
 
 def _target(
@@ -873,7 +1053,7 @@ def _environment_publication(env: Mapping[str, str]) -> CommentPublication:
     if env.get("ACTION_COMMENT_ENABLED", "").lower() != "true":
         return CommentPublication("skipped")
     event = _object(
-        json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding=_UTF8))
     )
     matrix = json.loads(env.get("ACTION_COMMENT_MATRIX") or "null")
     if matrix is not None and not isinstance(matrix, dict):
@@ -899,7 +1079,7 @@ def _environment_publication(env: Mapping[str, str]) -> CommentPublication:
         generation=CommentGeneration(
             int(env["GITHUB_RUN_NUMBER"]), int(env["GITHUB_RUN_ATTEMPT"])
         ),
-        redacted_body=Path(env["ACTION_COMMENT_REPORT"]).read_text(encoding="utf-8"),
+        redacted_body=Path(env["ACTION_COMMENT_REPORT"]).read_text(encoding=_UTF8),
         token=env.get("ACTION_COMMENT_TOKEN", ""),
         issue_number=int(issue_number) if issue_number else None,
     )
