@@ -1078,3 +1078,15 @@ def test_junit_durations_preserve_measured_precision(duration):
     assert float(suite.find("testcase").attrib["time"]) == duration
     assert float(suite.attrib["time"]) == duration
     assert "e" not in suite.find("testcase").attrib["time"].lower()
+
+
+def test_junit_empty_run_error_message_is_self_closing():
+    report = InsoRunReport(
+        plan_end=0,
+        run_error=RunError(kind="execution", message=""),
+    )
+
+    xml = Reporter().generate_junit(report)
+
+    assert '<error type="execution" message="" />' in xml
+    assert ElementTree.fromstring(xml).find("./testcase/error").text is None

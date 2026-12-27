@@ -1293,6 +1293,7 @@ def test_publish_pr_comment_reuses_single_tls_handshake_on_loopback(
                 self.rfile.read(length)
             requests_seen.append(("POST", self.path))
             if self.path.endswith("/graphql"):
+                assert self.headers.get("Accept-Encoding") == "gzip"
                 self._send_json(
                     200,
                     {
@@ -1405,6 +1406,7 @@ def test_https_adapter_decodes_valid_gzip_and_rejects_bad_or_oversized(monkeypat
     for bad_payload, encoding in [
         (bomb, "gzip"),
         (b"not-gzip", "gzip"),
+        (valid_body[:-4], "gzip"),
         (valid_body + b"trailing", "gzip"),
         (b"{}", "br"),
     ]:
@@ -1416,11 +1418,92 @@ def test_https_adapter_decodes_valid_gzip_and_rejects_bad_or_oversized(monkeypat
         monkeypatch.setattr(
             bad_pool, "_open_connection", lambda target, proxy, *_: bad_conn
         )
-        with bad_pool:
-            with pytest.raises(ValueError):
-                bad_pool("GET", "https://api.github.com/bad", {}, None)
+        with bad_pool, pytest.raises(ValueError):
+            bad_pool("GET", "https://api.github.com/bad", {}, None)
         assert bad_resp.closed
         assert bad_conn.closed
+
+
+def test_graphql_null_pr_and_renamed_repo_skip(context, scope):
+    def null_pr_transport(method, url, headers, body):
+        assert "Accept-Encoding" not in headers
+        return ApiResponse(
+            200,
+            {
+                "data": {
+                    "viewer": {"databaseId": 42, "login": "publisher[bot]"},
+                    "repository": {
+                        "databaseId": 12,
+                        "nameWithOwner": "owner/project",
+                        "pullRequest": None,
+                    },
+                }
+            },
+        )
+
+    assert publish(context, scope, null_pr_transport).status == "skipped"
+
+    renamed = FakeTransport(context)
+    renamed.repository_name = "owner/renamed"
+    assert publish(context, scope, renamed).status == "skipped"
+
+
+def test_graphql_nullable_bot_comment_id_falls_back_to_rest(context, scope):
+    fallback = FakeTransport(context, [[old_comment(scope)]])
+
+    def transport(method, url, headers, body):
+        if url.endswith("/graphql"):
+            return ApiResponse(
+                200,
+                {
+                    "data": {
+                        "viewer": fallback.author,
+                        "repository": {
+                            "databaseId": 12,
+                            "nameWithOwner": "owner/project",
+                            "pullRequest": {
+                                "number": 8,
+                                "author": {"__typename": "User", "login": "maintainer"},
+                                "headRepository": {
+                                    "databaseId": 12,
+                                    "nameWithOwner": "owner/project",
+                                },
+                                "baseRepository": {
+                                    "databaseId": 12,
+                                    "nameWithOwner": "owner/project",
+                                },
+                                "comments": {
+                                    "pageInfo": {"hasPreviousPage": False},
+                                    "nodes": [
+                                        {
+                                            "databaseId": 123,
+                                            "body": old_comment(scope)["body"],
+                                            "author": {
+                                                "__typename": "Bot",
+                                                "login": "publisher",
+                                                "databaseId": None,
+                                            },
+                                        }
+                                    ],
+                                },
+                            },
+                        },
+                    }
+                },
+            )
+        return fallback(method, url, headers, body)
+
+    result = publish(context, scope, transport)
+    assert result.status == "updated"
+    assert any(call[0] == "GET" and "/comments?" in call[1] for call in fallback.calls)
+
+
+def test_graphql_rejects_boolean_pr_number(context, scope):
+    context.event["number"] = 1
+    context.event["pull_request"] = {**context.event["pull_request"], "number": 1}
+    transport = FakeTransport(context)
+    transport.pull = {**transport.pull, "number": True}
+    assert publish(context, scope, transport).status == "warning"
 
 
 def test_graphql_has_previous_page_falls_back_to_rest_pages(context, scope):
@@ -1452,7 +1535,7 @@ def test_graphql_ignores_comment_with_deleted_author(context, scope):
     result = publish(context, scope, transport)
     assert result.status == "created"
     assert len(transport.calls) == 2
-    assert transport.calls[0][2]["Accept-Encoding"] == "gzip"
+    assert "Accept-Encoding" not in transport.calls[0][2]
 
 
 @pytest.fixture

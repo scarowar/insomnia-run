@@ -15,6 +15,7 @@ _MAX_MESSAGE_BYTES = 2048
 _MAX_MARKDOWN_BYTES = 60000
 _DETAILS_CLOSE = "\n</details>\n\n"
 _LINE_BREAK = "<br /> "
+_TESTCASE_PREFIX = "  <testcase "
 _OVERVIEW_HEADER = "| Request | Passed | Failed | Skipped | Response |\n| --- | ---: | ---: | ---: | --- |\n"
 _FAILURE_HEADER = (
     "### Failed assertions\n\n| Request | Assertion | Failure |\n| --- | --- | --- |\n"
@@ -747,7 +748,7 @@ def _junit_result_xml(parts: list[str], classname: str, result: InsoResult) -> N
         summary = _xml_escape_attr(_junit_summary(message or description))
         body = _xml_escape_text(message or "Inso reported this test as failed.")
         parts.append(
-            f'  <testcase {attrs}>\n    <failure message="{summary}">{body}</failure>\n  </testcase>\n'
+            f'{_TESTCASE_PREFIX}{attrs}>\n    <failure message="{summary}">{body}</failure>\n  </testcase>\n'
         )
     elif result.status == InsoStatus.SKIP:
         msg_attr = (
@@ -755,14 +756,14 @@ def _junit_result_xml(parts: list[str], classname: str, result: InsoResult) -> N
         )
         if message is not None:
             parts.append(
-                f"  <testcase {attrs}>\n    <skipped{msg_attr}>{_xml_escape_text(message)}</skipped>\n  </testcase>\n"
+                f"{_TESTCASE_PREFIX}{attrs}>\n    <skipped{msg_attr}>{_xml_escape_text(message)}</skipped>\n  </testcase>\n"
             )
         else:
             parts.append(
-                f"  <testcase {attrs}>\n    <skipped{msg_attr} />\n  </testcase>\n"
+                f"{_TESTCASE_PREFIX}{attrs}>\n    <skipped{msg_attr} />\n  </testcase>\n"
             )
     else:
-        parts.append(f"  <testcase {attrs} />\n")
+        parts.append(f"{_TESTCASE_PREFIX}{attrs} />\n")
 
 
 class Reporter:
@@ -888,10 +889,15 @@ class Reporter:
                 f'type="{_xml_escape_attr(run_error.kind)}" '
                 f'message="{_xml_escape_attr(_junit_summary(message))}"'
             )
-            parts.append(
-                f'  <testcase classname="{escaped_classname}" name="Inso run error">\n'
+            error_xml = (
                 f"    <error {error_attrs}>{_xml_escape_text(message)}</error>\n"
-                "  </testcase>\n"
+                if message
+                else f"    <error {error_attrs} />\n"
+            )
+            parts.append(
+                f'{_TESTCASE_PREFIX}classname="{escaped_classname}" name="Inso run error">\n'
+                + error_xml
+                + "  </testcase>\n"
             )
 
         if not parts:
