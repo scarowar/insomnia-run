@@ -73,7 +73,7 @@ Examples use `insomnia-export.yaml`. For legacy Git Sync data under `.insomnia/W
 | `output-format` | No | | Request bounded convenience `json-output`; JSON files do not need this opt-in |
 | `junit-report` | No | `true` | Generate a JUnit XML report file |
 
-Verified Inso archive caching (`cache-inso`) is enabled by default. Report uploads (`upload-artifact`) are disabled by default. See the [migration guide](docs/migration.md) for upgrade details and runner requirements.
+Verified Inso release caching (`cache-inso`) is enabled by default. Report uploads (`upload-artifact`) are disabled by default. See the [migration guide](docs/migration.md) for upgrade details and runner requirements.
 
 [View all inputs](https://scarowar.github.io/insomnia-run/reference/inputs/)
 

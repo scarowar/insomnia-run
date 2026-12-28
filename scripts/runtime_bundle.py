@@ -27,6 +27,8 @@ MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 10_000
 SNAPSHOT_MEMORY_LIMIT = 128 * 1024 * 1024
 _SNAPSHOT_MEMORY_LIMIT = SNAPSHOT_MEMORY_LIMIT
+_O_NOFOLLOW_ATTR = "O_NOFOLLOW"
+_RUNNER_TEMP_ENV = "RUNNER_TEMP"
 ARCHIVE_SIZE_ERROR = "Archive size limit exceeded"
 BINARY_SHA_ERROR = "Inso binary failed SHA-256 verification"
 MANIFEST_NAME = "manifest.json"
@@ -67,7 +69,7 @@ def _check_directory_permissions(
 
 
 def _anchor_candidates() -> list[Path]:
-    values = (os.environ.get("RUNNER_TEMP", ""), tempfile.gettempdir())
+    values = (os.environ.get(_RUNNER_TEMP_ENV, ""), tempfile.gettempdir())
     candidates = [Path(os.path.abspath(value)) for value in values if value]
     candidates.extend(path.resolve() for path in tuple(candidates))
     candidates.extend(parent for path in tuple(candidates) for parent in path.parents)
@@ -105,7 +107,7 @@ def open_directory(path: Path, *, create: bool = False) -> Iterator[int]:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     descriptor = os.open(root, flags)
     try:
-        runner_temp = os.environ.get("RUNNER_TEMP")
+        runner_temp = os.environ.get(_RUNNER_TEMP_ENV)
         runner_anchor = bool(runner_temp and root == Path(runner_temp).resolve())
         _check_directory_permissions(
             descriptor, temporary_anchor=temporary_anchor, runner_anchor=runner_anchor
@@ -137,7 +139,7 @@ def regular_file(path: Path, *, dir_fd: int | None = None) -> Iterator[BinaryIO]
         raise ValueError("Managed file must name a single directory entry")
     descriptor = os.open(
         path,
-        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        os.O_RDONLY | getattr(os, _O_NOFOLLOW_ATTR, 0) | getattr(os, "O_NONBLOCK", 0),
         dir_fd=dir_fd,
     )
     with os.fdopen(descriptor, "rb") as stream:
@@ -328,7 +330,7 @@ def _stage_binary_file(
 ) -> int:
     descriptor = os.open(
         staged,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0),
         0o600,
         dir_fd=parent,
     )
@@ -356,7 +358,7 @@ def _validate_binary_name(binary_name: str) -> None:
 
 def _finalize_staged_binary(staged_fd: int) -> None:
     os.fchmod(staged_fd, 0o700)
-    if not os.environ.get("RUNNER_TEMP"):
+    if not os.environ.get(_RUNNER_TEMP_ENV):
         os.fsync(staged_fd)
 
 
@@ -370,7 +372,13 @@ def staged_verified_binary_file(
     max_bytes: int = MAX_ARCHIVE_BYTES,
     parent_fd: int | None = None,
 ) -> Iterator[Callable[[], Path]]:
-    """Stream a binary, verify its SHA-256, and yield an atomic commit callable."""
+    """Stream a binary, verify its SHA-256, and yield an atomic commit callable.
+
+    When parent_fd is supplied, the caller retains descriptor ownership and must
+    already have opened and validated it with O_DIRECTORY | O_NOFOLLOW; entry
+    symlink/open checks are skipped, and destination must still match parent_fd
+    when the yielded commit callable runs.
+    """
     _validate_binary_name(binary_name)
     expected = require_digest(expected_digest)
     if parent_fd is None and destination.is_symlink():
@@ -385,7 +393,7 @@ def staged_verified_binary_file(
         _check_existing_binary(parent, binary_name)
         fd = os.open(
             staged,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0),
             0o600,
             dir_fd=parent,
         )
@@ -518,7 +526,7 @@ def _open_snapshot_file(
     output: BinaryIO | None = None
     try:
         snapshot = Path(scratch.name) / "archive"
-        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0)
         descriptor = os.open(snapshot, flags, 0o600)
         output = os.fdopen(descriptor, "w+b")
         descriptor = None

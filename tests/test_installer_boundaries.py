@@ -1313,3 +1313,119 @@ def test_download_and_stage_binary_parent_swap_preserves_outside_scratch(
     assert outside_sentinel.read_bytes() == b"keep"
     assert not (runner / "bin" / "inso").exists()
     assert not capsys.readouterr().out
+
+
+def test_reuse_marker_rejects_bool_float_and_symlinked_install_dir(
+    tmp_path, monkeypatch
+):
+    import json
+
+    runner = tmp_path / "runner"
+    real_bin = runner / "pkg" / "real_bin"
+    real_bin.mkdir(parents=True)
+    binary = real_bin / "inso"
+    binary.write_bytes(b"#!/bin/sh\n")
+    binary.chmod(0o755)
+    link_bin = runner / "pkg" / "bin"
+    link_bin.symlink_to(real_bin, target_is_directory=True)
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+
+    with pytest.raises(OSError):
+        verify_inso_release._record_reuse_marker(link_bin, "13.3.1")
+
+    verify_inso_release._record_reuse_marker(real_bin, "13.3.1")
+    st = binary.stat()
+    marker = real_bin.parent / ".verified-official"
+    marker.write_text(
+        json.dumps(
+            {
+                "version": "13.3.1",
+                "size": float(st.st_size),
+                "mtime_ns": st.st_mtime_ns,
+                "ctime_ns": st.st_ctime_ns,
+                "ino": st.st_ino,
+            }
+        )
+    )
+    assert verify_inso_release._check_reuse_marker(real_bin, "13.3.1") is False
+
+
+def test_invalidate_reuse_marker_ignores_eperm_directory_only(tmp_path, monkeypatch):
+    import os
+
+    runner = tmp_path / "runner"
+    install_dir = runner / "pkg" / "bin"
+    install_dir.mkdir(parents=True)
+    marker_dir = install_dir.parent / ".verified-official"
+    marker_dir.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    real_unlink = os.unlink
+
+    def macos_eperm(path, *, dir_fd=None):
+        if path == ".verified-official":
+            raise PermissionError(1, "Operation not permitted")
+        return real_unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "unlink", macos_eperm)
+    verify_inso_release._invalidate_reuse_marker(install_dir)
+    assert marker_dir.is_dir()
+
+
+def test_offline_legacy_archive_cache_satisfies_bundled_binary_digest(
+    tmp_path, monkeypatch
+):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    binary = b"verified-inso-legacy"
+    raw = _make_tar_stream([("inso", binary, "file")]).getvalue()
+    archive_digest = hashlib.sha256(raw).hexdigest()
+    binary_digest = hashlib.sha256(binary).hexdigest()
+    (cache_dir / "archive").write_bytes(raw)
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=runner / "bin",
+        download_token_origin="",
+        download_origin=[],
+        offline_install=True,
+    )
+    verify_inso_release._install_cached_release(
+        args,
+        "https://example.invalid/inso.tar.xz",
+        archive_digest,
+        binary_digest=binary_digest,
+    )
+    assert (runner / "bin" / "inso").read_bytes() == binary
+    assert (cache_dir / "inso").read_bytes() == binary
+
+
+def test_cleanup_scratch_subdir_closes_safely_and_removes_dir(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    parent = os.open(runner, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        name = ".closefail-test"
+        os.mkdir(name, mode=0o700, dir_fd=parent)
+        scratch_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)
+        real_close = os.close
+
+        def fail_once(fd):
+            if fd == scratch_fd:
+                real_close(fd)
+                raise OSError(5, "EIO on close")
+            return real_close(fd)
+
+        monkeypatch.setattr(os, "close", fail_once)
+        verify_inso_release._cleanup_scratch_subdir(parent, name, scratch_fd)
+    finally:
+        os.close(parent)
+    assert not (runner / ".closefail-test").exists()
+    assert "EIO on close" in capsys.readouterr().err

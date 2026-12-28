@@ -23,6 +23,9 @@ _RAW_REPORT = "raw.txt"
 _REPORT_FILES = (_JUNIT_REPORT, _JSON_REPORT, _MARKDOWN_REPORT, _RAW_REPORT)
 
 
+_RUNNER_TEMP_ENV = "RUNNER_TEMP"
+
+
 def split_list(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
@@ -160,7 +163,7 @@ def _run_reports(
         progress=env.get("PROGRESS", "").lower() == "true",
         annotations=env.get("ANNOTATIONS", "").lower() == "true",
     )
-    runner_temp = Path(env["RUNNER_TEMP"]) if env.get("RUNNER_TEMP") else None
+    runner_temp = Path(env[_RUNNER_TEMP_ENV]) if env.get(_RUNNER_TEMP_ENV) else None
     try:
         return execute_run(
             options,
@@ -396,7 +399,7 @@ def run_action(env: dict[str, str]) -> int:
     _emit_workflow_masks(env)
     try:
         _validate_inputs(env)
-        if not env.get("RUNNER_TEMP"):
+        if not env.get(_RUNNER_TEMP_ENV):
             raise ValueError("RUNNER_TEMP is required.")
     except ValueError as error:
         print(f"::error::{error}")
@@ -416,7 +419,7 @@ def run_action(env: dict[str, str]) -> int:
             print(f"::error::{required_path} is required.")
             return 2
     report_dir = Path(
-        tempfile.mkdtemp(prefix="insomnia-run-reports.", dir=env["RUNNER_TEMP"])
+        tempfile.mkdtemp(prefix="insomnia-run-reports.", dir=env[_RUNNER_TEMP_ENV])
     )
     try:
         if (

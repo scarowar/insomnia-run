@@ -37,6 +37,9 @@ _ARCHIVE_CACHE_NAME = "archive"
 _REUSE_MARKER = ".verified-official"
 _REUSE_MARKER_MAX_BYTES = 4096
 _ARCHIVE_SHA_ERROR = "Archive failed SHA-256 verification"
+_RUNNER_TEMP_ENV = "RUNNER_TEMP"
+_STORE_TRUE = "store_true"
+_O_NOFOLLOW_ATTR = "O_NOFOLLOW"
 
 
 def binary_asset_key(asset: str) -> str:
@@ -132,58 +135,100 @@ def install_inso(
 
 
 def _check_runner_paths(archive_path: Path, install_dir: Path | None) -> None:
-    if os.environ.get("RUNNER_TEMP"):
-        root = Path(os.environ["RUNNER_TEMP"])
+    if os.environ.get(_RUNNER_TEMP_ENV):
+        root = Path(os.environ[_RUNNER_TEMP_ENV])
         runner_path(archive_path, root)
         if install_dir:
             runner_path(install_dir, root)
+
+
+def _is_directory_entry(name: str, *, dir_fd: int) -> bool:
+    try:
+        return stat.S_ISDIR(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
 
 
 def _invalidate_reuse_marker(install_dir: Path | None) -> None:
     if install_dir is None:
         return
     marker_dir = install_dir.parent
-    if os.environ.get("RUNNER_TEMP"):
-        root = Path(os.environ["RUNNER_TEMP"])
+    if os.environ.get(_RUNNER_TEMP_ENV):
+        root = Path(os.environ[_RUNNER_TEMP_ENV])
         try:
             runner_path(marker_dir, root)
         except ValueError:
             return
     try:
         with open_directory(marker_dir, create=False) as parent:
-            os.unlink(_REUSE_MARKER, dir_fd=parent)
+            try:
+                os.unlink(_REUSE_MARKER, dir_fd=parent)
+            except PermissionError:
+                if not _is_directory_entry(_REUSE_MARKER, dir_fd=parent):
+                    raise
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError, ValueError):
         pass
 
 
-def _stat_reuse_target(install_dir: Path) -> os.stat_result:
-    if not os.environ.get("RUNNER_TEMP"):
+def _is_executable_mode(st: os.stat_result) -> bool:
+    mode = st.st_mode
+    if not stat.S_ISREG(mode):
+        return False
+    uid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+    if uid == 0:
+        return bool(mode & 0o111)
+    if st.st_uid == uid:
+        return bool(mode & stat.S_IXUSR)
+    groups = set(os.getgroups()) if hasattr(os, "getgroups") else set()
+    if st.st_gid in groups or st.st_gid == (
+        os.getegid() if hasattr(os, "getegid") else os.getgid()
+    ):
+        return bool(mode & stat.S_IXGRP)
+    return bool(mode & stat.S_IXOTH)
+
+
+@contextmanager
+def _open_reuse_parent_and_stat(
+    install_dir: Path,
+) -> Iterator[tuple[int, os.stat_result]]:
+    if not os.environ.get(_RUNNER_TEMP_ENV):
         raise ValueError("RUNNER_TEMP is required for reuse verification")
-    root = Path(os.environ["RUNNER_TEMP"])
+    root = Path(os.environ[_RUNNER_TEMP_ENV])
     runner_path(install_dir, root)
     runner_path(install_dir.parent, root)
-    binary = install_dir / _INSO_BINARY_NAME
-    st = os.lstat(binary)
-    if not stat.S_ISREG(st.st_mode) or not os.access(binary, os.X_OK):
-        raise ValueError("Inso binary is not a regular executable")
-    return st
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, _O_NOFOLLOW_ATTR, 0)
+    file_flags = (
+        os.O_RDONLY | getattr(os, _O_NOFOLLOW_ATTR, 0) | getattr(os, "O_NONBLOCK", 0)
+    )
+    with open_directory(install_dir.parent, create=False) as parent:
+        bin_fd = os.open(install_dir.name, dir_flags, dir_fd=parent)
+        try:
+            binary_fd = os.open(_INSO_BINARY_NAME, file_flags, dir_fd=bin_fd)
+            try:
+                st = os.fstat(binary_fd)
+            finally:
+                os.close(binary_fd)
+        finally:
+            os.close(bin_fd)
+        if not _is_executable_mode(st):
+            raise ValueError("Inso binary is not a regular executable")
+        yield parent, st
 
 
 def _record_reuse_marker(install_dir: Path, version: str) -> None:
-    st = _stat_reuse_target(install_dir)
-    payload = json.dumps(
-        {
-            "version": version,
-            "size": st.st_size,
-            "mtime_ns": st.st_mtime_ns,
-            "ctime_ns": st.st_ctime_ns,
-            "ino": st.st_ino,
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
     temp_name = f".verified-{secrets.token_hex(8)}"
-    with open_directory(install_dir.parent, create=False) as parent:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    with _open_reuse_parent_and_stat(install_dir) as (parent, st):
+        payload = json.dumps(
+            {
+                "version": version,
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "ctime_ns": st.st_ctime_ns,
+                "ino": st.st_ino,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0)
         descriptor = os.open(temp_name, flags, 0o600, dir_fd=parent)
         try:
             with os.fdopen(descriptor, "wb") as output:
@@ -199,23 +244,30 @@ def _record_reuse_marker(install_dir: Path, version: str) -> None:
                 pass
 
 
+def _exact_int_eq(value: object, expected: int) -> bool:
+    return type(value) is int and value == expected
+
+
 def _check_reuse_marker(install_dir: Path, version: str) -> bool:
-    st = _stat_reuse_target(install_dir)
     with (
-        open_directory(install_dir.parent, create=False) as parent,
+        _open_reuse_parent_and_stat(install_dir) as (parent, st),
         regular_file(Path(_REUSE_MARKER), dir_fd=parent) as stream,
     ):
         raw = stream.read(_REUSE_MARKER_MAX_BYTES + 1)
     if len(raw) > _REUSE_MARKER_MAX_BYTES:
         return False
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
     return (
         isinstance(data, dict)
-        and data.get("version") == version
-        and data.get("size") == st.st_size
-        and data.get("mtime_ns") == st.st_mtime_ns
-        and data.get("ctime_ns") == st.st_ctime_ns
-        and data.get("ino") == st.st_ino
+        and type(data.get("version")) is str
+        and data["version"] == version
+        and _exact_int_eq(data.get("size"), st.st_size)
+        and _exact_int_eq(data.get("mtime_ns"), st.st_mtime_ns)
+        and _exact_int_eq(data.get("ctime_ns"), st.st_ctime_ns)
+        and _exact_int_eq(data.get("ino"), st.st_ino)
     )
 
 
@@ -297,7 +349,13 @@ def _cleanup_scratch_subdir(parent: int, name: str, scratch_fd: int) -> None:
             f"Warning: failed to scan scratch directory '{name}': {error}",
             file=sys.stderr,
         )
-    os.close(scratch_fd)
+    try:
+        os.close(scratch_fd)
+    except OSError as error:
+        print(
+            f"Warning: failed to close scratch directory '{name}': {error}",
+            file=sys.stderr,
+        )
     try:
         os.rmdir(name, dir_fd=parent)
     except FileNotFoundError:
@@ -313,7 +371,7 @@ def _cleanup_scratch_subdir(parent: int, name: str, scratch_fd: int) -> None:
 def _scratch_subdir(parent: int, prefix: str) -> Iterator[tuple[str, int]]:
     name = f"{prefix}{secrets.token_hex(12)}"
     os.mkdir(name, mode=0o700, dir_fd=parent)
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, _O_NOFOLLOW_ATTR, 0)
     try:
         scratch_fd = os.open(name, flags, dir_fd=parent)
     except BaseException:
@@ -387,18 +445,72 @@ def _download_and_stage_binary(
             require_directory_identity(args.cache_directory, parent)
             if extracted is None or cache_commit is None:
                 raise ValueError(BINARY_SHA_ERROR)
-            cache_commit()
             if install_commit is not None:
                 install_commit()
+            cache_commit()
             try:
                 os.unlink(_ARCHIVE_CACHE_NAME, dir_fd=parent)
-            except (FileNotFoundError, IsADirectoryError, PermissionError):
+            except (FileNotFoundError, IsADirectoryError):
                 pass
+            except PermissionError as error:
+                if not _is_directory_entry(_ARCHIVE_CACHE_NAME, dir_fd=parent):
+                    print(
+                        f"Warning: failed to remove legacy archive cache: {error}",
+                        file=sys.stderr,
+                    )
+            except OSError as error:
+                print(
+                    f"Warning: failed to remove legacy archive cache: {error}",
+                    file=sys.stderr,
+                )
         finally:
             try:
                 os.unlink(temp_archive.name, dir_fd=parent)
             except FileNotFoundError:
                 pass
+
+
+def _try_install_legacy_archive(
+    parent: int, args: argparse.Namespace, digest: str, binary_digest: str
+) -> bool:
+    archive = Path(_ARCHIVE_CACHE_NAME)
+    try:
+        with (
+            snapshot_verified_stream(archive, digest, archive_dir_fd=parent) as stream,
+            ExitStack() as stack,
+        ):
+            scratch_name, scratch_fd = stack.enter_context(
+                _scratch_subdir(parent, ".insomnia-extract-")
+            )
+            extract_single_binary_from_stream(
+                stream,
+                args.cache_directory / scratch_name,
+                destination_dir_fd=scratch_fd,
+            )
+            source = stack.enter_context(
+                regular_file(Path(_INSO_BINARY_NAME), dir_fd=scratch_fd)
+            )
+            cache_commit = stack.enter_context(
+                staged_verified_binary_file(
+                    source,
+                    binary_digest,
+                    args.cache_directory,
+                    parent_fd=parent,
+                )
+            )
+            install_commit: Callable[[], Path] | None = None
+            if args.install_dir is not None:
+                source.seek(0)
+                install_commit = stack.enter_context(
+                    staged_verified_binary_file(source, binary_digest, args.install_dir)
+                )
+            require_directory_identity(args.cache_directory, parent)
+            if install_commit is not None:
+                install_commit()
+            cache_commit()
+        return True
+    except FileNotFoundError:
+        return False
 
 
 def _install_cached_release(
@@ -413,6 +525,10 @@ def _install_cached_release(
         if binary_digest:
             cache_exists = _try_install_binary_from_cache(parent, args, binary_digest)
             if cache_exists is None:
+                return
+            if not cache_exists and _try_install_legacy_archive(
+                parent, args, digest, binary_digest
+            ):
                 return
             if cache_exists and args.offline_install:
                 raise ValueError(BINARY_SHA_ERROR)
@@ -481,10 +597,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--install-dir", type=Path)
     parser.add_argument("--download-token-origin", default="")
     parser.add_argument("--download-origin", action="append", default=[])
-    parser.add_argument("--offline-install", action="store_true")
-    parser.add_argument("--cache-key", action="store_true")
-    parser.add_argument("--record-reuse", action="store_true")
-    parser.add_argument("--check-reuse", action="store_true")
+    parser.add_argument("--offline-install", action=_STORE_TRUE)
+    parser.add_argument("--cache-key", action=_STORE_TRUE)
+    parser.add_argument("--record-reuse", action=_STORE_TRUE)
+    parser.add_argument("--check-reuse", action=_STORE_TRUE)
     return parser
 
 

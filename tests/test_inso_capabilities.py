@@ -300,3 +300,39 @@ def test_capability_probe_raises_when_binary_changes_mid_probe(tmp_path, monkeyp
     with pytest.raises(InsoConfigurationError, match="changed during capability"):
         runner._supports_native_report()
     assert not (cache_dir / ".capability-cache.json").exists()
+
+
+def test_capability_cache_rejects_bool_float_fingerprint_and_world_writable_dir(
+    tmp_path, monkeypatch
+):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    inso = fake_bin / "inso"
+    inso.write_text("#!/bin/sh\necho ok\n")
+    inso.chmod(0o755)
+    root = tmp_path / "runner_temp"
+    cache_dir = root / "cache"
+    cache_dir.mkdir(parents=True)
+    monkeypatch.setenv("PATH", str(fake_bin))
+
+    runner = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=cache_dir,
+        capability_cache_root=root,
+    )
+    fp = runner._inso_fingerprint()
+    assert fp is not None
+    spoofed = [fp[0], fp[1], fp[2], float(fp[3]), fp[4], fp[5]]
+    (cache_dir / ".capability-cache.json").write_text(
+        json.dumps({"fingerprint": spoofed, "native_report": True})
+    )
+    assert runner._read_capability_cache(fp) is None
+
+    (cache_dir / ".capability-cache.json").write_text(
+        json.dumps({"fingerprint": fp, "native_report": True})
+    )
+    cache_dir.chmod(0o777)
+    try:
+        assert runner._read_capability_cache(fp) is None
+    finally:
+        cache_dir.chmod(0o700)
