@@ -18,6 +18,7 @@ from install_runtime import download_archive
 from runtime_bundle import (
     ARCHIVE_SIZE_ERROR,
     BINARY_SHA_ERROR,
+    check_directory_permissions,
     extract_single_binary_from_stream,
     open_directory,
     regular_file,
@@ -195,19 +196,37 @@ def _open_reuse_parent_and_stat(
     if not os.environ.get(_RUNNER_TEMP_ENV):
         raise ValueError("RUNNER_TEMP is required for reuse verification")
     root = Path(os.environ[_RUNNER_TEMP_ENV])
-    runner_path(install_dir, root)
-    runner_path(install_dir.parent, root)
-    if install_dir.name in {"", ".", ".."} or ".." in install_dir.parts:
+    resolved_root = root.resolve(strict=True)
+    resolved_install = runner_path(install_dir, root)
+    resolved_parent = runner_path(install_dir.parent, root)
+    if (
+        install_dir.name in {"", ".", ".."}
+        or ".." in install_dir.parts
+        or not resolved_install.is_relative_to(resolved_root)
+        or resolved_install.parent != resolved_parent
+        or resolved_install.name != install_dir.name
+    ):
         raise ValueError("Inso install directory must be a normalized path")
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, _O_NOFOLLOW_ATTR, 0)
     with open_directory(install_dir.parent, create=False) as parent:
-        bin_fd = os.open(install_dir.name, dir_flags, dir_fd=parent)
+        child_name = next(
+            (entry for entry in os.listdir(parent) if entry == resolved_install.name),
+            None,
+        )
+        if child_name is None:
+            raise FileNotFoundError(install_dir)
+        bin_fd = os.open(child_name, dir_flags, dir_fd=parent)
         try:
+            check_directory_permissions(bin_fd, temporary_anchor=False)
             st = os.stat(_INSO_BINARY_NAME, dir_fd=bin_fd, follow_symlinks=False)
         finally:
             os.close(bin_fd)
-        if not _is_executable_mode(st):
-            raise ValueError("Inso binary is not a regular executable")
+        if (
+            not _is_executable_mode(st)
+            or st.st_uid not in (0, os.getuid())
+            or bool(st.st_mode & 0o022)
+        ):
+            raise ValueError("Inso binary is not a safe regular executable")
         yield parent, st
 
 
@@ -249,6 +268,11 @@ def _check_reuse_marker(install_dir: Path, version: str) -> bool:
         _open_reuse_parent_and_stat(install_dir) as (parent, st),
         regular_file(Path(_REUSE_MARKER), dir_fd=parent) as stream,
     ):
+        marker_stat = os.fstat(stream.fileno())
+        if marker_stat.st_uid not in (0, os.getuid()) or bool(
+            marker_stat.st_mode & 0o022
+        ):
+            return False
         raw = stream.read(_REUSE_MARKER_MAX_BYTES + 1)
     if len(raw) > _REUSE_MARKER_MAX_BYTES:
         return False
@@ -597,7 +621,7 @@ def _handle_reuse_mode(
         if not _check_reuse_marker(args.install_dir, args.inso_version):
             parser.exit(1, "Verified Inso binary is not reusable\n")
         return True
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RuntimeError):
         parser.exit(1, "Verified Inso binary is not reusable\n")
 
 

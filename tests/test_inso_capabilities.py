@@ -322,7 +322,8 @@ def test_capability_cache_rejects_bool_float_fingerprint_and_world_writable_dir(
     )
     fp = runner._inso_fingerprint()
     assert fp is not None
-    spoofed = [fp[0], fp[1], fp[2], float(fp[3]), fp[4], fp[5]]
+    spoofed = list(fp)
+    spoofed[4] = float(fp[4])
     (cache_dir / ".capability-cache.json").write_text(
         json.dumps({"fingerprint": spoofed, "native_report": True})
     )
@@ -386,3 +387,91 @@ def test_capability_cache_handles_symlinked_root_and_rejects_writable_root(
         assert fd is None
     finally:
         real_parent.chmod(0o700)
+
+
+def test_capability_cache_distinguishes_launcher_aliases(tmp_path, monkeypatch):
+    alias_a = tmp_path / "alias_a"
+    alias_b = tmp_path / "alias_b"
+    alias_a.mkdir()
+    alias_b.mkdir()
+    launcher = tmp_path / "launcher.sh"
+    launcher.write_text('#!/bin/sh\necho "  --output <file>"\n')
+    launcher.chmod(0o755)
+    (alias_a / "inso").symlink_to(launcher)
+    (alias_b / "inso").symlink_to(launcher)
+
+    root = tmp_path / "runner_temp"
+    cache_dir = root / "cache"
+    cache_dir.mkdir(parents=True)
+    calls = []
+
+    def execute(cmd, timeout):
+        calls.append(cmd)
+        return CompletedProcess(cmd, 0, "  --output <file>\n", "")
+
+    monkeypatch.setattr(InsoRunner, "_run_command", staticmethod(execute))
+    runner = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=cache_dir,
+        capability_cache_root=root,
+    )
+
+    monkeypatch.setenv("PATH", str(alias_a))
+    fp_a = runner._inso_fingerprint()
+    assert runner._supports_native_report() is True
+    assert len(calls) == 1
+
+    monkeypatch.setenv("PATH", str(alias_b))
+    fp_b = runner._inso_fingerprint()
+    assert fp_a is not None
+    assert fp_b is not None
+    assert fp_a[0] != fp_b[0]
+    assert fp_a[1:] == fp_b[1:]
+    assert runner._supports_native_report() is True
+    assert len(calls) == 2
+
+
+def test_capability_cache_ignores_symlink_loop_runtime_error_and_writable_file(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    inso = fake_bin / "inso"
+    inso.write_text("#!/bin/sh\necho ok\n")
+    inso.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin))
+
+    root = tmp_path / "runner_temp"
+    cache_dir = root / "cache"
+    cache_dir.mkdir(parents=True)
+    calls = []
+
+    def execute(cmd, timeout):
+        calls.append(cmd)
+        return CompletedProcess(cmd, 0, "  --output <file>\n", "")
+
+    monkeypatch.setattr(InsoRunner, "_run_command", staticmethod(execute))
+    runner = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=cache_dir,
+        capability_cache_root=root,
+    )
+    fp = runner._inso_fingerprint()
+    assert fp is not None
+    cache_file = cache_dir / ".capability-cache.json"
+    cache_file.write_text(json.dumps({"fingerprint": fp, "native_report": True}))
+    cache_file.chmod(0o666)
+    try:
+        assert runner._read_capability_cache(fp) is None
+    finally:
+        cache_file.chmod(0o600)
+
+    def raise_loop(self, strict=False):
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", raise_loop)
+    assert runner._open_capability_cache_dir(create=False) is None
+    assert runner._supports_native_report() is True
+    assert len(calls) == 1

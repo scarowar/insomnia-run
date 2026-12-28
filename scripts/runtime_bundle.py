@@ -52,7 +52,7 @@ def require_digest(value: str) -> str:
     return value.lower()
 
 
-def _check_directory_permissions(
+def check_directory_permissions(
     descriptor: int, *, temporary_anchor: bool, runner_anchor: bool = False
 ) -> None:
     metadata = os.fstat(descriptor)
@@ -109,7 +109,7 @@ def open_directory(path: Path, *, create: bool = False) -> Iterator[int]:
     try:
         runner_temp = os.environ.get(_RUNNER_TEMP_ENV)
         runner_anchor = bool(runner_temp and root == Path(runner_temp).resolve())
-        _check_directory_permissions(
+        check_directory_permissions(
             descriptor, temporary_anchor=temporary_anchor, runner_anchor=runner_anchor
         )
         system_walk = root == Path(path.absolute().anchor)
@@ -117,7 +117,7 @@ def open_directory(path: Path, *, create: bool = False) -> Iterator[int]:
             child = _open_child_directory(descriptor, part, flags, create=create)
             os.close(descriptor)
             descriptor = child
-            _check_directory_permissions(
+            check_directory_permissions(
                 descriptor,
                 temporary_anchor=system_walk and index < len(relative.parts) - 1,
             )

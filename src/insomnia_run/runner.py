@@ -292,6 +292,37 @@ class InsoRunner:
             return False
         return True
 
+    def _walk_capability_parts(
+        self,
+        descriptor: int,
+        parts: tuple[str, ...],
+        dir_flags: int,
+        *,
+        create: bool,
+        temporary_anchor: bool,
+        runner_anchor_last: bool = False,
+    ) -> int | None:
+        try:
+            for idx, part in enumerate(parts):
+                child = self._open_child_dir(descriptor, part, dir_flags, create=create)
+                os.close(descriptor)
+                descriptor = child
+                runner_anchor = runner_anchor_last and idx == len(parts) - 1
+                if not self._check_cache_dir_permissions(
+                    descriptor,
+                    temporary_anchor=temporary_anchor,
+                    runner_anchor=runner_anchor,
+                ):
+                    os.close(descriptor)
+                    descriptor = -1
+                    return None
+            result = descriptor
+            descriptor = -1
+            return result
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+
     def _open_capability_cache_dir(self, *, create: bool) -> int | None:
         cache_dir = self._capability_cache_dir
         root = self._capability_cache_root
@@ -301,7 +332,10 @@ class InsoRunner:
         abs_cache = Path(os.path.abspath(cache_dir))
         if abs_cache == abs_root or not abs_cache.is_relative_to(abs_root):
             return None
-        resolved_root = root.resolve(strict=True)
+        try:
+            resolved_root = root.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
         anchor = Path(resolved_root.anchor)
         root_parts = resolved_root.relative_to(anchor).parts
         cache_parts = abs_cache.relative_to(abs_root).parts
@@ -315,31 +349,25 @@ class InsoRunner:
                 descriptor = -1
                 os.close(bad_fd)
                 return None
-            for idx, part in enumerate(root_parts):
-                child = self._open_child_dir(descriptor, part, dir_flags, create=False)
-                os.close(descriptor)
-                descriptor = child
-                if not self._check_cache_dir_permissions(
-                    descriptor,
-                    temporary_anchor=True,
-                    runner_anchor=(idx == len(root_parts) - 1),
-                ):
-                    bad_fd = descriptor
-                    descriptor = -1
-                    os.close(bad_fd)
-                    return None
-            for part in cache_parts:
-                child = self._open_child_dir(descriptor, part, dir_flags, create=create)
-                os.close(descriptor)
-                descriptor = child
-                if not self._check_cache_dir_permissions(
-                    descriptor, temporary_anchor=False
-                ):
-                    bad_fd = descriptor
-                    descriptor = -1
-                    os.close(bad_fd)
-                    return None
-            return descriptor
+            walk_fd = descriptor
+            descriptor = -1
+            next_fd = self._walk_capability_parts(
+                walk_fd,
+                root_parts,
+                dir_flags,
+                create=False,
+                temporary_anchor=True,
+                runner_anchor_last=True,
+            )
+            if next_fd is None:
+                return None
+            return self._walk_capability_parts(
+                next_fd,
+                cache_parts,
+                dir_flags,
+                create=create,
+                temporary_anchor=False,
+            )
         except BaseException:
             if descriptor >= 0:
                 os.close(descriptor)
@@ -351,11 +379,13 @@ class InsoRunner:
         if not binary:
             return None
         try:
+            invoked = os.path.abspath(binary)
             resolved = os.path.realpath(binary)
             st = os.stat(resolved)
         except OSError:
             return None
         return [
+            invoked,
             resolved,
             st.st_dev,
             st.st_ino,
@@ -377,7 +407,12 @@ class InsoRunner:
                 )
                 fd = os.open(".capability-cache.json", flags, dir_fd=dir_fd)
                 try:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    file_stat = os.fstat(fd)
+                    if (
+                        not stat.S_ISREG(file_stat.st_mode)
+                        or file_stat.st_uid not in (0, os.getuid())
+                        or bool(file_stat.st_mode & 0o022)
+                    ):
                         return None
                     raw = os.read(fd, _MAX_CAPABILITY_CACHE_BYTES + 1)
                 finally:

@@ -1330,7 +1330,7 @@ def test_reuse_marker_rejects_bool_float_and_symlinked_install_dir(
     link_bin.symlink_to(real_bin, target_is_directory=True)
     monkeypatch.setenv("RUNNER_TEMP", str(runner))
 
-    with pytest.raises(OSError):
+    with pytest.raises((OSError, ValueError)):
         verify_inso_release._record_reuse_marker(link_bin, "13.3.1")
 
     verify_inso_release._record_reuse_marker(real_bin, "13.3.1")
@@ -1576,3 +1576,96 @@ def test_cleanup_scratch_subdir_closes_safely_and_removes_dir(
         os.close(parent)
     assert not (runner / ".closefail-test").exists()
     assert "EIO on close" in capsys.readouterr().err
+
+
+def test_reuse_marker_rejects_same_basename_symlink_and_missing_dir(
+    tmp_path, monkeypatch
+):
+    runner = tmp_path / "runner"
+    other_bin = runner / "other" / "bin"
+    other_bin.mkdir(parents=True)
+    binary = other_bin / "inso"
+    binary.write_bytes(b"#!/bin/sh\necho ok\n")
+    binary.chmod(0o700)
+    pkg = runner / "pkg"
+    pkg.mkdir()
+    link_bin = pkg / "bin"
+    link_bin.symlink_to(other_bin, target_is_directory=True)
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+
+    with pytest.raises(ValueError, match="normalized"):
+        verify_inso_release._record_reuse_marker(link_bin, "13.3.1")
+    with pytest.raises(ValueError, match="normalized"):
+        verify_inso_release._check_reuse_marker(link_bin, "13.3.1")
+
+    missing_bin = pkg / "missing"
+    with pytest.raises(FileNotFoundError):
+        verify_inso_release._record_reuse_marker(missing_bin, "13.3.1")
+    with pytest.raises(FileNotFoundError):
+        verify_inso_release._check_reuse_marker(missing_bin, "13.3.1")
+
+
+def test_reuse_marker_rejects_writable_bin_dir_binary_and_marker(tmp_path, monkeypatch):
+    runner = tmp_path / "runner"
+    pkg = runner / "insomnia-run-inso"
+    bin_dir = pkg / "bin"
+    bin_dir.mkdir(parents=True)
+    binary = bin_dir / "inso"
+    binary.write_bytes(b"#!/bin/sh\necho ok\n")
+    binary.chmod(0o700)
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+
+    verify_inso_release._record_reuse_marker(bin_dir, "13.3.1")
+    assert verify_inso_release._check_reuse_marker(bin_dir, "13.3.1") is True
+
+    marker = pkg / ".verified-official"
+    bin_dir.chmod(0o777)
+    try:
+        with pytest.raises(ValueError, match="writable"):
+            verify_inso_release._check_reuse_marker(bin_dir, "13.3.1")
+    finally:
+        bin_dir.chmod(0o700)
+
+    binary.chmod(0o777)
+    try:
+        with pytest.raises(ValueError, match="safe regular executable"):
+            verify_inso_release._check_reuse_marker(bin_dir, "13.3.1")
+    finally:
+        binary.chmod(0o700)
+
+    marker.chmod(0o666)
+    try:
+        assert verify_inso_release._check_reuse_marker(bin_dir, "13.3.1") is False
+    finally:
+        marker.chmod(0o600)
+
+
+def test_reuse_cli_fails_closed_on_symlink_loop_runtime_error(tmp_path):
+    import subprocess
+
+    runner = tmp_path / "runner"
+    loop_a = runner / "loop_a"
+    loop_b = runner / "loop_b"
+    runner.mkdir()
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(
+                Path(__file__).resolve().parents[1]
+                / "scripts"
+                / "verify_inso_release.py"
+            ),
+            "--check-reuse",
+            "--inso-version",
+            "13.3.1",
+            "--install-dir",
+            str(loop_a / "bin"),
+        ],
+        env={**os.environ, "RUNNER_TEMP": str(runner)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert "not reusable" in result.stderr

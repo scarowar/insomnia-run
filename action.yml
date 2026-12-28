@@ -373,23 +373,31 @@ runs:
           echo "found=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
+        found="false"
+        detected_version=""
+        use_installed="false"
         if command -v inso &> /dev/null; then
           if version_output="$(inso --version 2>&1)" && [[ "$version_output" =~ ([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?) ]]; then
             installed_version="${BASH_REMATCH[1]}"
             if [[ "$installed_version" == "$INSO_VERSION" ]]; then
-              printf 'found=true\nversion=%s\nuse-installed-inso=false\n' "$installed_version" >> "$GITHUB_OUTPUT"
+              found="true"
+              detected_version="$installed_version"
               echo "Using preinstalled Inso CLI ${installed_version}"
             else
-              echo "found=false" >> "$GITHUB_OUTPUT"
               echo "Preinstalled Inso CLI does not match requested version ${INSO_VERSION}"
             fi
           else
-            echo "found=false" >> "$GITHUB_OUTPUT"
             echo "Preinstalled Inso CLI version could not be determined"
           fi
-        elif [[ -z "$INSO_SHA256" && -n "${RUNNER_TEMP:-}" && -n "${PYTHON_BIN:-}" && -n "${ACTION_PATH:-}" && -f "${RUNNER_TEMP}/insomnia-run-inso/.verified-official" && ! -L "${RUNNER_TEMP}/insomnia-run-inso/.verified-official" ]] && "$PYTHON_BIN" "${ACTION_PATH}/scripts/verify_inso_release.py" --check-reuse --inso-version "$INSO_VERSION" --install-dir "${RUNNER_TEMP}/insomnia-run-inso/bin" >/dev/null 2>&1; then
-          printf 'found=true\nversion=%s\nuse-installed-inso=true\n' "$INSO_VERSION" >> "$GITHUB_OUTPUT"
+        fi
+        if [[ "$found" != "true" && -z "$INSO_SHA256" && -n "${RUNNER_TEMP:-}" && -n "${PYTHON_BIN:-}" && -n "${ACTION_PATH:-}" && -f "${RUNNER_TEMP}/insomnia-run-inso/.verified-official" && ! -L "${RUNNER_TEMP}/insomnia-run-inso/.verified-official" ]] && "$PYTHON_BIN" "${ACTION_PATH}/scripts/verify_inso_release.py" --check-reuse --inso-version "$INSO_VERSION" --install-dir "${RUNNER_TEMP}/insomnia-run-inso/bin" >/dev/null 2>&1; then
+          found="true"
+          detected_version="$INSO_VERSION"
+          use_installed="true"
           echo "Reusing verified Inso CLI ${INSO_VERSION} from RUNNER_TEMP"
+        fi
+        if [[ "$found" == "true" ]]; then
+          printf 'found=true\nversion=%s\nuse-installed-inso=%s\n' "$detected_version" "$use_installed" >> "$GITHUB_OUTPUT"
         else
           echo "found=false" >> "$GITHUB_OUTPUT"
         fi
