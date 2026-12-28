@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import tempfile
 
 from .engine import ReportOptions, RunOutcome, execute_run
@@ -16,6 +17,9 @@ from .models import (
 from .native import validate_capture_headers
 from .runner import InsoConfigurationError
 
+_UTF8 = "utf-8"
+_INCLUDE_RAW_ENV = "INCLUDE_RAW_OUTPUT"
+_MAX_REPORT_JSON_BYTES = 64 * 1024 * 1024
 _JSON_REPORT = "report.json"
 _MARKDOWN_REPORT = "report.md"
 _JUNIT_REPORT = "junit.xml"
@@ -36,7 +40,7 @@ def convenience_json(payload: str, *, requested: bool) -> tuple[str, bool]:
 
 
 def write_outputs(path: Path, values: dict[str, str]) -> None:
-    with path.open("a", encoding="utf-8") as output:
+    with path.open("a", encoding=_UTF8) as output:
         for key, value in values.items():
             delimiter = secrets.token_hex(32)
             while delimiter in value:
@@ -67,7 +71,7 @@ _BOOLEAN_INPUTS = (
     "PROGRESS",
     "ANNOTATIONS",
     "KEEP_FILE",
-    "INCLUDE_RAW_OUTPUT",
+    _INCLUDE_RAW_ENV,
     "JUNIT_REPORT",
     "UPLOAD_ARTIFACT",
 )
@@ -146,7 +150,7 @@ def _run_reports(
     report_dir: Path,
     options: InsoCollectionOptions | InsoTestOptions,
 ) -> RunOutcome:
-    raw = env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true"
+    raw = env.get(_INCLUDE_RAW_ENV, "").lower() == "true"
     reporting = ReportOptions(
         workflow_url=env.get("WORKFLOW_URL"),
         include_raw_output=raw,
@@ -199,7 +203,7 @@ def _artifact_options_valid(env: dict[str, str]) -> bool:
 def _read_raw_markdown(markdown_file: Path) -> str:
     if not markdown_file.is_file():
         return ""
-    with markdown_file.open(encoding="utf-8", newline="") as handle:
+    with markdown_file.open(encoding=_UTF8, newline="") as handle:
         return handle.read()
 
 
@@ -209,21 +213,63 @@ def _required_report_files(
     required_files = [markdown_file]
     if env.get("JUNIT_REPORT", "true").lower() == "true":
         required_files.append(report_dir / _JUNIT_REPORT)
-    if env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true":
+    if env.get(_INCLUDE_RAW_ENV, "").lower() == "true":
         required_files.append(report_dir / _RAW_REPORT)
     return required_files
 
 
+def _read_regular_bytes(path: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Report file must be a regular file.")
+        return stream.read()
+
+
+def _outcome_matches_disk(
+    outcome: RunOutcome | None, raw_bytes: bytes, *, include_raw: bool
+) -> bool:
+    if len(raw_bytes) > _MAX_REPORT_JSON_BYTES:
+        return False
+    if outcome is None or outcome.report is None or not outcome.json_payload:
+        return False
+    if not include_raw and outcome.report.raw_output is not None:
+        return False
+    try:
+        return raw_bytes == outcome.json_payload.encode(_UTF8)
+    except UnicodeEncodeError:
+        return False
+
+
 def _read_action_report(
-    env: dict[str, str], report_dir: Path, code: int
+    env: dict[str, str],
+    report_dir: Path,
+    code: int,
+    *,
+    outcome: RunOutcome | None = None,
 ) -> tuple[InsoRunReport | None, str, str, int]:
     report = None
     payload = ""
     json_file, markdown_file = report_dir / _JSON_REPORT, report_dir / _MARKDOWN_REPORT
+    include_raw = env.get(_INCLUDE_RAW_ENV, "").lower() == "true"
     if json_file.is_file():
         try:
-            payload = json_file.read_text(encoding="utf-8")
-            report = InsoRunReport.model_validate_json(payload)
+            raw_bytes = _read_regular_bytes(json_file)
+            if outcome is not None and _outcome_matches_disk(
+                outcome, raw_bytes, include_raw=include_raw
+            ):
+                report = outcome.report
+                payload = outcome.json_payload
+            else:
+                payload = raw_bytes.decode(_UTF8)
+                del raw_bytes
+                report = InsoRunReport.model_validate_json(payload)
         except (ValueError, OSError):
             code = 2
     else:
@@ -256,7 +302,7 @@ def _copy_junit_report(
         try:
             junit = write_report_file(
                 env["JUNIT_OUTPUT_FILE"],
-                junit.read_text(encoding="utf-8"),
+                junit.read_text(encoding=_UTF8),
                 environ=env,
                 other_paths=[report_dir / name for name in _REPORT_FILES],
             )
@@ -326,7 +372,7 @@ def _write_job_summary(
     if (
         report is not None
         and rendered_markdown is not None
-        and len(rendered_markdown.encode("utf-8")) <= remaining
+        and len(rendered_markdown.encode(_UTF8)) <= remaining
     ):
         summary_markdown = rendered_markdown
     elif report is not None:
@@ -335,12 +381,12 @@ def _write_job_summary(
         summary_markdown = Reporter().generate_markdown(
             report,
             workflow_url=env.get("WORKFLOW_URL"),
-            include_raw_output=env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true",
+            include_raw_output=env.get(_INCLUDE_RAW_ENV, "").lower() == "true",
             max_bytes=remaining,
         )
     else:
         summary_markdown = ""
-    with summary_path.open("a", encoding="utf-8", newline="") as summary:
+    with summary_path.open("a", encoding=_UTF8, newline="") as summary:
         summary.write(summary_markdown)
 
 
@@ -429,8 +475,14 @@ def run_action(env: dict[str, str]) -> int:
         shutil.rmtree(report_dir)
         print(f"::error::{error}")
         return 2
-    code, markdown_reusable = _unpack_run_result(_run_reports(env, report_dir, options))
-    report, payload, markdown, code = _read_action_report(env, report_dir, code)
+    raw_outcome = _run_reports(env, report_dir, options)
+    code, markdown_reusable = _unpack_run_result(raw_outcome)
+    report, payload, markdown, code = _read_action_report(
+        env,
+        report_dir,
+        code,
+        outcome=raw_outcome if isinstance(raw_outcome, RunOutcome) else None,
+    )
     json_value, omitted = convenience_json(
         payload if report else "",
         requested=env.get("OUTPUT_FORMAT", "").lower() == "json",

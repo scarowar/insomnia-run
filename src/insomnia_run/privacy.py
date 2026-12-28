@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from functools import cache
+from itertools import islice
 from typing import Any, Literal, TypeVar, get_origin, get_type_hints
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
 
@@ -32,7 +33,29 @@ def _literal_fields(cls: type) -> frozenset[str]:
     )
 
 
+_SURROGATES = re.compile(r"[\uD800-\uDFFF]")
+_UTF8 = "utf-8"
 _REDACTED = "[REDACTED]"
+_REDACTED_RE = re.compile(re.escape(_REDACTED))
+_CREDENTIAL_NEEDLES = (
+    "auth",
+    "cookie",
+    "key",
+    "token",
+    "secret",
+    "passw",
+    "sig",
+    "x-amz-credential",
+)
+_HEADER_NEEDLES = ("auth", "cookie", "key")
+
+
+@cache
+def _redactable_fields(cls: type) -> tuple[str, ...]:
+    literals = _literal_fields(cls)
+    return tuple(item.name for item in fields(cls) if item.name not in literals)
+
+
 _CREDENTIAL_NAME = (
     r"(?:authorization|proxy-authorization|cookie|set-cookie|"
     r"x-api-key|api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|"
@@ -91,7 +114,7 @@ def _variants(value: str) -> set[str]:
     decoded = {value, unquote(value), unquote_plus(value)}
     try:
         raw = base64.b64decode(value, altchars=b"-_", validate=True)
-        plain = raw.decode("utf-8")
+        plain = raw.decode(_UTF8)
         if len(value) >= 8 and plain.isprintable():
             decoded.add(plain)
     except ValueError:
@@ -140,32 +163,14 @@ class Redactor:
         )
         self.values = tuple(dict.fromkeys(value for value in secrets if value))
         variants = {variant for value in self.values for variant in _variants(value)}
-        self._known = (
-            re.compile(
-                "(?=("
-                + "|".join(
-                    re.escape(value)
-                    for value in sorted(variants, key=len, reverse=True)
-                )
-                + "))"
-            )
-            if variants
-            else None
-        )
+        ordered = sorted(variants, key=len, reverse=True)
+        alternation = "|".join(re.escape(value) for value in ordered) if ordered else ""
+        self._known_fast = re.compile(alternation) if alternation else None
+        self._known = re.compile(f"(?=({alternation}))") if alternation else None
 
-    def redact(self, text: str) -> str:
-        text = re.sub(r"[\uD800-\uDFFF]", "\ufffd", text)
-        # Find every sensitive span in the original text so one rule cannot hide another.
-        spans = self._known_spans(text)
-        spans.extend(
-            (match.end(1), match.end() - 1) for match in _URL_USERINFO.finditer(text)
-        )
-        spans.extend(
-            match.span(3)
-            for match in _QUERY_VALUE.finditer(text)
-            if _QUERY_CREDENTIAL.fullmatch(unquote_plus(match[2]))
-        )
-        spans.extend(match.span(2) for match in _HEADER.finditer(text))
+    @staticmethod
+    def _assignment_spans(text: str) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
         assignment_end = 0
         for match in _ASSIGNMENT.finditer(text):
             if match.start() < assignment_end:
@@ -174,39 +179,92 @@ class Redactor:
             if span is not None:
                 spans.append(span)
                 assignment_end = span[1]
-        return _replace_spans(text, spans)
-
-    def _known_spans(self, text: str) -> list[tuple[int, int]]:
-        if self._known is None:
-            return []
-        markers = [match.span() for match in re.finditer(re.escape(_REDACTED), text)]
-        starts = [start for start, _ in markers]
-        spans: list[tuple[int, int]] = []
-        for match in self._known.finditer(text):
-            start, end = match.span(1)
-            marker = bisect_right(starts, start) - 1
-            if marker >= 0 and end <= markers[marker][1]:
-                continue
-            if marker >= 0 and start < markers[marker][1]:
-                start = markers[marker][0]
-            last = bisect_right(starts, end) - 1
-            if last >= 0 and markers[last][0] < end < markers[last][1]:
-                end = markers[last][1]
-            spans.append((start, end))
         return spans
 
-    def redact_report(self, report: _Model) -> _Model:
-        redacted = deepcopy(report)
-        self._redact_model(redacted)
-        return redacted
+    def _pattern_spans(self, text: str) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        if "@" in text and "://" in text:
+            spans.extend(
+                (match.end(1), match.end() - 1)
+                for match in _URL_USERINFO.finditer(text)
+            )
+        if "=" in text and ("?" in text or "&" in text):
+            spans.extend(
+                match.span(3)
+                for match in _QUERY_VALUE.finditer(text)
+                if _QUERY_CREDENTIAL.fullmatch(unquote_plus(match[2]))
+            )
+        has_colon = ":" in text
+        if not (has_colon or "=" in text):
+            return spans
+        lower = text.lower() if text.isascii() else ""
+        check_header = has_colon and (
+            not lower or any(n in lower for n in _HEADER_NEEDLES)
+        )
+        check_assignment = not lower or any(n in lower for n in _CREDENTIAL_NEEDLES)
+        if check_header:
+            spans.extend(match.span(2) for match in _HEADER.finditer(text))
+        if check_assignment:
+            spans.extend(self._assignment_spans(text))
+        return spans
+
+    def redact(self, text: str) -> str:
+        if not text.isascii():
+            text = _SURROGATES.sub("\ufffd", text)
+        spans = self._known_spans(text)
+        spans.extend(self._pattern_spans(text))
+        return _replace_spans(text, spans)
+
+    @staticmethod
+    def _clamp_known_span(
+        start: int,
+        end: int,
+        markers: list[tuple[int, int]],
+        starts: list[int],
+    ) -> tuple[int, int] | None:
+        marker = bisect_right(starts, start) - 1
+        if marker >= 0 and end <= markers[marker][1]:
+            return None
+        if marker >= 0 and start < markers[marker][1]:
+            start = markers[marker][0]
+        last = bisect_right(starts, end) - 1
+        if last >= 0 and markers[last][0] < end < markers[last][1]:
+            end = markers[last][1]
+        return start, end
+
+    def _known_spans(self, text: str) -> list[tuple[int, int]]:
+        if self._known_fast is None or self._known is None:
+            return []
+        first = self._known_fast.search(text)
+        if first is None:
+            return []
+        markers = (
+            [match.span() for match in _REDACTED_RE.finditer(text)]
+            if _REDACTED in text
+            else []
+        )
+        starts = [start for start, _ in markers]
+        spans: list[tuple[int, int]] = []
+        for match in self._known.finditer(text, first.start()):
+            start, end = match.span(1)
+            if not starts:
+                spans.append((start, end))
+                continue
+            clamped = self._clamp_known_span(start, end, markers, starts)
+            if clamped is not None:
+                spans.append(clamped)
+        return spans
+
+    def redact_report(self, report: _Model, *, in_place: bool = False) -> _Model:
+        target = report if in_place else deepcopy(report)
+        self._redact_model(target)
+        return target
 
     def _redact_model(self, model: object) -> None:
         if not is_dataclass(model) or isinstance(model, type):
             return
-        literals = _literal_fields(type(model))
-        for item in fields(model):
-            if item.name not in literals:
-                setattr(model, item.name, self._redact_value(getattr(model, item.name)))
+        for name in _redactable_fields(type(model)):
+            setattr(model, name, self._redact_value(getattr(model, name)))
 
     def _redact_value(self, value: object) -> object:
         if isinstance(value, Enum):
@@ -243,6 +301,8 @@ class Redactor:
 
 
 def _replace_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
     merged: list[tuple[int, int]] = []
     for start, end in sorted(spans):
         if merged and start <= merged[-1][1]:
@@ -261,6 +321,32 @@ def _replace_spans(text: str, spans: list[tuple[int, int]]) -> str:
 def escape_workflow_command(value: str) -> str:
     """Escape command data, not the separate annotation property syntax."""
     return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def failure_annotations(
+    redacted_messages: Iterable[str], *, enabled: bool = True, limit: int = 10
+) -> list[str]:
+    """Return bounded workflow commands without inventing source locations."""
+    if not enabled:
+        return []
+    commands = []
+    for message in islice(redacted_messages, max(0, min(limit, 10))):
+        prefix = "::error title=Insomnia Run::"
+        remaining = 2000 - len(prefix.encode(_UTF8))
+        parts = [prefix]
+        for char in message:
+            if 0xD800 <= ord(char) <= 0xDFFF:
+                char = "\ufffd"
+            if (ord(char) < 32 or ord(char) == 127) and char not in "\r\n":
+                char = " "
+            escaped = escape_workflow_command(char)
+            size = len(escaped.encode(_UTF8, errors="replace"))
+            if size > remaining:
+                break
+            parts.append(escaped)
+            remaining -= size
+        commands.append("".join(parts))
+    return commands
 
 
 PROXY_ENV_VARS = (

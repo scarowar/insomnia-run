@@ -6,7 +6,7 @@ import re
 import tempfile
 import time
 from threading import Event, Thread
-from typing import IO
+from typing import Final, IO
 from urllib.parse import urlencode
 
 # Inso must be executed as a subprocess.
@@ -24,6 +24,7 @@ from .parser import TapParser
 from .privacy import Redactor
 
 _MAX_CAPTURE_BYTES = 32 * 1024 * 1024
+_PROTOCOL_ERROR: Final = "protocol"
 _MIN_CAPABILITY_PROBE_TIMEOUT = 1
 _MAX_CAPABILITY_PROBE_TIMEOUT = 3600
 _RUNTIME_ENVIRONMENT = frozenset(
@@ -211,6 +212,7 @@ class InsoRunner:
         verified_version: str | None = None,
         redactor: Redactor | None = None,
         capability_probe_timeout: int = 15,
+        capture_raw: bool = True,
     ):
         if type(capability_probe_timeout) is not int or not (
             _MIN_CAPABILITY_PROBE_TIMEOUT
@@ -224,6 +226,8 @@ class InsoRunner:
         self._verified_version = verified_version
         self._redactor = redactor or Redactor()
         self._capability_probe_timeout = capability_probe_timeout
+        self._capture_raw = capture_raw
+        self._last_fresh_report: InsoRunReport | None = None
 
     @staticmethod
     def _run_command(cmd: list[str], timeout: int):
@@ -385,9 +389,14 @@ class InsoRunner:
                 plan_end=0,
                 complete=False,
                 run_error=RunError(
-                    kind="protocol", message="Inso wrote an invalid native report."
+                    kind=_PROTOCOL_ERROR, message="Inso wrote an invalid native report."
                 ),
             )
+
+    def consume_fresh_report(self, report: InsoRunReport) -> bool:
+        owned = report is self._last_fresh_report
+        self._last_fresh_report = None
+        return owned
 
     def _completed_report(
         self,
@@ -396,8 +405,11 @@ class InsoRunner:
         run_type: RunType,
         native_path: Path | None,
     ) -> InsoRunReport:
+        owns_report = True
         if native_path is not None and native_path.exists():
-            report = self._native_report(native_path, options)
+            native_reader = self._native_report
+            owns_report = native_reader is _DEFAULT_NATIVE_REPORT
+            report = native_reader(native_path, options)
         else:
             report = (
                 InsoRunReport(plan_end=0)
@@ -418,6 +430,7 @@ class InsoRunner:
                 kind="execution",
                 message=self._execution_error_message(result, options),
             )
+        self._last_fresh_report = report if owns_report else None
         return report
 
     def _execution_error_message(
@@ -455,7 +468,7 @@ class InsoRunner:
             and not report.run_error
         ):
             report.run_error = RunError(
-                kind="protocol",
+                kind=_PROTOCOL_ERROR,
                 message=(
                     "Inso did not write its native report. Check the export path, "
                     "collection identifier, and selected environment."
@@ -466,14 +479,18 @@ class InsoRunner:
         self, error: subprocess.TimeoutExpired, options, native_path: Path | None
     ) -> InsoRunReport:
         stdout, stderr = self._text(error.output), self._text(error.stderr)
+        owns_report = True
         if native_path is not None and native_path.exists():
-            report = self._native_report(native_path, options)
+            native_reader = self._native_report
+            owns_report = native_reader is _DEFAULT_NATIVE_REPORT
+            report = native_reader(native_path, options)
             if (
                 report.run_error
-                and report.run_error.kind == "protocol"
+                and report.run_error.kind == _PROTOCOL_ERROR
                 and not options.verbose
             ):
                 report = TapParser().parse(stdout, require_tap=True)
+                owns_report = True
         elif options.verbose:
             report = InsoRunReport(plan_end=0)
         else:
@@ -486,7 +503,9 @@ class InsoRunner:
                 + (f" {report.run_error.message}" if report.run_error else "")
             ),
         )
-        report.raw_output = stdout + stderr
+        if self._capture_raw:
+            report.raw_output = stdout + stderr
+        self._last_fresh_report = report if owns_report else None
         return report
 
     def _execute(
@@ -496,6 +515,7 @@ class InsoRunner:
         run_type: RunType,
         native_path: Path | None = None,
     ) -> InsoRunReport:
+        self._last_fresh_report = None
         started = time.monotonic()
         try:
             result = self._run_command(cmd, options.execution_timeout)
@@ -511,7 +531,8 @@ class InsoRunner:
             report = self._timeout_report(error, options, native_path)
         else:
             report = self._completed_report(result, options, run_type, native_path)
-            report.raw_output = result.stdout + result.stderr
+            if self._capture_raw:
+                report.raw_output = result.stdout + result.stderr
         report.duration_seconds = time.monotonic() - started
         report.run_type = run_type
         report.target_name = options.identifier
@@ -551,3 +572,6 @@ class InsoRunner:
             cmd.extend(["--", options.identifier])
 
         return self._execute(cmd, options, RunType.TEST)
+
+
+_DEFAULT_NATIVE_REPORT = InsoRunner._native_report

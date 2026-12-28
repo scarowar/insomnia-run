@@ -8,12 +8,14 @@ import os
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard
 from urllib.parse import unquote, urlsplit
 
-from .privacy import escape_workflow_command
+from .privacy import (
+    escape_workflow_command,
+    failure_annotations as failure_annotations,
+)
 
 if TYPE_CHECKING:
     import ssl
@@ -865,32 +867,6 @@ def _target(
     ):
         raise ValueError(_INVALID_PR_NUMBER)
     return number, repository_id, repo_url
-
-
-def failure_annotations(
-    redacted_messages: Iterable[str], *, enabled: bool = True, limit: int = 10
-) -> list[str]:
-    """Return bounded workflow commands without inventing source locations."""
-    if not enabled:
-        return []
-    commands = []
-    for message in islice(redacted_messages, max(0, min(limit, 10))):
-        prefix = "::error title=Insomnia Run::"
-        remaining = 2000 - len(prefix.encode("utf-8"))
-        parts = [prefix]
-        for char in message:
-            if 0xD800 <= ord(char) <= 0xDFFF:
-                char = "\ufffd"
-            if (ord(char) < 32 or ord(char) == 127) and char not in "\r\n":
-                char = " "
-            escaped = escape_workflow_command(char)
-            size = len(escaped.encode("utf-8", errors="replace"))
-            if size > remaining:
-                break
-            parts.append(escaped)
-            remaining -= size
-        commands.append("".join(parts))
-    return commands
 
 
 def _environment_publication(env: Mapping[str, str]) -> CommentPublication:

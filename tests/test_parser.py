@@ -246,3 +246,21 @@ def test_top_level_protocol_errors_after_diagnostics_still_fail_closed(protocol)
     assert report.exit_code == 3
     assert not report.complete
     assert report.run_error.kind == "protocol"
+
+
+@pytest.mark.parametrize(
+    "line,expected",
+    [
+        ("ok 1", ("ok", 1, "")),
+        ("ok 1 - desc", ("ok", 1, "desc")),
+        ("ok 1   -   ", ("ok", 1, "")),
+        ("ok 1 -nospace", ("ok", 1, "-nospace")),
+        ("ok 1 -", ("ok", 1, "-")),
+        ("ok 1foo", None),
+        ("not ok 2\t-\tmsg # SKIP", ("not ok", 2, "msg # SKIP")),
+    ],
+)
+def test_parse_test_line_edge_cases(line, expected):
+    from insomnia_run.parser import _parse_test_line
+
+    assert _parse_test_line(line) == expected

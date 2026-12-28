@@ -8,7 +8,13 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from insomnia_run.models import DataModel, InsoResult, InsoRunReport, InsoStatus
+from insomnia_run.models import (
+    DataModel,
+    InsoCollectionOptions,
+    InsoResult,
+    InsoRunReport,
+    InsoStatus,
+)
 from insomnia_run.privacy import (
     Redactor,
     escape_workflow_command,
@@ -374,3 +380,195 @@ def test_proxy_credentials_preserves_raw_authority_userinfo(
 @settings(max_examples=20, deadline=None)
 def test_proxy_credentials_ignores_at_outside_authority(suffix):
     assert proxy_credentials([f"http://proxy.example.test:8080{suffix}"]) == []
+
+
+def test_redact_report_in_place_vs_copy_and_unicode_prefilter():
+    report = InsoRunReport(
+        plan_end=1,
+        results=[
+            InsoResult(
+                id=1,
+                status=InsoStatus.PASS,
+                description="check",
+                message="x-amz-credential=AKIA123456 \u017fecret=unicodeval api_\u212aey=kelvin",
+            )
+        ],
+    )
+    copied = Redactor(["AKIA123456"]).redact_report(report)
+    assert "AKIA123456" in (report.results[0].message or "")
+    assert "AKIA123456" not in (copied.results[0].message or "")
+    assert "unicodeval" not in (copied.results[0].message or "")
+    assert "kelvin" not in (copied.results[0].message or "")
+
+    mutated = Redactor(["AKIA123456"]).redact_report(report, in_place=True)
+    assert mutated is report
+    assert "AKIA123456" not in (report.results[0].message or "")
+    assert "unicodeval" not in (report.results[0].message or "")
+    assert "kelvin" not in (report.results[0].message or "")
+
+
+def test_redact_known_overlap_with_existing_marker_and_surrogates():
+    redactor = Redactor(["abcd", "bcde"])
+    assert redactor.redact("xxabcde\ud800yy") == "xx[REDACTED]\ufffdyy"
+    assert redactor.redact("xx[REDACTED]e") == "xx[REDACTED]e"
+    assert redactor.redact("[REDACTED]bcde") == "[REDACTED][REDACTED]"
+    assert Redactor(["D]b"]).redact("[REDACTED]bcde") == "[REDACTED]cde"
+    assert redactor.redact("plain text with no secrets") == "plain text with no secrets"
+
+
+def test_stubbed_completed_report_is_not_mutated_in_place(monkeypatch):
+    import subprocess
+    from insomnia_run import engine, runner
+
+    caller_report = InsoRunReport(
+        plan_end=1,
+        results=[
+            InsoResult(
+                id=1,
+                status=InsoStatus.PASS,
+                description="check",
+                message="Authorization: Bearer supersecretvalue",
+            )
+        ],
+    )
+    cp = subprocess.CompletedProcess(
+        args=["inso"],
+        returncode=0,
+        stdout="TAP version 13\n1..1\nok 1 - a\n",
+        stderr="",
+    )
+    monkeypatch.setattr(runner.InsoRunner, "_supports_native_report", lambda _: False)
+    monkeypatch.setattr(runner.InsoRunner, "_run_command", lambda *_: cp)
+    monkeypatch.setattr(
+        runner.InsoRunner, "_completed_report", lambda *_: caller_report
+    )
+    monkeypatch.setattr(engine, "_echo", lambda *_, **__: None)
+    engine.execute_run(
+        InsoCollectionOptions(working_dir=".", identifier="wrk_1"),
+        engine.ReportOptions(redact_value=["supersecretvalue"]),
+        emit_markdown=False,
+    )
+    assert caller_report.results[0].message == "Authorization: Bearer supersecretvalue"
+
+
+def test_native_report_ownership_distinguishes_default_and_patched_methods(
+    tmp_path, monkeypatch
+):
+    import subprocess
+    from insomnia_run import runner
+    from insomnia_run.models import RunType
+
+    native_path = tmp_path / "report.json"
+    native_path.write_text("{}", encoding="utf-8")
+    options = InsoCollectionOptions(working_dir=str(tmp_path), identifier="wrk_1")
+    cp = subprocess.CompletedProcess(args=["inso"], returncode=0, stdout="", stderr="")
+    default_report = InsoRunReport(plan_end=1)
+    monkeypatch.setattr(runner, "parse_native_report", lambda *_, **__: default_report)
+
+    instance = runner.InsoRunner()
+    completed = instance._completed_report(cp, options, RunType.COLLECTION, native_path)
+    assert completed is default_report
+    assert instance.consume_fresh_report(completed) is True
+
+    timeout_err = subprocess.TimeoutExpired(
+        cmd=["inso"], timeout=1, output="", stderr=""
+    )
+    timed_out = instance._timeout_report(timeout_err, options, native_path)
+    assert timed_out is default_report
+    assert instance.consume_fresh_report(timed_out) is True
+
+    caller_report = InsoRunReport(plan_end=1)
+    instance._native_report = lambda *_, **__: caller_report
+    patched_inst = instance._completed_report(
+        cp, options, RunType.COLLECTION, native_path
+    )
+    assert instance.consume_fresh_report(patched_inst) is False
+    patched_inst_to = instance._timeout_report(timeout_err, options, native_path)
+    assert instance.consume_fresh_report(patched_inst_to) is False
+
+    del instance._native_report
+    monkeypatch.setattr(
+        runner.InsoRunner,
+        "_native_report",
+        staticmethod(lambda *_, **__: caller_report),
+    )
+    patched_cls = instance._completed_report(
+        cp, options, RunType.COLLECTION, native_path
+    )
+    assert instance.consume_fresh_report(patched_cls) is False
+    patched_cls_to = instance._timeout_report(timeout_err, options, native_path)
+    assert instance.consume_fresh_report(patched_cls_to) is False
+
+
+def test_engine_redact_report_handles_patched_class_wrapper(monkeypatch):
+    from insomnia_run import engine
+
+    called: list[bool] = []
+    report = InsoRunReport(plan_end=1)
+
+    def wrapper(self, target):
+        called.append(True)
+        return target
+
+    monkeypatch.setattr(Redactor, "redact_report", wrapper)
+    result = engine._redact_report(report, Redactor(), in_place=True)
+    assert called == [True]
+    assert result is report
+
+
+_ALL_CREDENTIAL_NAMES = (
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "api_key",
+    "api-key",
+    "apikey",
+    "access_key",
+    "access-key",
+    "accesskey",
+    "access_token",
+    "access-token",
+    "accesstoken",
+    "refresh_token",
+    "refresh-token",
+    "refreshtoken",
+    "client_secret",
+    "client-secret",
+    "clientsecret",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "x-amz-signature",
+    "x-amz-credential",
+    "signature",
+    "sig",
+)
+_ALL_HEADER_NAMES = (
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+)
+
+
+@pytest.mark.parametrize("name", _ALL_CREDENTIAL_NAMES)
+@pytest.mark.parametrize("case", ("lower", "upper"))
+def test_ascii_prefilter_redacts_all_credential_names(name, case):
+    rendered_name = name.upper() if case == "upper" else name
+    redacted = Redactor().redact(f"{rendered_name}=privateval")
+    assert "privateval" not in redacted
+    assert "[REDACTED]" in redacted
+
+
+@pytest.mark.parametrize("header", _ALL_HEADER_NAMES)
+@pytest.mark.parametrize("case", ("lower", "upper"))
+def test_ascii_prefilter_redacts_all_header_names(header, case):
+    rendered_header = header.upper() if case == "upper" else header
+    redacted = Redactor().redact(f"{rendered_header}: alpha123 beta456")
+    assert "alpha123" not in redacted
+    assert "beta456" not in redacted
+    assert "[REDACTED]" in redacted
