@@ -1400,6 +1400,52 @@ def test_offline_legacy_archive_cache_satisfies_bundled_binary_digest(
     )
     assert (runner / "bin" / "inso").read_bytes() == binary
     assert (cache_dir / "inso").read_bytes() == binary
+    assert not (cache_dir / "archive").exists()
+
+
+def test_reuse_marker_accepts_execute_only_binary(tmp_path, monkeypatch):
+    runner = tmp_path / "runner"
+    install_dir = runner / "pkg" / "bin"
+    install_dir.mkdir(parents=True)
+    binary = install_dir / "inso"
+    binary.write_bytes(b"#!/bin/sh\n")
+    binary.chmod(0o111)
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    try:
+        verify_inso_release._record_reuse_marker(install_dir, "13.3.1")
+        assert verify_inso_release._check_reuse_marker(install_dir, "13.3.1") is True
+    finally:
+        binary.chmod(0o700)
+
+
+def test_corrupt_legacy_archive_falls_back_to_download_online(tmp_path, monkeypatch):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "archive").write_bytes(b"corrupt")
+    called = []
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    monkeypatch.setattr(
+        verify_inso_release,
+        "_download_and_stage_binary",
+        lambda *a, **kw: called.append(True),
+    )
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=runner / "bin",
+        download_token_origin="",
+        download_origin=[],
+        offline_install=False,
+    )
+    verify_inso_release._install_cached_release(
+        args,
+        "https://example.invalid/inso.tar.xz",
+        "0" * 64,
+        binary_digest="1" * 64,
+    )
+    assert called == [True]
 
 
 def test_cleanup_scratch_subdir_closes_safely_and_removes_dir(

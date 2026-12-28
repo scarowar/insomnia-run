@@ -277,10 +277,11 @@ class InsoRunner:
 
     @staticmethod
     def _check_cache_dir_permissions(
-        descriptor: int, *, temporary_anchor: bool
+        descriptor: int, *, temporary_anchor: bool, runner_anchor: bool = False
     ) -> bool:
         metadata = os.fstat(descriptor)
-        if metadata.st_uid not in (0, os.getuid()):
+        container_mount = runner_anchor and os.getuid() == 0
+        if metadata.st_uid not in (0, os.getuid()) and not container_mount:
             return False
         shared_sticky = (
             temporary_anchor
@@ -300,16 +301,27 @@ class InsoRunner:
         abs_cache = Path(os.path.abspath(cache_dir))
         if abs_cache == abs_root or not abs_cache.is_relative_to(abs_root):
             return None
-        anchor = Path(abs_root.anchor)
+        resolved_root = root.resolve(strict=True)
+        anchor = Path(resolved_root.anchor)
+        root_parts = resolved_root.relative_to(anchor).parts
+        cache_parts = abs_cache.relative_to(abs_root).parts
         dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, _O_NOFOLLOW_ATTR, 0)
         descriptor = os.open(anchor, dir_flags)
         try:
-            root_parts = abs_root.relative_to(anchor).parts
-            for part in root_parts:
+            for idx, part in enumerate(root_parts):
                 child = self._open_child_dir(descriptor, part, dir_flags, create=False)
                 os.close(descriptor)
                 descriptor = child
-            for part in abs_cache.relative_to(abs_root).parts:
+                if not self._check_cache_dir_permissions(
+                    descriptor,
+                    temporary_anchor=True,
+                    runner_anchor=(idx == len(root_parts) - 1),
+                ):
+                    bad_fd = descriptor
+                    descriptor = -1
+                    os.close(bad_fd)
+                    return None
+            for part in cache_parts:
                 child = self._open_child_dir(descriptor, part, dir_flags, create=create)
                 os.close(descriptor)
                 descriptor = child
@@ -368,10 +380,11 @@ class InsoRunner:
             if len(raw) > _MAX_CAPABILITY_CACHE_BYTES:
                 return None
             data = json.loads(raw)
-            cached_fp = data.get("fingerprint") if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                return None
+            cached_fp = data.get("fingerprint")
             if (
-                isinstance(data, dict)
-                and isinstance(cached_fp, list)
+                isinstance(cached_fp, list)
                 and len(cached_fp) == len(fingerprint)
                 and all(
                     type(a) is type(b) and a == b

@@ -40,6 +40,7 @@ _ARCHIVE_SHA_ERROR = "Archive failed SHA-256 verification"
 _RUNNER_TEMP_ENV = "RUNNER_TEMP"
 _STORE_TRUE = "store_true"
 _O_NOFOLLOW_ATTR = "O_NOFOLLOW"
+_VERSION_KEY = "version"
 
 
 def binary_asset_key(asset: str) -> str:
@@ -197,17 +198,10 @@ def _open_reuse_parent_and_stat(
     runner_path(install_dir, root)
     runner_path(install_dir.parent, root)
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, _O_NOFOLLOW_ATTR, 0)
-    file_flags = (
-        os.O_RDONLY | getattr(os, _O_NOFOLLOW_ATTR, 0) | getattr(os, "O_NONBLOCK", 0)
-    )
     with open_directory(install_dir.parent, create=False) as parent:
         bin_fd = os.open(install_dir.name, dir_flags, dir_fd=parent)
         try:
-            binary_fd = os.open(_INSO_BINARY_NAME, file_flags, dir_fd=bin_fd)
-            try:
-                st = os.fstat(binary_fd)
-            finally:
-                os.close(binary_fd)
+            st = os.stat(_INSO_BINARY_NAME, dir_fd=bin_fd, follow_symlinks=False)
         finally:
             os.close(bin_fd)
         if not _is_executable_mode(st):
@@ -220,7 +214,7 @@ def _record_reuse_marker(install_dir: Path, version: str) -> None:
     with _open_reuse_parent_and_stat(install_dir) as (parent, st):
         payload = json.dumps(
             {
-                "version": version,
+                _VERSION_KEY: version,
                 "size": st.st_size,
                 "mtime_ns": st.st_mtime_ns,
                 "ctime_ns": st.st_ctime_ns,
@@ -262,8 +256,8 @@ def _check_reuse_marker(install_dir: Path, version: str) -> bool:
         return False
     return (
         isinstance(data, dict)
-        and type(data.get("version")) is str
-        and data["version"] == version
+        and type(data.get(_VERSION_KEY)) is str
+        and data[_VERSION_KEY] == version
         and _exact_int_eq(data.get("size"), st.st_size)
         and _exact_int_eq(data.get("mtime_ns"), st.st_mtime_ns)
         and _exact_int_eq(data.get("ctime_ns"), st.st_ctime_ns)
@@ -391,6 +385,24 @@ def _scratch_subdir(parent: int, prefix: str) -> Iterator[tuple[str, int]]:
         _cleanup_scratch_subdir(parent, name, scratch_fd)
 
 
+def _unlink_legacy_archive(parent: int) -> None:
+    try:
+        os.unlink(_ARCHIVE_CACHE_NAME, dir_fd=parent)
+    except (FileNotFoundError, IsADirectoryError):
+        pass
+    except PermissionError as error:
+        if not _is_directory_entry(_ARCHIVE_CACHE_NAME, dir_fd=parent):
+            print(
+                f"Warning: failed to remove legacy archive cache: {error}",
+                file=sys.stderr,
+            )
+    except OSError as error:
+        print(
+            f"Warning: failed to remove legacy archive cache: {error}",
+            file=sys.stderr,
+        )
+
+
 def _download_and_stage_binary(
     parent: int,
     args: argparse.Namespace,
@@ -445,24 +457,10 @@ def _download_and_stage_binary(
             require_directory_identity(args.cache_directory, parent)
             if extracted is None or cache_commit is None:
                 raise ValueError(BINARY_SHA_ERROR)
+            cache_commit()
             if install_commit is not None:
                 install_commit()
-            cache_commit()
-            try:
-                os.unlink(_ARCHIVE_CACHE_NAME, dir_fd=parent)
-            except (FileNotFoundError, IsADirectoryError):
-                pass
-            except PermissionError as error:
-                if not _is_directory_entry(_ARCHIVE_CACHE_NAME, dir_fd=parent):
-                    print(
-                        f"Warning: failed to remove legacy archive cache: {error}",
-                        file=sys.stderr,
-                    )
-            except OSError as error:
-                print(
-                    f"Warning: failed to remove legacy archive cache: {error}",
-                    file=sys.stderr,
-                )
+            _unlink_legacy_archive(parent)
         finally:
             try:
                 os.unlink(temp_archive.name, dir_fd=parent)
@@ -474,6 +472,11 @@ def _try_install_legacy_archive(
     parent: int, args: argparse.Namespace, digest: str, binary_digest: str
 ) -> bool:
     archive = Path(_ARCHIVE_CACHE_NAME)
+    try:
+        os.stat(archive, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    committing = False
     try:
         with (
             snapshot_verified_stream(archive, digest, archive_dir_fd=parent) as stream,
@@ -504,12 +507,16 @@ def _try_install_legacy_archive(
                 install_commit = stack.enter_context(
                     staged_verified_binary_file(source, binary_digest, args.install_dir)
                 )
+            committing = True
             require_directory_identity(args.cache_directory, parent)
+            cache_commit()
             if install_commit is not None:
                 install_commit()
-            cache_commit()
+            _unlink_legacy_archive(parent)
         return True
-    except FileNotFoundError:
+    except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile):
+        if committing or args.offline_install:
+            raise
         return False
 
 

@@ -336,3 +336,53 @@ def test_capability_cache_rejects_bool_float_fingerprint_and_world_writable_dir(
         assert runner._read_capability_cache(fp) is None
     finally:
         cache_dir.chmod(0o700)
+
+
+def test_capability_cache_handles_symlinked_root_and_rejects_writable_root(
+    tmp_path, monkeypatch
+):
+    import os
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    inso = fake_bin / "inso"
+    inso.write_text("#!/bin/sh\necho ok\n")
+    inso.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin))
+
+    real_parent = tmp_path / "private" / "var"
+    real_parent.mkdir(parents=True)
+    link_parent = tmp_path / "var"
+    link_parent.symlink_to(real_parent, target_is_directory=True)
+    root = link_parent / "runner"
+    root.mkdir()
+    cache_dir = root / "cache"
+    monkeypatch.setattr(
+        InsoRunner,
+        "_run_command",
+        staticmethod(
+            lambda cmd, timeout: CompletedProcess(cmd, 0, "  --output <file>\n", "")
+        ),
+    )
+    runner = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=cache_dir,
+        capability_cache_root=root,
+    )
+    assert runner._supports_native_report() is True
+    assert (cache_dir / ".capability-cache.json").is_file()
+
+    root.chmod(0o777)
+    try:
+        assert runner._open_capability_cache_dir(create=False) is None
+    finally:
+        root.chmod(0o700)
+
+    real_parent.chmod(0o777)
+    try:
+        fd = runner._open_capability_cache_dir(create=False)
+        if fd is not None:
+            os.close(fd)
+        assert fd is None
+    finally:
+        real_parent.chmod(0o700)
