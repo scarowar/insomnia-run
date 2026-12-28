@@ -1913,3 +1913,94 @@ def test_module_command_succeeds_when_commenting_is_disabled(action_env):
         "comment-status": "skipped",
         "comment-id": "",
     }
+
+
+def test_oversized_graphql_context_recovers_via_metadata_and_rest(
+    context, scope, monkeypatch
+):
+    existing = old_comment(scope, id=123)
+    short_page_1 = [existing] + [
+        {
+            "id": 200 + i,
+            "body": "x" * 1000,
+            "user": {"id": 99, "login": "other"},
+        }
+        for i in range(99)
+    ]
+    short_page_2 = [
+        {
+            "id": 400 + i,
+            "body": "y" * 1000,
+            "user": {"id": 99, "login": "other"},
+        }
+        for i in range(10)
+    ]
+    fallback = FakeTransport(context, [short_page_1, short_page_2])
+    queries: list[str] = []
+    oversized_body = b'{"data":{"huge":"' + (b"a" * (2 * 1024 * 1024 + 512)) + b'"}}'
+    meta_payload = json.dumps(
+        {
+            "data": {
+                "viewer": {"databaseId": 42, "login": "publisher[bot]"},
+                "repository": {
+                    "databaseId": 12,
+                    "nameWithOwner": "owner/project",
+                    "pullRequest": {
+                        "number": 8,
+                        "author": {"__typename": "User", "login": "maintainer"},
+                        "headRepository": {
+                            "databaseId": 12,
+                            "nameWithOwner": "owner/project",
+                        },
+                        "baseRepository": {
+                            "databaseId": 12,
+                            "nameWithOwner": "owner/project",
+                        },
+                    },
+                },
+            }
+        }
+    ).encode("utf-8")
+
+    def _pooled_open(self, method, url, headers, body):
+        if url.endswith("/graphql"):
+            payload_obj = json.loads(body) if isinstance(body, (bytes, str)) else body
+            query = payload_obj["query"]
+            queries.append(query)
+            resp = FakeClientResponse(
+                payload=oversized_body if "comments(" in query else meta_payload
+            )
+            conn = FakeConnection([resp])
+            self._conns.clear()
+            monkeypatch.setattr(self, "_open_connection", lambda *_a: conn)
+            return original_pool_call(self, method, url, headers, body)
+        return fallback(method, url, headers, body)
+
+    original_pool_call = publication._PooledHttpsTransport.__call__
+    monkeypatch.setattr(publication._PooledHttpsTransport, "__call__", _pooled_open)
+    result = publish_pr_comment(
+        context=context,
+        scope=scope,
+        generation=CommentGeneration(4, 1),
+        redacted_body="updated report",
+        token="synthetic-token",
+    )
+    assert result.status == "updated"
+    assert result.comment_id == "123"
+    assert len(queries) == 2
+    assert "comments(" in queries[0]
+    assert "comments(" not in queries[1]
+    assert any(call[0] == "GET" and "page=1" in call[1] for call in fallback.calls)
+    assert any(
+        call[0] == "PATCH" and call[1].endswith("/123") for call in fallback.calls
+    )
+
+
+def test_oversized_graphql_metadata_fallback_fails_closed(context, scope):
+    def transport(_method, url, _headers, body):
+        if url.endswith("/graphql"):
+            raise publication._ResponseSizeLimitError(publication._SIZE_LIMIT_ERROR)
+        raise AssertionError(f"unexpected REST call: {url}")
+
+    result = publish(context, scope, transport)
+    assert result.status == "warning"

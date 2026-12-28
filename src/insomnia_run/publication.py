@@ -46,6 +46,12 @@ _INVALID_PR_NUMBER = "Invalid pull request number."
 _REQUEST_TIMEOUT_SECONDS = 15.0
 _HTTPS_SCHEME = "https"
 _SIZE_LIMIT_ERROR = "GitHub API response exceeded the size limit."
+
+
+class _ResponseSizeLimitError(ValueError):
+    """Raised when a GitHub API response exceeds the transport size limit."""
+
+
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _GENERATION = re.compile(
@@ -54,6 +60,17 @@ _GENERATION = re.compile(
 )
 _DEPENDABOT = {"dependabot[bot]", "dependabot-preview[bot]"}
 _VIEWER_QUERY = "query { viewer { databaseId login } }"
+_PR_METADATA_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) { "
+    "viewer { databaseId login } "
+    "repository(owner: $owner, name: $name) { "
+    "databaseId nameWithOwner "
+    "pullRequest(number: $number) { "
+    "number author { __typename login } "
+    "headRepository { databaseId nameWithOwner } "
+    "baseRepository { databaseId nameWithOwner } "
+    "} } }"
+)
 _PR_CONTEXT_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) { "
     "viewer { databaseId login } "
@@ -405,12 +422,12 @@ def _decode_response_body(data: bytes, content_encoding: str) -> bytes:
     try:
         decoded = decompressor.decompress(data, _MAX_RESPONSE_BYTES + 1)
         if len(decoded) > _MAX_RESPONSE_BYTES or decompressor.unconsumed_tail:
-            raise ValueError(_SIZE_LIMIT_ERROR)
+            raise _ResponseSizeLimitError(_SIZE_LIMIT_ERROR)
         flushed = decompressor.flush()
     except zlib.error as error:
         raise ValueError("Invalid compressed GitHub API response.") from error
     if len(decoded) + len(flushed) > _MAX_RESPONSE_BYTES:
-        raise ValueError(_SIZE_LIMIT_ERROR)
+        raise _ResponseSizeLimitError(_SIZE_LIMIT_ERROR)
     if not decompressor.eof or decompressor.unused_data:
         raise ValueError("Invalid compressed GitHub API response.")
     return decoded + flushed
@@ -503,7 +520,7 @@ class _PooledHttpsTransport:
                 return ApiResponse(response.status, None), False
             data = response.read(_MAX_RESPONSE_BYTES + 1)
             if len(data) > _MAX_RESPONSE_BYTES:
-                raise ValueError(_SIZE_LIMIT_ERROR)
+                raise _ResponseSizeLimitError(_SIZE_LIMIT_ERROR)
             close_delimited = (
                 response.will_close
                 and getattr(response, "length", None) is None
@@ -927,6 +944,40 @@ def _prepare_comment_body(
     return marker, body
 
 
+def _fetch_pr_context(
+    request: Callable[[str, str, object], object],
+    graphql: str,
+    variables: dict[str, object],
+) -> tuple[dict[str, Any], bool]:
+    try:
+        return (
+            _object(
+                request(
+                    "POST",
+                    graphql,
+                    {"query": _PR_CONTEXT_QUERY, "variables": variables},
+                )
+            ),
+            False,
+        )
+    except ValueError as error:
+        if not (
+            isinstance(error, _ResponseSizeLimitError)
+            or str(error) == _SIZE_LIMIT_ERROR
+        ):
+            raise
+    return (
+        _object(
+            request(
+                "POST",
+                graphql,
+                {"query": _PR_METADATA_QUERY, "variables": variables},
+            )
+        ),
+        True,
+    )
+
+
 def _publish_pr_event(
     context: CommentContext,
     scope: CommentScope,
@@ -950,15 +1001,10 @@ def _publish_pr_event(
     ):
         raise ValueError(_INVALID_PR_NUMBER)
     owner, repo_name = context.repository.split("/", 1)
-    gql_response = _object(
-        request(
-            "POST",
-            graphql,
-            {
-                "query": _PR_CONTEXT_QUERY,
-                "variables": {"owner": owner, "name": repo_name, _FIELD_NUMBER: number},
-            },
-        )
+    gql_response, force_rest = _fetch_pr_context(
+        request,
+        graphql,
+        {"owner": owner, "name": repo_name, _FIELD_NUMBER: number},
     )
     if gql_response.get("errors"):
         raise ValueError("GitHub identity query failed.")
@@ -987,11 +1033,16 @@ def _publish_pr_event(
     author = _parse_viewer(data)
     marker, body = _prepare_comment_body(scope, generation, redacted_body)
     repo_url = f"{api}{_PATH_REPOS}{context.repository}"
-    entries = _resolve_pr_entries(
-        _object(live_pull.get("comments")),
-        author,
-        request,
-        f"{repo_url}{_PATH_ISSUES}{number}{_PATH_COMMENTS}",
+    comments_url = f"{repo_url}{_PATH_ISSUES}{number}{_PATH_COMMENTS}"
+    entries = (
+        _comment_pages(request, comments_url)
+        if force_rest
+        else _resolve_pr_entries(
+            _object(live_pull.get("comments")),
+            author,
+            request,
+            comments_url,
+        )
     )
     return _upsert_entries(
         request, repo_url, number, author, marker, body, generation, entries
