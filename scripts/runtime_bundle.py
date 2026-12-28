@@ -1,6 +1,6 @@
 """Verify runtime identities and extract only bounded regular archive files."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import gzip
@@ -25,8 +25,12 @@ from urllib.parse import unquote, urlsplit
 
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 10_000
-SNAPSHOT_MEMORY_LIMIT = 64 * 1024 * 1024
+SNAPSHOT_MEMORY_LIMIT = 128 * 1024 * 1024
 _SNAPSHOT_MEMORY_LIMIT = SNAPSHOT_MEMORY_LIMIT
+_O_NOFOLLOW_ATTR = "O_NOFOLLOW"
+_RUNNER_TEMP_ENV = "RUNNER_TEMP"
+ARCHIVE_SIZE_ERROR = "Archive size limit exceeded"
+BINARY_SHA_ERROR = "Inso binary failed SHA-256 verification"
 MANIFEST_NAME = "manifest.json"
 LOCK_NAME = "uv.lock"
 REQUIREMENTS_NAME = "requirements.txt"
@@ -65,7 +69,7 @@ def _check_directory_permissions(
 
 
 def _anchor_candidates() -> list[Path]:
-    values = (os.environ.get("RUNNER_TEMP", ""), tempfile.gettempdir())
+    values = (os.environ.get(_RUNNER_TEMP_ENV, ""), tempfile.gettempdir())
     candidates = [Path(os.path.abspath(value)) for value in values if value]
     candidates.extend(path.resolve() for path in tuple(candidates))
     candidates.extend(parent for path in tuple(candidates) for parent in path.parents)
@@ -103,7 +107,7 @@ def open_directory(path: Path, *, create: bool = False) -> Iterator[int]:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     descriptor = os.open(root, flags)
     try:
-        runner_temp = os.environ.get("RUNNER_TEMP")
+        runner_temp = os.environ.get(_RUNNER_TEMP_ENV)
         runner_anchor = bool(runner_temp and root == Path(runner_temp).resolve())
         _check_directory_permissions(
             descriptor, temporary_anchor=temporary_anchor, runner_anchor=runner_anchor
@@ -111,8 +115,9 @@ def open_directory(path: Path, *, create: bool = False) -> Iterator[int]:
         system_walk = root == Path(path.absolute().anchor)
         for index, part in enumerate(relative.parts):
             child = _open_child_directory(descriptor, part, flags, create=create)
-            os.close(descriptor)
+            old_fd = descriptor
             descriptor = child
+            os.close(old_fd)
             _check_directory_permissions(
                 descriptor,
                 temporary_anchor=system_walk and index < len(relative.parts) - 1,
@@ -135,10 +140,15 @@ def regular_file(path: Path, *, dir_fd: int | None = None) -> Iterator[BinaryIO]
         raise ValueError("Managed file must name a single directory entry")
     descriptor = os.open(
         path,
-        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        os.O_RDONLY | getattr(os, _O_NOFOLLOW_ATTR, 0) | getattr(os, "O_NONBLOCK", 0),
         dir_fd=dir_fd,
     )
-    with os.fdopen(descriptor, "rb") as stream:
+    try:
+        stream = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("Installer input must be a regular file")
         yield stream
@@ -240,7 +250,7 @@ def _walk_tar_stream(
     on_file: Callable[[PurePosixPath, IO[bytes], int], None],
     max_members: int,
 ) -> None:
-    with tarfile.open(fileobj=stream, mode="r|*") as source:
+    with tarfile.open(fileobj=stream, mode="r|*", bufsize=1024 * 1024) as source:
         for count, member in enumerate(source, 1):
             if count > max_members:
                 raise ValueError("Archive member limit exceeded")
@@ -326,7 +336,7 @@ def _stage_binary_file(
 ) -> int:
     descriptor = os.open(
         staged,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0),
         0o600,
         dir_fd=parent,
     )
@@ -341,16 +351,7 @@ def _stage_binary_file(
     return descriptor
 
 
-@contextmanager
-def staged_single_binary_from_stream(
-    stream: BinaryIO,
-    destination: Path,
-    *,
-    binary_name: str = "inso",
-    max_bytes: int = MAX_ARCHIVE_BYTES,
-    max_members: int = MAX_ARCHIVE_MEMBERS,
-) -> Iterator[Callable[[], Path]]:
-    """Validate an archive stream, stage one binary, and yield a commit callable."""
+def _validate_binary_name(binary_name: str) -> None:
     if (
         PurePosixPath(binary_name).name != binary_name
         or binary_name in ("", ".", "..")
@@ -359,10 +360,103 @@ def staged_single_binary_from_stream(
         or any(ord(char) < 32 or ord(char) == 127 for char in binary_name)
     ):
         raise ValueError("Binary name must be a single filename")
-    if destination.is_symlink():
+
+
+def _finalize_staged_binary(staged_fd: int) -> None:
+    os.fchmod(staged_fd, 0o700)
+    if not os.environ.get(_RUNNER_TEMP_ENV):
+        os.fsync(staged_fd)
+
+
+@contextmanager
+def staged_verified_binary_file(
+    source: BinaryIO,
+    expected_digest: str,
+    destination: Path,
+    *,
+    binary_name: str = "inso",
+    max_bytes: int = MAX_ARCHIVE_BYTES,
+    parent_fd: int | None = None,
+) -> Iterator[Callable[[], Path]]:
+    """Stream a binary, verify its SHA-256, and yield an atomic commit callable.
+
+    When parent_fd is supplied, the caller retains descriptor ownership and must
+    already have opened and validated it with O_DIRECTORY | O_NOFOLLOW; entry
+    symlink/open checks are skipped, and destination must still match parent_fd
+    when the yielded commit callable runs.
+    """
+    _validate_binary_name(binary_name)
+    expected = require_digest(expected_digest)
+    if parent_fd is None and destination.is_symlink():
         raise ValueError("Inso destination must not be a symlink")
     staged = f".{binary_name}-{secrets.token_hex(12)}"
-    with open_directory(destination, create=True) as parent:
+    parent_cm = (
+        open_directory(destination, create=True)
+        if parent_fd is None
+        else nullcontext(parent_fd)
+    )
+    with parent_cm as parent:
+        _check_existing_binary(parent, binary_name)
+        fd = os.open(
+            staged,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0),
+            0o600,
+            dir_fd=parent,
+        )
+        staged_fd: int | None = fd
+        try:
+            digest = hashlib.sha256()
+            total = 0
+            with os.fdopen(fd, "wb", closefd=False) as output:
+                os.fchmod(fd, 0o600)
+                for block in iter(lambda: source.read(1024 * 1024), b""):
+                    total += len(block)
+                    if total > max_bytes:
+                        raise ValueError(ARCHIVE_SIZE_ERROR)
+                    digest.update(block)
+                    output.write(block)
+                output.flush()
+            if digest.hexdigest() != expected:
+                raise ValueError(BINARY_SHA_ERROR)
+            _finalize_staged_binary(fd)
+            staged_fd = None
+            os.close(fd)
+
+            def commit() -> Path:
+                require_directory_identity(destination, parent)
+                os.replace(staged, binary_name, src_dir_fd=parent, dst_dir_fd=parent)
+                return destination / binary_name
+
+            yield commit
+        finally:
+            if staged_fd is not None:
+                os.close(staged_fd)
+            try:
+                os.unlink(staged, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+
+
+@contextmanager
+def staged_single_binary_from_stream(
+    stream: BinaryIO,
+    destination: Path,
+    *,
+    binary_name: str = "inso",
+    max_bytes: int = MAX_ARCHIVE_BYTES,
+    max_members: int = MAX_ARCHIVE_MEMBERS,
+    destination_dir_fd: int | None = None,
+) -> Iterator[Callable[[], Path]]:
+    """Validate an archive stream, stage one binary, and yield a commit callable."""
+    _validate_binary_name(binary_name)
+    if destination_dir_fd is None and destination.is_symlink():
+        raise ValueError("Inso destination must not be a symlink")
+    staged = f".{binary_name}-{secrets.token_hex(12)}"
+    with (
+        open_directory(destination, create=True)
+        if destination_dir_fd is None
+        else nullcontext(destination_dir_fd)
+    ) as parent:
         _check_existing_binary(parent, binary_name)
         staged_fd: int | None = None
 
@@ -378,7 +472,8 @@ def staged_single_binary_from_stream(
             staged_fd = _stage_binary_file(parent, staged, member_stream, size)
 
         def commit() -> Path:
-            require_directory_identity(destination, parent)
+            if destination_dir_fd is None:
+                require_directory_identity(destination, parent)
             os.replace(staged, binary_name, src_dir_fd=parent, dst_dir_fd=parent)
             return destination / binary_name
 
@@ -394,9 +489,7 @@ def staged_single_binary_from_stream(
                 raise ValueError(
                     "Verified archive must contain exactly one inso binary"
                 )
-            os.fchmod(staged_fd, 0o700)
-            if not os.environ.get("RUNNER_TEMP"):
-                os.fsync(staged_fd)
+            _finalize_staged_binary(staged_fd)
             fd = staged_fd
             staged_fd = None
             os.close(fd)
@@ -417,6 +510,7 @@ def extract_single_binary_from_stream(
     binary_name: str = "inso",
     max_bytes: int = MAX_ARCHIVE_BYTES,
     max_members: int = MAX_ARCHIVE_MEMBERS,
+    destination_dir_fd: int | None = None,
 ) -> Path:
     """Validate an entire archive stream and atomically install one binary."""
     with staged_single_binary_from_stream(
@@ -425,6 +519,7 @@ def extract_single_binary_from_stream(
         binary_name=binary_name,
         max_bytes=max_bytes,
         max_members=max_members,
+        destination_dir_fd=destination_dir_fd,
     ) as commit:
         return commit()
 
@@ -437,7 +532,7 @@ def _open_snapshot_file(
     output: BinaryIO | None = None
     try:
         snapshot = Path(scratch.name) / "archive"
-        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0)
         descriptor = os.open(snapshot, flags, 0o600)
         output = os.fdopen(descriptor, "w+b")
         descriptor = None
@@ -473,7 +568,7 @@ def snapshot_verified_fileobj(
         for block in iter(lambda: source.read(1024 * 1024), b""):
             size += len(block)
             if size > max_bytes:
-                raise ValueError("Archive size limit exceeded")
+                raise ValueError(ARCHIVE_SIZE_ERROR)
             if memory_buf is not None and size > memory_limit:
                 scratch, disk_output = _open_snapshot_file(scratch_dir)
                 old_buf = memory_buf
@@ -551,7 +646,7 @@ def extract_verified(
             for block in iter(lambda: source.read(1024 * 1024), b""):
                 size += len(block)
                 if size > max_bytes:
-                    raise ValueError("Archive size limit exceeded")
+                    raise ValueError(ARCHIVE_SIZE_ERROR)
                 digest.update(block)
                 output.write(block)
         if digest.hexdigest() != checksum:

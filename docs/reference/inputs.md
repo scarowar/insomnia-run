@@ -86,7 +86,7 @@ Report destinations in Actions must be below the workspace or runner temporary d
 | `inso-version` | `13.3.1` | Exact requested Inso version. A matching preinstalled binary is reused unless `inso-archive` is set. |
 | `inso-sha256` | Empty | Trusted 64-hex-character archive digest. Required when installing an archive with no bundled digest; archive verification rejects conflicts with bundled digests. |
 | `inso-archive` | Empty | Explicit local archive path or HTTPS URL. Requires `inso-sha256`; forces archive verification even if Inso is preinstalled. |
-| `cache-inso` | `true` | Cache verified archives. Identity includes version, platform, digest, and custom archive source. Restores are verified again. |
+| `cache-inso` | `true` | Cache verified Inso releases. Bundled releases cache the extracted binary checked against its bundled digest; custom archives cache the archive. Identity includes version, platform, digest, and custom archive source. Restores are verified again. |
 | `runtime-bundle` | Empty | Explicit local path or HTTPS URL for a runtime wheelhouse bundle. Omission selects source installation. |
 | `runtime-bundle-sha256` | Empty | Required trusted archive digest when `runtime-bundle` is set. |
 | `download-token` | Empty | Private archive credential restricted to `download-token-origin`. |

@@ -272,6 +272,9 @@ def test_cache_parent_swap_cannot_delete_outside_file(tmp_path, monkeypatch, cap
     )
     monkeypatch.setattr(verify_inso_release, "expected_digest", lambda *args: digest)
     monkeypatch.setattr(
+        verify_inso_release, "expected_binary_digest", lambda *args, **kwargs: ""
+    )
+    monkeypatch.setattr(
         verify_inso_release,
         "download_archive",
         lambda *args, **kwargs: pytest.fail("must not reach download"),
@@ -295,6 +298,58 @@ def test_cache_parent_swap_cannot_delete_outside_file(tmp_path, monkeypatch, cap
     assert "parent changed during writing" in capsys.readouterr().err
     assert (runner / "previous").exists()
     assert sentinel.read_bytes() == b"outside sentinel"
+
+
+def test_binary_cache_parent_swap_cannot_write_outside(tmp_path, monkeypatch, capsys):
+    runner = tmp_path / "runner"
+    parent = runner / "cache"
+    parent.mkdir(parents=True)
+    binary = b"verified-inso"
+    (parent / "inso").write_bytes(binary)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original_stage = verify_inso_release.staged_verified_binary_file
+
+    def stage_then_swap(*args, **kwargs):
+        ctx = original_stage(*args, **kwargs)
+        parent.rename(runner / "previous")
+        parent.symlink_to(outside, target_is_directory=True)
+        return ctx
+
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    monkeypatch.setattr(
+        verify_inso_release, "staged_verified_binary_file", stage_then_swap
+    )
+    monkeypatch.setattr(verify_inso_release, "expected_digest", lambda *args: "a" * 64)
+    monkeypatch.setattr(
+        verify_inso_release,
+        "expected_binary_digest",
+        lambda *args, **kwargs: hashlib.sha256(binary).hexdigest(),
+    )
+    monkeypatch.setattr(
+        verify_inso_release,
+        "download_archive",
+        lambda *args, **kwargs: pytest.fail("must not reach download"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "verify_inso_release.py",
+            "--asset",
+            "inso-linux-x64-13.3.1.tar.xz",
+            "--cache-directory",
+            str(parent),
+            "--install-dir",
+            str(runner / "bin"),
+        ],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        verify_inso_release.main()
+    assert excinfo.value.code == 1
+    assert "parent changed during writing" in capsys.readouterr().err
+    assert not list(outside.iterdir())
+    assert not (runner / "bin" / "inso").exists()
 
 
 def test_download_parent_swap_never_publishes_outside(tmp_path, monkeypatch):
@@ -1171,3 +1226,318 @@ def test_cached_release_publish_failure_keeps_prior_binary(tmp_path, monkeypatch
     assert existing.read_bytes() == b"prior-inso"
     assert (existing.stat().st_mode & 0o777) == 0o700
     assert sorted(p.name for p in install_dir.iterdir()) == ["inso"]
+
+
+def test_snapshot_memory_limit_covers_macos_inso_zip():
+    assert runtime_bundle.SNAPSHOT_MEMORY_LIMIT >= 128 * 1024 * 1024
+
+
+def test_staged_verified_binary_file_verifies_digest_and_preserves_prior(tmp_path):
+    payload = b"verified-binary-payload"
+    digest = hashlib.sha256(payload).hexdigest()
+    install_dir = tmp_path / "bin"
+    install_dir.mkdir()
+    existing = install_dir / "inso"
+    existing.write_bytes(b"prior-inso")
+    existing.chmod(0o700)
+
+    def _stage_and_commit():
+        with runtime_bundle.staged_verified_binary_file(
+            io.BytesIO(b"tampered"), digest, install_dir
+        ) as commit:
+            commit()
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        _stage_and_commit()
+    assert existing.read_bytes() == b"prior-inso"
+    assert sorted(p.name for p in install_dir.iterdir()) == ["inso"]
+
+    with runtime_bundle.staged_verified_binary_file(
+        io.BytesIO(payload), digest, install_dir
+    ) as commit:
+        assert existing.read_bytes() == b"prior-inso"
+        target = commit()
+    assert target == install_dir / "inso"
+    assert target.read_bytes() == payload
+    assert (target.stat().st_mode & 0o777) == 0o700
+
+
+def test_download_and_stage_binary_parent_swap_preserves_outside_scratch(
+    tmp_path, monkeypatch, capsys
+):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    binary = b"verified-inso"
+    raw = _make_tar_stream([("inso", binary, "file")]).getvalue()
+    archive_digest = hashlib.sha256(raw).hexdigest()
+    binary_digest = hashlib.sha256(binary).hexdigest()
+    source = tmp_path / "source.tar.xz"
+    source.write_bytes(raw)
+    original_extract = verify_inso_release.extract_single_binary_from_stream
+    outside_sentinel: Path | None = None
+
+    def extract_then_swap(stream, extract_dir, **kwargs):
+        nonlocal outside_sentinel
+        result = original_extract(stream, extract_dir, **kwargs)
+        mirrored = outside / extract_dir.name
+        mirrored.mkdir()
+        outside_sentinel = mirrored / "sentinel"
+        outside_sentinel.write_bytes(b"keep")
+        cache_dir.rename(runner / "previous")
+        cache_dir.symlink_to(outside, target_is_directory=True)
+        return result
+
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    monkeypatch.setattr(
+        verify_inso_release,
+        "extract_single_binary_from_stream",
+        extract_then_swap,
+    )
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=runner / "bin",
+        download_token_origin="",
+        download_origin=[],
+        offline_install=False,
+    )
+    with pytest.raises(ValueError, match="parent changed during writing"):
+        verify_inso_release._install_cached_release(
+            args, str(source), archive_digest, binary_digest=binary_digest
+        )
+    assert outside_sentinel is not None
+    assert outside_sentinel.read_bytes() == b"keep"
+    assert not (runner / "bin" / "inso").exists()
+    assert not capsys.readouterr().out
+
+
+def test_offline_legacy_archive_cache_satisfies_bundled_binary_digest(
+    tmp_path, monkeypatch
+):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    binary = b"verified-inso-legacy"
+    raw = _make_tar_stream([("inso", binary, "file")]).getvalue()
+    archive_digest = hashlib.sha256(raw).hexdigest()
+    binary_digest = hashlib.sha256(binary).hexdigest()
+    (cache_dir / "archive").write_bytes(raw)
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=runner / "bin",
+        download_token_origin="",
+        download_origin=[],
+        offline_install=True,
+    )
+    verify_inso_release._install_cached_release(
+        args,
+        "https://example.invalid/inso.tar.xz",
+        archive_digest,
+        binary_digest=binary_digest,
+    )
+    assert (runner / "bin" / "inso").read_bytes() == binary
+    assert (cache_dir / "inso").read_bytes() == binary
+    assert not (cache_dir / "archive").exists()
+
+
+def test_corrupt_cached_binary_migrates_from_valid_legacy_archive_offline(
+    tmp_path, monkeypatch
+):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    binary = b"verified-inso-legacy"
+    raw = _make_tar_stream([("inso", binary, "file")]).getvalue()
+    archive_digest = hashlib.sha256(raw).hexdigest()
+    binary_digest = hashlib.sha256(binary).hexdigest()
+    (cache_dir / "archive").write_bytes(raw)
+    cached_inso = cache_dir / "inso"
+    cached_inso.write_bytes(b"corrupt")
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=runner / "bin",
+        download_token_origin="",
+        download_origin=[],
+        offline_install=True,
+    )
+    verify_inso_release._install_cached_release(
+        args,
+        "https://example.invalid/inso.tar.xz",
+        archive_digest,
+        binary_digest=binary_digest,
+    )
+    assert (runner / "bin" / "inso").read_bytes() == binary
+    assert cached_inso.read_bytes() == binary
+    assert not (cache_dir / "archive").exists()
+
+    outside = tmp_path / "outside-inso"
+    outside.write_bytes(binary)
+    cached_inso.unlink()
+    cached_inso.symlink_to(outside)
+    (cache_dir / "archive").write_bytes(raw)
+    with pytest.raises(OSError):
+        verify_inso_release._install_cached_release(
+            args,
+            "https://example.invalid/inso.tar.xz",
+            archive_digest,
+            binary_digest=binary_digest,
+        )
+    assert (cache_dir / "archive").exists()
+    assert cached_inso.is_symlink()
+
+
+def test_corrupt_legacy_archive_falls_back_to_download_online(tmp_path, monkeypatch):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "archive").write_bytes(b"corrupt")
+    called = []
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    monkeypatch.setattr(
+        verify_inso_release,
+        "_download_and_stage_binary",
+        lambda *a, **kw: called.append(True),
+    )
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=runner / "bin",
+        download_token_origin="",
+        download_origin=[],
+        offline_install=False,
+    )
+    verify_inso_release._install_cached_release(
+        args,
+        "https://example.invalid/inso.tar.xz",
+        "0" * 64,
+        binary_digest="1" * 64,
+    )
+    assert called == [True]
+
+
+def test_regular_file_closes_fd_on_directory_input(tmp_path):
+    import os
+
+    fd_dir = Path("/proc/self/fd")
+    if not fd_dir.is_dir():
+        pytest.skip("/proc/self/fd is required for fd leak check")
+    target = tmp_path / "subdir"
+    target.mkdir()
+    before = len(os.listdir(fd_dir))
+    with pytest.raises(IsADirectoryError), runtime_bundle.regular_file(target):
+        pass
+    assert len(os.listdir(fd_dir)) == before
+
+
+def test_valid_legacy_archive_does_not_download_on_bad_install_dir(
+    tmp_path, monkeypatch
+):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    bad_install = runner / "bin"
+    bad_install.symlink_to(outside, target_is_directory=True)
+    binary = b"verified-inso-legacy"
+    raw = _make_tar_stream([("inso", binary, "file")]).getvalue()
+    archive_digest = hashlib.sha256(raw).hexdigest()
+    binary_digest = hashlib.sha256(binary).hexdigest()
+    (cache_dir / "archive").write_bytes(raw)
+    called = []
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    monkeypatch.setattr(
+        verify_inso_release,
+        "_download_and_stage_binary",
+        lambda *a, **kw: called.append(True),
+    )
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=bad_install,
+        download_token_origin="",
+        download_origin=[],
+        offline_install=False,
+    )
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        verify_inso_release._install_cached_release(
+            args,
+            "https://example.invalid/inso.tar.xz",
+            archive_digest,
+            binary_digest=binary_digest,
+        )
+    assert called == []
+
+
+def test_legacy_archive_wrong_binary_digest_falls_back_online(tmp_path, monkeypatch):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    binary = b"verified-inso-legacy"
+    raw = _make_tar_stream([("inso", binary, "file")]).getvalue()
+    archive_digest = hashlib.sha256(raw).hexdigest()
+    (cache_dir / "archive").write_bytes(raw)
+    called = []
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    monkeypatch.setattr(
+        verify_inso_release,
+        "_download_and_stage_binary",
+        lambda *a, **kw: called.append(True),
+    )
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=runner / "bin",
+        download_token_origin="",
+        download_origin=[],
+        offline_install=False,
+    )
+    verify_inso_release._install_cached_release(
+        args,
+        "https://example.invalid/inso.tar.xz",
+        archive_digest,
+        binary_digest="f" * 64,
+    )
+    assert called == [True]
+
+
+def test_cleanup_scratch_subdir_closes_safely_and_removes_dir(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    parent = os.open(runner, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        name = ".closefail-test"
+        os.mkdir(name, mode=0o700, dir_fd=parent)
+        scratch_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)
+        real_close = os.close
+
+        def fail_once(fd):
+            if fd == scratch_fd:
+                real_close(fd)
+                raise OSError(5, "EIO on close")
+            return real_close(fd)
+
+        monkeypatch.setattr(os, "close", fail_once)
+        verify_inso_release._cleanup_scratch_subdir(parent, name, scratch_fd)
+    finally:
+        os.close(parent)
+    assert not (runner / ".closefail-test").exists()
+    assert "EIO on close" in capsys.readouterr().err

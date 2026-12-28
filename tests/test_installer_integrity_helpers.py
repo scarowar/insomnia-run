@@ -660,6 +660,49 @@ def test_inso_cli_requires_explicit_custom_archive_digest(
     assert "custom inso-archive" in capsys.readouterr().err
 
 
+def test_binary_asset_key_and_expected_binary_digest(tmp_path):
+    assert (
+        inso_installer.binary_asset_key("inso-linux-x64-13.3.1.tar.xz")
+        == "inso-linux-x64-13.3.1.bin"
+    )
+    assert (
+        inso_installer.binary_asset_key("inso-macos-13.3.1.zip")
+        == "inso-macos-13.3.1.bin"
+    )
+    manifest = tmp_path / "checksums.json"
+    digest = "c" * 64
+    manifest.write_text(json.dumps({"inso-linux-x64-13.3.1.bin": digest.upper()}))
+    assert (
+        inso_installer.expected_binary_digest("inso-linux-x64-13.3.1.tar.xz", manifest)
+        == digest
+    )
+    assert (
+        inso_installer.expected_binary_digest(
+            "inso-linux-x64-13.3.1.tar.xz",
+            manifest,
+            inso_archive="https://mirror.example/inso.tar.xz",
+        )
+        == ""
+    )
+    assert (
+        inso_installer.expected_binary_digest("inso-macos-13.3.1.zip", manifest) == ""
+    )
+    manifest.write_text(json.dumps({"inso-linux-x64-13.3.1.bin": "bad"}))
+    with pytest.raises(ValueError):
+        inso_installer.expected_binary_digest("inso-linux-x64-13.3.1.tar.xz", manifest)
+
+
+def test_cache_identity_supports_verified_binary_key():
+    archive_key = cache_identity("13.3.1", "linux-x64", "a" * 64)
+    binary_key = cache_identity("13.3.1", "linux-x64", "a" * 64, binary_digest="b" * 64)
+    other_binary_key = cache_identity(
+        "13.3.1", "linux-x64", "a" * 64, binary_digest="c" * 64
+    )
+    assert archive_key.startswith("insomnia-run-inso-v3-")
+    assert binary_key.startswith("insomnia-run-inso-bin-v1-")
+    assert binary_key != other_binary_key
+
+
 def test_runtime_cli_reports_failure_without_private_path_or_token(
     tmp_path, monkeypatch, capsys
 ):

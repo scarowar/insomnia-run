@@ -79,7 +79,7 @@ inputs:
     default: "13.3.1"
 
   cache-inso:
-    description: "Cache verified Inso release archives between workflow runs."
+    description: "Cache verified Inso releases between workflow runs."
     required: false
     default: "true"
 
@@ -374,7 +374,7 @@ runs:
           if version_output="$(inso --version 2>&1)" && [[ "$version_output" =~ ([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?) ]]; then
             installed_version="${BASH_REMATCH[1]}"
             if [[ "$installed_version" == "$INSO_VERSION" ]]; then
-              echo "found=true" >> "$GITHUB_OUTPUT"
+              printf 'found=true\nversion=%s\n' "$installed_version" >> "$GITHUB_OUTPUT"
               echo "Using preinstalled Inso CLI ${installed_version}"
             else
               echo "found=false" >> "$GITHUB_OUTPUT"
@@ -409,7 +409,7 @@ runs:
         key="$("$PYTHON_BIN" "${ACTION_PATH}/scripts/verify_inso_release.py" --asset "$asset" --cache-directory "$cache_directory" --inso-sha256 "$INSO_SHA256" --inso-archive "$INSO_ARCHIVE" --cache-key)"
         printf 'asset=%s\nkey=%s\n' "$asset" "$key" >> "$GITHUB_OUTPUT"
 
-    - name: Restore Inso archive
+    - name: Restore verified Inso release
       id: inso-cache
       if: inputs.offline-install != 'true' && inputs.cache-inso == 'true' && steps.detect-inso.outputs.found != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -451,6 +451,7 @@ runs:
 
     - name: Verify Inso CLI
       id: verify-inso
+      if: steps.detect-inso.outputs.found != 'true'
       shell: bash
       env:
         INSO_VERSION: ${{ inputs.inso-version }}
@@ -484,7 +485,7 @@ runs:
         echo "$version_output"
         printf 'version=%s\n' "$installed_version" >> "$GITHUB_OUTPUT"
 
-    - name: Save verified Inso archive
+    - name: Save verified Inso release
       if: inputs.offline-install != 'true' && inputs.cache-inso == 'true' && steps.detect-inso.outputs.found != 'true' && steps.inso-cache.outputs.cache-hit != 'true' && github.event_name != 'issue_comment' && github.event_name != 'pull_request_target'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -525,7 +526,7 @@ runs:
         INSOMNIA_RUN_VENV: ${{ steps.install-runtime.outputs.venv }}
         PYTHON_BIN: ${{ steps.python.outputs.executable }}
         ACTION_PATH: ${{ github.action_path }}
-        INSOMNIA_RUN_INSO_VERSION: ${{ steps.verify-inso.outputs.version }}
+        INSOMNIA_RUN_INSO_VERSION: ${{ steps.detect-inso.outputs.version || steps.verify-inso.outputs.version }}
         USE_INSTALLED_INSO: ${{ steps.detect-inso.outputs.found != 'true' }}
         EXECUTION_TIMEOUT: ${{ inputs.execution-timeout }}
         COMMAND: ${{ inputs.command }}

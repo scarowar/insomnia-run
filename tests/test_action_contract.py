@@ -4,12 +4,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 import pytest
 import yaml
 
 
 ACTION_YAML = Path(__file__).resolve().parents[1] / "action.yml"
+ROOT = ACTION_YAML.parent
 
 
 def load_action():
@@ -276,9 +278,32 @@ def test_preinstalled_inso_must_match_the_requested_version(tmp_path, installed,
         PATH=f"{tmp_path}:{os.environ['PATH']}",
         INSO_VERSION="13.3.1",
         INSO_ARCHIVE="",
+        INSO_SHA256="",
+        PYTHON_BIN=sys.executable,
+        ACTION_PATH=str(ROOT),
     )
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "output").read_text().strip() == f"found={str(found).lower()}"
+    outputs = dict(
+        line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines()
+    )
+    assert outputs["found"] == str(found).lower()
+    if found:
+        assert outputs["version"] == "13.3.1"
+
+
+def test_verify_inso_step_is_skipped_when_detect_matched_and_run_reads_both():
+    action = load_action()
+    verify = step_by_name(action, "Verify Inso CLI")
+    assert verify["if"] == "steps.detect-inso.outputs.found != 'true'"
+    run_cli = step_by_name(action, "Run Insomnia")
+    assert (
+        run_cli["env"]["INSOMNIA_RUN_INSO_VERSION"]
+        == "${{ steps.detect-inso.outputs.version || steps.verify-inso.outputs.version }}"
+    )
+    assert (
+        run_cli["env"]["USE_INSTALLED_INSO"]
+        == "${{ steps.detect-inso.outputs.found != 'true' }}"
+    )
 
 
 def test_explicit_archive_is_verified_even_when_inso_is_preinstalled(tmp_path):

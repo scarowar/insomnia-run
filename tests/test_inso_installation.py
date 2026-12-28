@@ -424,3 +424,197 @@ def test_verification_uses_current_preinstalled_binary_after_an_install(
     assert result.returncode == 0, result.stdout + result.stderr
     assert "12.2.0" in result.stdout
     assert output.read_text() == "version=12.2.0\n"
+
+
+def _bundled_binary_env(tmp_path):
+    action_path = tmp_path / "action"
+    scripts = action_path / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("verify_inso_release.py", "runtime_bundle.py", "install_runtime.py"):
+        shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+    binary = b'#!/bin/bash\nprintf "13.3.1\\n"\n'
+    source = tmp_path / "release.tar.xz"
+    with tarfile.open(source, "w:xz") as archive:
+        member = tarfile.TarInfo("inso")
+        member.size = len(binary)
+        archive.addfile(member, io.BytesIO(binary))
+    asset = "inso-linux-x64-13.3.1.tar.xz"
+    archive_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    binary_digest = hashlib.sha256(binary).hexdigest()
+    manifest = action_path / "inso-checksums.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                asset: archive_digest,
+                "inso-linux-x64-13.3.1.bin": binary_digest,
+            }
+        )
+    )
+    return action_path, source, binary, asset, archive_digest, binary_digest, manifest
+
+
+def test_bundled_binary_cache_cold_install_and_offline_hit(tmp_path, monkeypatch):
+    _, source, binary, asset, _, binary_digest, manifest = _bundled_binary_env(tmp_path)
+    cache_dir = tmp_path / "insomnia-run-download" / "13.3.1"
+    install_dir = tmp_path / "insomnia-run-inso" / "bin"
+    monkeypatch.setattr(inso_installer, "MANIFEST", manifest)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.delenv("INSOMNIA_RUN_DOWNLOAD_TOKEN", raising=False)
+    requests = []
+
+    class Opener:
+        def open(self, request, timeout):
+            requests.append(request.full_url)
+            return ArchiveResponse(source.read_bytes())
+
+    monkeypatch.setattr("install_runtime.build_opener", lambda handler: Opener())
+    args = [
+        "verify_inso_release.py",
+        "--asset",
+        asset,
+        "--cache-directory",
+        str(cache_dir),
+        "--install-dir",
+        str(install_dir),
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    inso_installer.main()
+
+    assert len(requests) == 1
+    assert (cache_dir / "inso").read_bytes() == binary
+    assert not (cache_dir / "archive").exists()
+    assert (install_dir / "inso").read_bytes() == binary
+    assert ((install_dir / "inso").stat().st_mode & 0o777) == 0o700
+
+    source.unlink()
+    monkeypatch.setattr(sys, "argv", args + ["--offline-install"])
+    inso_installer.main()
+    assert len(requests) == 1
+    assert (install_dir / "inso").read_bytes() == binary
+    assert (
+        hashlib.sha256((install_dir / "inso").read_bytes()).hexdigest() == binary_digest
+    )
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_corrupt_cached_binary_fails_offline_and_recovers_online(
+    tmp_path, monkeypatch, capsys, offline
+):
+    _, source, binary, asset, _, _, manifest = _bundled_binary_env(tmp_path)
+    cache_dir = tmp_path / "insomnia-run-download" / "13.3.1"
+    cache_dir.mkdir(parents=True)
+    cached_bin = cache_dir / "inso"
+    cached_bin.write_bytes(b"corrupt")
+    install_dir = tmp_path / "insomnia-run-inso" / "bin"
+    install_dir.mkdir(parents=True)
+    previous = install_dir / "inso"
+    previous.write_bytes(b"previous-inso")
+    monkeypatch.setattr(inso_installer, "MANIFEST", manifest)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    requests = []
+
+    class Opener:
+        def open(self, request, timeout):
+            assert not offline
+            requests.append(request.full_url)
+            return ArchiveResponse(source.read_bytes())
+
+    monkeypatch.setattr("install_runtime.build_opener", lambda handler: Opener())
+    args = [
+        "verify_inso_release.py",
+        "--asset",
+        asset,
+        "--cache-directory",
+        str(cache_dir),
+        "--install-dir",
+        str(install_dir),
+    ]
+    if offline:
+        args.append("--offline-install")
+    monkeypatch.setattr(sys, "argv", args)
+    if offline:
+        with pytest.raises(SystemExit) as error:
+            inso_installer.main()
+        assert error.value.code == 1
+        assert "SHA-256" in capsys.readouterr().err
+        assert previous.read_bytes() == b"previous-inso"
+        assert len(requests) == 0
+    else:
+        inso_installer.main()
+        assert len(requests) == 1
+        assert cached_bin.read_bytes() == binary
+        assert previous.read_bytes() == binary
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+def test_non_regular_cached_binary_fails_without_network(tmp_path, monkeypatch, kind):
+    _, _, _, asset, _, _, manifest = _bundled_binary_env(tmp_path)
+    cache_dir = tmp_path / "insomnia-run-download" / "13.3.1"
+    cache_dir.mkdir(parents=True)
+    cached_bin = cache_dir / "inso"
+    if kind == "symlink":
+        other = tmp_path / "other"
+        other.write_bytes(b"other")
+        cached_bin.symlink_to(other)
+    else:
+        cached_bin.mkdir()
+    monkeypatch.setattr(inso_installer, "MANIFEST", manifest)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setattr(
+        "install_runtime.build_opener",
+        lambda handler: pytest.fail("must not access network"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "verify_inso_release.py",
+            "--asset",
+            asset,
+            "--cache-directory",
+            str(cache_dir),
+            "--install-dir",
+            str(tmp_path / "insomnia-run-inso" / "bin"),
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        inso_installer.main()
+    assert error.value.code == 1
+
+
+def test_extracted_binary_digest_mismatch_rejects_before_commit(
+    tmp_path, monkeypatch, capsys
+):
+    _, source, _, asset, archive_digest, _, manifest = _bundled_binary_env(tmp_path)
+    manifest.write_text(
+        json.dumps({asset: archive_digest, "inso-linux-x64-13.3.1.bin": "0" * 64})
+    )
+    cache_dir = tmp_path / "insomnia-run-download" / "13.3.1"
+    install_dir = tmp_path / "insomnia-run-inso" / "bin"
+    monkeypatch.setattr(inso_installer, "MANIFEST", manifest)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+
+    class Opener:
+        def open(self, request, timeout):
+            return ArchiveResponse(source.read_bytes())
+
+    monkeypatch.setattr("install_runtime.build_opener", lambda handler: Opener())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "verify_inso_release.py",
+            "--asset",
+            asset,
+            "--cache-directory",
+            str(cache_dir),
+            "--install-dir",
+            str(install_dir),
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        inso_installer.main()
+    assert error.value.code == 1
+    assert "SHA-256" in capsys.readouterr().err
+    assert not (cache_dir / "inso").exists()
+    assert not (install_dir / "inso").exists()
