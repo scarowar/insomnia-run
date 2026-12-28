@@ -218,7 +218,7 @@ def _required_report_files(
     return required_files
 
 
-def _read_regular_bytes(path: Path, max_bytes: int = _MAX_REPORT_JSON_BYTES) -> bytes:
+def _read_regular_bytes(path: Path) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
@@ -229,15 +229,14 @@ def _read_regular_bytes(path: Path, max_bytes: int = _MAX_REPORT_JSON_BYTES) -> 
     with stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("Report file must be a regular file.")
-        data = stream.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise ValueError("Report file exceeded the size limit.")
-    return data
+        return stream.read()
 
 
 def _outcome_matches_disk(
     outcome: RunOutcome | None, raw_bytes: bytes, *, include_raw: bool
 ) -> bool:
+    if len(raw_bytes) > _MAX_REPORT_JSON_BYTES:
+        return False
     if outcome is None or outcome.report is None or not outcome.json_payload:
         return False
     if not include_raw and outcome.report.raw_output is not None:

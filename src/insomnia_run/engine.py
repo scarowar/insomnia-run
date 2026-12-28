@@ -104,13 +104,11 @@ def emit_machine_readable_output(
         return
     validate_output_format(output_format)
     if output_format.lower() == "json":
-        payload = (
-            json_report
-            if json_report is not None
-            else report.model_dump_json(
-                indent=2, exclude=None if include_raw_output else {_KEY_RAW_OUTPUT}
-            )
-        )
+        if json_report is not None:
+            payload = json_report
+        else:
+            exclude = None if include_raw_output else {_KEY_RAW_OUTPUT}
+            payload = report.model_dump_json(indent=2, exclude=exclude)
         _echo(payload, err=True)
 
 
@@ -281,12 +279,15 @@ def emit_annotations(report: InsoRunReport, *, err: bool) -> None:
         _echo(command, err=err)
 
 
+_DEFAULT_REDACT_REPORT = Redactor.redact_report
+
+
 def _redact_report(
     report: InsoRunReport, redactor: Redactor, *, in_place: bool
 ) -> InsoRunReport:
     if (
         in_place
-        and getattr(redactor.redact_report, "__func__", None) is Redactor.redact_report
+        and getattr(redactor.redact_report, "__func__", None) is _DEFAULT_REDACT_REPORT
     ):
         redacted = redactor.redact_report(report, in_place=True)
     else:

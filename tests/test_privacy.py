@@ -498,3 +498,19 @@ def test_native_report_ownership_distinguishes_default_and_patched_methods(
     assert instance.consume_fresh_report(patched_cls) is False
     patched_cls_to = instance._timeout_report(timeout_err, options, native_path)
     assert instance.consume_fresh_report(patched_cls_to) is False
+
+
+def test_engine_redact_report_handles_patched_class_wrapper(monkeypatch):
+    from insomnia_run import engine
+
+    called: list[bool] = []
+    report = InsoRunReport(plan_end=1)
+
+    def wrapper(self, target):
+        called.append(True)
+        return target
+
+    monkeypatch.setattr(Redactor, "redact_report", wrapper)
+    result = engine._redact_report(report, Redactor(), in_place=True)
+    assert called == [True]
+    assert result is report
