@@ -1,13 +1,8 @@
-import json
 import os
 import signal
 from collections.abc import Mapping
 from pathlib import Path
 import re
-import secrets
-import shutil
-import stat
-import sys
 import tempfile
 import time
 from threading import Event, Thread
@@ -31,9 +26,6 @@ from .privacy import Redactor
 _MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 _MIN_CAPABILITY_PROBE_TIMEOUT = 1
 _MAX_CAPABILITY_PROBE_TIMEOUT = 3600
-_MAX_CAPABILITY_CACHE_BYTES = 16 * 1024
-_O_NOFOLLOW_ATTR = "O_NOFOLLOW"
-_NATIVE_REPORT_KEY = "native_report"
 _RUNTIME_ENVIRONMENT = frozenset(
     {
         "PATH",
@@ -219,8 +211,6 @@ class InsoRunner:
         verified_version: str | None = None,
         redactor: Redactor | None = None,
         capability_probe_timeout: int = 15,
-        capability_cache_dir: Path | None = None,
-        capability_cache_root: Path | None = None,
     ):
         if type(capability_probe_timeout) is not int or not (
             _MIN_CAPABILITY_PROBE_TIMEOUT
@@ -234,8 +224,6 @@ class InsoRunner:
         self._verified_version = verified_version
         self._redactor = redactor or Redactor()
         self._capability_probe_timeout = capability_probe_timeout
-        self._capability_cache_dir = capability_cache_dir
-        self._capability_cache_root = capability_cache_root
 
     @staticmethod
     def _run_command(cmd: list[str], timeout: int):
@@ -264,242 +252,9 @@ class InsoRunner:
             )
             return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
 
-    @staticmethod
-    def _open_child_dir(parent_fd: int, name: str, flags: int, *, create: bool) -> int:
-        safe_flags = flags | getattr(os, _O_NOFOLLOW_ATTR, 0)
-        try:
-            return os.open(name, safe_flags, dir_fd=parent_fd)
-        except FileNotFoundError:
-            if not create:
-                raise
-            os.mkdir(name, mode=0o700, dir_fd=parent_fd)
-            return os.open(name, safe_flags, dir_fd=parent_fd)
-
-    @staticmethod
-    def _check_cache_dir_permissions(
-        descriptor: int, *, temporary_anchor: bool, runner_anchor: bool = False
-    ) -> bool:
-        metadata = os.fstat(descriptor)
-        container_mount = runner_anchor and os.getuid() == 0
-        if metadata.st_uid not in (0, os.getuid()) and not container_mount:
-            return False
-        shared_sticky = (
-            temporary_anchor
-            and metadata.st_uid == 0
-            and bool(metadata.st_mode & stat.S_ISVTX)
-        )
-        if metadata.st_mode & 0o022 and not shared_sticky:
-            return False
-        return True
-
-    def _walk_capability_parts(
-        self,
-        descriptor: int,
-        parts: tuple[str, ...],
-        dir_flags: int,
-        *,
-        create: bool,
-        temporary_anchor: bool,
-        runner_anchor_last: bool = False,
-    ) -> int | None:
-        try:
-            for idx, part in enumerate(parts):
-                child = self._open_child_dir(descriptor, part, dir_flags, create=create)
-                old_fd = descriptor
-                descriptor = child
-                os.close(old_fd)
-                runner_anchor = runner_anchor_last and idx == len(parts) - 1
-                if not self._check_cache_dir_permissions(
-                    descriptor,
-                    temporary_anchor=temporary_anchor,
-                    runner_anchor=runner_anchor,
-                ):
-                    bad_fd = descriptor
-                    descriptor = -1
-                    os.close(bad_fd)
-                    return None
-            result = descriptor
-            descriptor = -1
-            return result
-        finally:
-            if descriptor >= 0:
-                os.close(descriptor)
-
-    def _open_capability_cache_dir(self, *, create: bool) -> int | None:
-        cache_dir = self._capability_cache_dir
-        root = self._capability_cache_root
-        if cache_dir is None or root is None:
-            return None
-        abs_root = Path(os.path.abspath(root))
-        abs_cache = Path(os.path.abspath(cache_dir))
-        if abs_cache == abs_root or not abs_cache.is_relative_to(abs_root):
-            return None
-        try:
-            resolved_root = root.resolve(strict=True)
-        except (OSError, RuntimeError):
-            return None
-        anchor = Path(resolved_root.anchor)
-        root_parts = resolved_root.relative_to(anchor).parts
-        cache_parts = abs_cache.relative_to(abs_root).parts
-        dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, _O_NOFOLLOW_ATTR, 0)
-        descriptor = os.open(anchor, dir_flags)
-        try:
-            if not root_parts and not self._check_cache_dir_permissions(
-                descriptor, temporary_anchor=True, runner_anchor=True
-            ):
-                bad_fd = descriptor
-                descriptor = -1
-                os.close(bad_fd)
-                return None
-            walk_fd = descriptor
-            descriptor = -1
-            next_fd = self._walk_capability_parts(
-                walk_fd,
-                root_parts,
-                dir_flags,
-                create=False,
-                temporary_anchor=True,
-                runner_anchor_last=True,
-            )
-            if next_fd is None:
-                return None
-            return self._walk_capability_parts(
-                next_fd,
-                cache_parts,
-                dir_flags,
-                create=create,
-                temporary_anchor=False,
-            )
-        except BaseException:
-            if descriptor >= 0:
-                os.close(descriptor)
-            raise
-
-    @staticmethod
-    def _inso_fingerprint() -> list[str | int] | None:
-        binary = shutil.which("inso")
-        if not binary:
-            return None
-        try:
-            invoked = os.path.abspath(binary)
-            invoked_dir = os.path.realpath(os.path.dirname(binary) or ".")
-            resolved = os.path.realpath(binary)
-            st = os.stat(resolved)
-        except OSError:
-            return None
-        return [
-            invoked,
-            invoked_dir,
-            resolved,
-            st.st_dev,
-            st.st_ino,
-            st.st_size,
-            st.st_mtime_ns,
-            st.st_ctime_ns,
-        ]
-
-    def _read_capability_cache(self, fingerprint: list[str | int]) -> bool | None:
-        try:
-            dir_fd = self._open_capability_cache_dir(create=False)
-            if dir_fd is None:
-                return None
-            try:
-                flags = (
-                    os.O_RDONLY
-                    | getattr(os, _O_NOFOLLOW_ATTR, 0)
-                    | getattr(os, "O_NONBLOCK", 0)
-                )
-                fd = os.open(".capability-cache.json", flags, dir_fd=dir_fd)
-                try:
-                    file_stat = os.fstat(fd)
-                    if (
-                        not stat.S_ISREG(file_stat.st_mode)
-                        or file_stat.st_uid not in (0, os.getuid())
-                        or bool(file_stat.st_mode & 0o022)
-                    ):
-                        return None
-                    raw = os.read(fd, _MAX_CAPABILITY_CACHE_BYTES + 1)
-                finally:
-                    os.close(fd)
-            finally:
-                os.close(dir_fd)
-            if len(raw) > _MAX_CAPABILITY_CACHE_BYTES:
-                return None
-            data = json.loads(raw)
-            if not isinstance(data, dict):
-                return None
-            cached_fp = data.get("fingerprint")
-            if (
-                isinstance(cached_fp, list)
-                and len(cached_fp) == len(fingerprint)
-                and all(
-                    type(a) is type(b) and a == b
-                    for a, b in zip(cached_fp, fingerprint, strict=True)
-                )
-                and type(data.get(_NATIVE_REPORT_KEY)) is bool
-            ):
-                return data[_NATIVE_REPORT_KEY]
-        except (OSError, ValueError, RecursionError):
-            return None
-        return None
-
-    def _write_capability_cache(
-        self, fingerprint: list[str | int], supported: bool
-    ) -> None:
-        try:
-            dir_fd = self._open_capability_cache_dir(create=True)
-            if dir_fd is None:
-                return
-            payload = json.dumps(
-                {"fingerprint": fingerprint, _NATIVE_REPORT_KEY: supported},
-                separators=(",", ":"),
-            ).encode()
-            temp_name = f".capability-{secrets.token_hex(8)}"
-            try:
-                flags = (
-                    os.O_WRONLY
-                    | os.O_CREAT
-                    | os.O_EXCL
-                    | getattr(os, _O_NOFOLLOW_ATTR, 0)
-                )
-                fd = os.open(temp_name, flags, 0o600, dir_fd=dir_fd)
-                try:
-                    with os.fdopen(fd, "wb") as handle:
-                        os.fchmod(handle.fileno(), 0o600)
-                        handle.write(payload)
-                        handle.flush()
-                    os.replace(
-                        temp_name,
-                        ".capability-cache.json",
-                        src_dir_fd=dir_fd,
-                        dst_dir_fd=dir_fd,
-                    )
-                finally:
-                    try:
-                        os.unlink(temp_name, dir_fd=dir_fd)
-                    except FileNotFoundError:
-                        pass
-            finally:
-                os.close(dir_fd)
-        except (OSError, ValueError) as error:
-            print(
-                f"Warning: failed to write Inso capability cache: {error}",
-                file=sys.stderr,
-            )
-
     def _supports_native_report(self) -> bool:
         if self._verified_version in {"12.2.0", "12.6.0", "13.1.0", "13.3.1"}:
             return True
-        fingerprint = (
-            self._inso_fingerprint()
-            if self._capability_cache_dir is not None
-            and self._capability_cache_root is not None
-            else None
-        )
-        if fingerprint is not None:
-            cached = self._read_capability_cache(fingerprint)
-            if cached is not None:
-                return cached
         try:
             # Capability discovery never runs a collection or interprets script logs.
             result = self._run_command(
@@ -519,14 +274,7 @@ class InsoRunner:
                 "Inso capability discovery failed. Check that "
                 "'inso run collection --help' succeeds, then retry."
             )
-        supported = bool(re.search(r"^\s+(?:-\w,\s+)?--output\b", result.stdout, re.M))
-        if fingerprint is not None:
-            if self._inso_fingerprint() != fingerprint:
-                raise InsoConfigurationError(
-                    "Inso changed during capability discovery. Retry the run."
-                )
-            self._write_capability_cache(fingerprint, supported)
-        return supported
+        return bool(re.search(r"^\s+(?:-\w,\s+)?--output\b", result.stdout, re.M))
 
     @staticmethod
     def _base_cmd(run_type: RunType, working_dir: str):

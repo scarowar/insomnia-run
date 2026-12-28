@@ -1,7 +1,6 @@
 """Core execution, redaction, rendering, and report-writing pipeline."""
 
 import os
-from pathlib import Path
 import sys
 import threading
 import time
@@ -335,8 +334,6 @@ def execute_run(
     emit_markdown: bool = True,
     trusted_workflow_url: bool = False,
     environ: Mapping[str, str] | None = None,
-    capability_cache_dir: Path | None = None,
-    capability_cache_root: Path | None = None,
 ) -> RunOutcome:
     validate_output_format(reporting.output_format)
     validate_report_destinations(reporting.destinations, environ=environ)
@@ -350,12 +347,7 @@ def execute_run(
         proxies=(options.http_proxy, options.https_proxy),
         environ=environ,
     )
-    runner = InsoRunner(
-        verified_version=verified_version,
-        redactor=redactor,
-        capability_cache_dir=capability_cache_dir,
-        capability_cache_root=capability_cache_root,
-    )
+    runner = InsoRunner(verified_version=verified_version, redactor=redactor)
     try:
         report = execute_report(
             lambda: (

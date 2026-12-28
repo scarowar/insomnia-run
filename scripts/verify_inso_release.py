@@ -18,7 +18,6 @@ from install_runtime import download_archive
 from runtime_bundle import (
     ARCHIVE_SIZE_ERROR,
     BINARY_SHA_ERROR,
-    check_directory_permissions,
     extract_single_binary_from_stream,
     open_directory,
     regular_file,
@@ -35,13 +34,9 @@ from runtime_bundle import (
 MANIFEST = Path(__file__).resolve().parents[1] / "inso-checksums.json"
 _INSO_BINARY_NAME = "inso"
 _ARCHIVE_CACHE_NAME = "archive"
-_REUSE_MARKER = ".verified-official"
-_REUSE_MARKER_MAX_BYTES = 4096
 _ARCHIVE_SHA_ERROR = "Archive failed SHA-256 verification"
 _RUNNER_TEMP_ENV = "RUNNER_TEMP"
-_STORE_TRUE = "store_true"
 _O_NOFOLLOW_ATTR = "O_NOFOLLOW"
-_VERSION_KEY = "version"
 
 
 def binary_asset_key(asset: str) -> str:
@@ -149,146 +144,6 @@ def _is_directory_entry(name: str, *, dir_fd: int) -> bool:
         return stat.S_ISDIR(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
     except OSError:
         return False
-
-
-def _invalidate_reuse_marker(install_dir: Path | None) -> None:
-    if install_dir is None:
-        return
-    marker_dir = install_dir.parent
-    if os.environ.get(_RUNNER_TEMP_ENV):
-        root = Path(os.environ[_RUNNER_TEMP_ENV])
-        try:
-            runner_path(marker_dir, root)
-        except ValueError:
-            return
-    try:
-        with open_directory(marker_dir, create=False) as parent:
-            try:
-                os.unlink(_REUSE_MARKER, dir_fd=parent)
-            except PermissionError:
-                if not _is_directory_entry(_REUSE_MARKER, dir_fd=parent):
-                    raise
-    except (FileNotFoundError, IsADirectoryError, NotADirectoryError, ValueError):
-        pass
-
-
-def _is_executable_mode(st: os.stat_result) -> bool:
-    mode = st.st_mode
-    if not stat.S_ISREG(mode):
-        return False
-    uid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
-    if uid == 0:
-        return bool(mode & 0o111)
-    if st.st_uid == uid:
-        return bool(mode & stat.S_IXUSR)
-    groups = set(os.getgroups()) if hasattr(os, "getgroups") else set()
-    if st.st_gid in groups or st.st_gid == (
-        os.getegid() if hasattr(os, "getegid") else os.getgid()
-    ):
-        return bool(mode & stat.S_IXGRP)
-    return bool(mode & stat.S_IXOTH)
-
-
-@contextmanager
-def _open_reuse_parent_and_stat(
-    install_dir: Path,
-) -> Iterator[tuple[int, os.stat_result]]:
-    if not os.environ.get(_RUNNER_TEMP_ENV):
-        raise ValueError("RUNNER_TEMP is required for reuse verification")
-    root = Path(os.environ[_RUNNER_TEMP_ENV])
-    resolved_root = root.resolve(strict=True)
-    resolved_install = runner_path(install_dir, root)
-    resolved_parent = runner_path(install_dir.parent, root)
-    if (
-        install_dir.name in {"", ".", ".."}
-        or ".." in install_dir.parts
-        or not resolved_install.is_relative_to(resolved_root)
-        or resolved_install.parent != resolved_parent
-        or resolved_install.name != install_dir.name
-    ):
-        raise ValueError("Inso install directory must be a normalized path")
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, _O_NOFOLLOW_ATTR, 0)
-    with open_directory(install_dir.parent, create=False) as parent:
-        child_name = next(
-            (entry for entry in os.listdir(parent) if entry == resolved_install.name),
-            None,
-        )
-        if child_name is None:
-            raise FileNotFoundError(install_dir)
-        bin_fd = os.open(child_name, dir_flags, dir_fd=parent)
-        try:
-            check_directory_permissions(bin_fd, temporary_anchor=False)
-            st = os.stat(_INSO_BINARY_NAME, dir_fd=bin_fd, follow_symlinks=False)
-        finally:
-            os.close(bin_fd)
-        if (
-            not _is_executable_mode(st)
-            or st.st_uid not in (0, os.getuid())
-            or bool(st.st_mode & 0o022)
-        ):
-            raise ValueError("Inso binary is not a safe regular executable")
-        yield parent, st
-
-
-def _record_reuse_marker(install_dir: Path, version: str) -> None:
-    temp_name = f".verified-{secrets.token_hex(8)}"
-    with _open_reuse_parent_and_stat(install_dir) as (parent, st):
-        payload = json.dumps(
-            {
-                _VERSION_KEY: version,
-                "size": st.st_size,
-                "mtime_ns": st.st_mtime_ns,
-                "ctime_ns": st.st_ctime_ns,
-                "ino": st.st_ino,
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0)
-        descriptor = os.open(temp_name, flags, 0o600, dir_fd=parent)
-        try:
-            with os.fdopen(descriptor, "wb") as output:
-                os.fchmod(output.fileno(), 0o600)
-                output.write(payload)
-                output.flush()
-            require_directory_identity(install_dir.parent, parent)
-            os.replace(temp_name, _REUSE_MARKER, src_dir_fd=parent, dst_dir_fd=parent)
-        finally:
-            try:
-                os.unlink(temp_name, dir_fd=parent)
-            except FileNotFoundError:
-                pass
-
-
-def _exact_int_eq(value: object, expected: int) -> bool:
-    return type(value) is int and value == expected
-
-
-def _check_reuse_marker(install_dir: Path, version: str) -> bool:
-    with (
-        _open_reuse_parent_and_stat(install_dir) as (parent, st),
-        regular_file(Path(_REUSE_MARKER), dir_fd=parent) as stream,
-    ):
-        marker_stat = os.fstat(stream.fileno())
-        if marker_stat.st_uid not in (0, os.getuid()) or bool(
-            marker_stat.st_mode & 0o022
-        ):
-            return False
-        raw = stream.read(_REUSE_MARKER_MAX_BYTES + 1)
-    if len(raw) > _REUSE_MARKER_MAX_BYTES:
-        return False
-    try:
-        data = json.loads(raw)
-    except (ValueError, RecursionError):
-        return False
-    return (
-        isinstance(data, dict)
-        and type(data.get(_VERSION_KEY)) is str
-        and data[_VERSION_KEY] == version
-        and _exact_int_eq(data.get("size"), st.st_size)
-        and _exact_int_eq(data.get("mtime_ns"), st.st_mtime_ns)
-        and _exact_int_eq(data.get("ctime_ns"), st.st_ctime_ns)
-        and _exact_int_eq(data.get("ino"), st.st_ino)
-    )
 
 
 def _try_install_from_cache(
@@ -558,7 +413,6 @@ def _install_cached_release(
     *,
     binary_digest: str = "",
 ) -> None:
-    _invalidate_reuse_marker(args.install_dir)
     with open_directory(args.cache_directory, create=True) as parent:
         if binary_digest:
             cache_exists = _try_install_binary_from_cache(parent, args, binary_digest)
@@ -607,48 +461,23 @@ def _install_cached_release(
                 commit()
 
 
-def _handle_reuse_mode(
-    args: argparse.Namespace, parser: argparse.ArgumentParser
-) -> bool:
-    if not (args.record_reuse or args.check_reuse):
-        return False
-    if not args.install_dir or not args.inso_version:
-        parser.exit(1, "Reuse verification requires --install-dir and --inso-version\n")
-    try:
-        if args.record_reuse:
-            _record_reuse_marker(args.install_dir, args.inso_version)
-            return True
-        if not _check_reuse_marker(args.install_dir, args.inso_version):
-            parser.exit(1, "Verified Inso binary is not reusable\n")
-        return True
-    except (OSError, ValueError, RuntimeError):
-        parser.exit(1, "Verified Inso binary is not reusable\n")
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--asset", default="")
+    parser.add_argument("--asset", required=True)
     parser.add_argument("--inso-sha256", default="")
     parser.add_argument("--inso-archive", default="")
-    parser.add_argument("--inso-version", default="")
-    parser.add_argument("--cache-directory", type=Path)
+    parser.add_argument("--cache-directory", type=Path, required=True)
     parser.add_argument("--install-dir", type=Path)
     parser.add_argument("--download-token-origin", default="")
     parser.add_argument("--download-origin", action="append", default=[])
-    parser.add_argument("--offline-install", action=_STORE_TRUE)
-    parser.add_argument("--cache-key", action=_STORE_TRUE)
-    parser.add_argument("--record-reuse", action=_STORE_TRUE)
-    parser.add_argument("--check-reuse", action=_STORE_TRUE)
+    parser.add_argument("--offline-install", action="store_true")
+    parser.add_argument("--cache-key", action="store_true")
     return parser
 
 
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
-    if _handle_reuse_mode(args, parser):
-        return
-    if not args.asset or not args.cache_directory:
-        parser.exit(1, "Inso installation requires --asset and --cache-directory\n")
     try:
         match = re.fullmatch(
             r"inso-(linux-x64|macos)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.(?:tar\.xz|zip)",
