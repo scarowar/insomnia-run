@@ -1138,3 +1138,51 @@ def test_read_action_report_decodes_oversized_report_without_reuse(
     assert loaded is not None
     assert loaded is not report
     assert payload == valid
+
+
+def test_read_action_report_enforces_regular_file_and_raw_output_guards(tmp_path):
+    import os
+
+    from insomnia_run import action_runtime
+    from insomnia_run.engine import RunOutcome
+    from insomnia_run.models import InsoResult, InsoRunReport, InsoStatus
+
+    (tmp_path / "report.md").write_text("# report\n", encoding="utf-8")
+    (tmp_path / "junit.xml").write_text("<testsuite/>\n", encoding="utf-8")
+    report = InsoRunReport(
+        plan_end=1,
+        results=[InsoResult(id=1, status=InsoStatus.PASS, description="ok")],
+    )
+    valid = report.model_dump_json(indent=2) + "\n"
+    target = tmp_path / "real.json"
+    target.write_bytes(valid.encode("utf-8"))
+    json_file = tmp_path / "report.json"
+
+    json_file.symlink_to(target)
+    loaded, _, _, code = action_runtime._read_action_report({}, tmp_path, 0)
+    assert loaded is None
+    assert code == 2
+    json_file.unlink()
+
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(json_file)
+        loaded, _, _, code = action_runtime._read_action_report({}, tmp_path, 0)
+        assert loaded is None
+        assert code == 2
+        json_file.unlink()
+
+    json_file.write_bytes(valid.encode("utf-8"))
+    report_with_raw = report.model_copy(update={"raw_output": "secret raw"})
+    outcome = RunOutcome(
+        exit_code=0,
+        markdown_reusable=True,
+        report=report_with_raw,
+        json_payload=valid,
+    )
+    loaded, _, _, code = action_runtime._read_action_report(
+        {}, tmp_path, 0, outcome=outcome
+    )
+    assert code == 0
+    assert loaded is not None
+    assert loaded is not report_with_raw
+    assert loaded.raw_output is None

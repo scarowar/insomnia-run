@@ -514,3 +514,60 @@ def test_engine_redact_report_handles_patched_class_wrapper(monkeypatch):
     result = engine._redact_report(report, Redactor(), in_place=True)
     assert called == [True]
     assert result is report
+
+
+_ALL_CREDENTIAL_NAMES = (
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "api_key",
+    "api-key",
+    "apikey",
+    "access_key",
+    "access-key",
+    "accesskey",
+    "access_token",
+    "access-token",
+    "accesstoken",
+    "refresh_token",
+    "refresh-token",
+    "refreshtoken",
+    "client_secret",
+    "client-secret",
+    "clientsecret",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "x-amz-signature",
+    "x-amz-credential",
+    "signature",
+    "sig",
+)
+_ALL_HEADER_NAMES = (
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+)
+
+
+@pytest.mark.parametrize("name", _ALL_CREDENTIAL_NAMES)
+@pytest.mark.parametrize("case", ("lower", "upper"))
+def test_ascii_prefilter_redacts_all_credential_names(name, case):
+    rendered_name = name.upper() if case == "upper" else name
+    redacted = Redactor().redact(f"{rendered_name}=supersecret123")
+    assert "supersecret123" not in redacted
+    assert "[REDACTED]" in redacted
+
+
+@pytest.mark.parametrize("header", _ALL_HEADER_NAMES)
+@pytest.mark.parametrize("case", ("lower", "upper"))
+def test_ascii_prefilter_redacts_all_header_names(header, case):
+    rendered_header = header.upper() if case == "upper" else header
+    redacted = Redactor().redact(f"{rendered_header}: supersecret123")
+    assert "supersecret123" not in redacted
+    assert "[REDACTED]" in redacted
