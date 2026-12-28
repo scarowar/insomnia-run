@@ -1997,10 +1997,20 @@ def test_oversized_graphql_context_recovers_via_metadata_and_rest(
 
 
 def test_oversized_graphql_metadata_fallback_fails_closed(context, scope):
-    def transport(_method, url, _headers, body):
+    graphql_queries: list[str] = []
+    rest_calls: list[tuple[str, str]] = []
+
+    def transport(method, url, _headers, body):
         if url.endswith("/graphql"):
+            payload_obj = json.loads(body) if isinstance(body, (bytes, str)) else body
+            graphql_queries.append(payload_obj["query"])
             raise publication._ResponseSizeLimitError(publication._SIZE_LIMIT_ERROR)
-        raise AssertionError(f"unexpected REST call: {url}")
+        rest_calls.append((method, url))
+        return {}
 
     result = publish(context, scope, transport)
     assert result.status == "warning"
+    assert len(graphql_queries) == 2
+    assert "comments(" in graphql_queries[0]
+    assert "comments(" not in graphql_queries[1]
+    assert rest_calls == []
