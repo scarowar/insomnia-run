@@ -1347,6 +1347,55 @@ def test_offline_legacy_archive_cache_satisfies_bundled_binary_digest(
     assert not (cache_dir / "archive").exists()
 
 
+def test_corrupt_cached_binary_migrates_from_valid_legacy_archive_offline(
+    tmp_path, monkeypatch
+):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    binary = b"verified-inso-legacy"
+    raw = _make_tar_stream([("inso", binary, "file")]).getvalue()
+    archive_digest = hashlib.sha256(raw).hexdigest()
+    binary_digest = hashlib.sha256(binary).hexdigest()
+    (cache_dir / "archive").write_bytes(raw)
+    cached_inso = cache_dir / "inso"
+    cached_inso.write_bytes(b"corrupt")
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=runner / "bin",
+        download_token_origin="",
+        download_origin=[],
+        offline_install=True,
+    )
+    verify_inso_release._install_cached_release(
+        args,
+        "https://example.invalid/inso.tar.xz",
+        archive_digest,
+        binary_digest=binary_digest,
+    )
+    assert (runner / "bin" / "inso").read_bytes() == binary
+    assert cached_inso.read_bytes() == binary
+    assert not (cache_dir / "archive").exists()
+
+    outside = tmp_path / "outside-inso"
+    outside.write_bytes(binary)
+    cached_inso.unlink()
+    cached_inso.symlink_to(outside)
+    (cache_dir / "archive").write_bytes(raw)
+    with pytest.raises(OSError):
+        verify_inso_release._install_cached_release(
+            args,
+            "https://example.invalid/inso.tar.xz",
+            archive_digest,
+            binary_digest=binary_digest,
+        )
+    assert (cache_dir / "archive").exists()
+    assert cached_inso.is_symlink()
+
+
 def test_corrupt_legacy_archive_falls_back_to_download_online(tmp_path, monkeypatch):
     import argparse
 

@@ -418,9 +418,7 @@ def _install_cached_release(
             cache_exists = _try_install_binary_from_cache(parent, args, binary_digest)
             if cache_exists is None:
                 return
-            if not cache_exists and _try_install_legacy_archive(
-                parent, args, digest, binary_digest
-            ):
+            if _try_install_legacy_archive(parent, args, digest, binary_digest):
                 return
             if cache_exists and args.offline_install:
                 raise ValueError(BINARY_SHA_ERROR)
