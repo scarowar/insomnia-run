@@ -404,7 +404,9 @@ class InsoRunner:
         run_type: RunType,
         native_path: Path | None,
     ) -> InsoRunReport:
+        owns_report = True
         if native_path is not None and native_path.exists():
+            owns_report = self._native_report is InsoRunner._native_report
             report = self._native_report(native_path, options)
         else:
             report = (
@@ -426,7 +428,7 @@ class InsoRunner:
                 kind="execution",
                 message=self._execution_error_message(result, options),
             )
-        self._last_fresh_report = report
+        self._last_fresh_report = report if owns_report else None
         return report
 
     def _execution_error_message(
@@ -435,7 +437,7 @@ class InsoRunner:
         env_vars = getattr(options, "env_var", None)
         redactor = (
             self._redactor
-            if not env_vars
+            if not env_vars and type(self._redactor) is Redactor
             else Redactor(self._redactor.values, env_vars=env_vars)
         )
         lines = [
@@ -478,7 +480,9 @@ class InsoRunner:
         self, error: subprocess.TimeoutExpired, options, native_path: Path | None
     ) -> InsoRunReport:
         stdout, stderr = self._text(error.output), self._text(error.stderr)
+        owns_report = True
         if native_path is not None and native_path.exists():
+            owns_report = self._native_report is InsoRunner._native_report
             report = self._native_report(native_path, options)
             if (
                 report.run_error
@@ -486,6 +490,7 @@ class InsoRunner:
                 and not options.verbose
             ):
                 report = TapParser().parse(stdout, require_tap=True)
+                owns_report = True
         elif options.verbose:
             report = InsoRunReport(plan_end=0)
         else:
@@ -500,7 +505,7 @@ class InsoRunner:
         )
         if self._capture_raw:
             report.raw_output = stdout + stderr
-        self._last_fresh_report = report
+        self._last_fresh_report = report if owns_report else None
         return report
 
     def _execute(

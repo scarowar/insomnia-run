@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import tempfile
 
 from .engine import ReportOptions, RunOutcome, execute_run
@@ -17,6 +18,8 @@ from .native import validate_capture_headers
 from .runner import InsoConfigurationError
 
 _UTF8 = "utf-8"
+_INCLUDE_RAW_ENV = "INCLUDE_RAW_OUTPUT"
+_MAX_REPORT_JSON_BYTES = 64 * 1024 * 1024
 _JSON_REPORT = "report.json"
 _MARKDOWN_REPORT = "report.md"
 _JUNIT_REPORT = "junit.xml"
@@ -68,7 +71,7 @@ _BOOLEAN_INPUTS = (
     "PROGRESS",
     "ANNOTATIONS",
     "KEEP_FILE",
-    "INCLUDE_RAW_OUTPUT",
+    _INCLUDE_RAW_ENV,
     "JUNIT_REPORT",
     "UPLOAD_ARTIFACT",
 )
@@ -147,7 +150,7 @@ def _run_reports(
     report_dir: Path,
     options: InsoCollectionOptions | InsoTestOptions,
 ) -> RunOutcome:
-    raw = env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true"
+    raw = env.get(_INCLUDE_RAW_ENV, "").lower() == "true"
     reporting = ReportOptions(
         workflow_url=env.get("WORKFLOW_URL"),
         include_raw_output=raw,
@@ -210,9 +213,39 @@ def _required_report_files(
     required_files = [markdown_file]
     if env.get("JUNIT_REPORT", "true").lower() == "true":
         required_files.append(report_dir / _JUNIT_REPORT)
-    if env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true":
+    if env.get(_INCLUDE_RAW_ENV, "").lower() == "true":
         required_files.append(report_dir / _RAW_REPORT)
     return required_files
+
+
+def _read_regular_bytes(path: Path, max_bytes: int = _MAX_REPORT_JSON_BYTES) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Report file must be a regular file.")
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Report file exceeded the size limit.")
+    return data
+
+
+def _outcome_matches_disk(
+    outcome: RunOutcome | None, raw_bytes: bytes, *, include_raw: bool
+) -> bool:
+    if outcome is None or outcome.report is None or not outcome.json_payload:
+        return False
+    if not include_raw and outcome.report.raw_output is not None:
+        return False
+    try:
+        return raw_bytes == outcome.json_payload.encode(_UTF8)
+    except UnicodeEncodeError:
+        return False
 
 
 def _read_action_report(
@@ -225,14 +258,12 @@ def _read_action_report(
     report = None
     payload = ""
     json_file, markdown_file = report_dir / _JSON_REPORT, report_dir / _MARKDOWN_REPORT
+    include_raw = env.get(_INCLUDE_RAW_ENV, "").lower() == "true"
     if json_file.is_file():
         try:
-            raw_bytes = json_file.read_bytes()
-            if (
-                outcome is not None
-                and outcome.report is not None
-                and outcome.json_payload
-                and raw_bytes == outcome.json_payload.encode(_UTF8)
+            raw_bytes = _read_regular_bytes(json_file)
+            if outcome is not None and _outcome_matches_disk(
+                outcome, raw_bytes, include_raw=include_raw
             ):
                 report = outcome.report
                 payload = outcome.json_payload
@@ -350,7 +381,7 @@ def _write_job_summary(
         summary_markdown = Reporter().generate_markdown(
             report,
             workflow_url=env.get("WORKFLOW_URL"),
-            include_raw_output=env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true",
+            include_raw_output=env.get(_INCLUDE_RAW_ENV, "").lower() == "true",
             max_bytes=remaining,
         )
     else:

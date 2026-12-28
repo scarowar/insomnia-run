@@ -465,6 +465,7 @@ def _construct_validated(cls: type[_T], values: Mapping[str, Any]) -> _T:
 
 @dataclass(kw_only=True)
 class DataModel:
+    __slots__ = ()
     model_fields: ClassVar[_ModelFieldsDescriptor] = _ModelFieldsDescriptor()
     _validators: ClassVar[Mapping[str, _FieldValidator]] = {}
 
