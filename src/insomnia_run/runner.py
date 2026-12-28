@@ -308,6 +308,13 @@ class InsoRunner:
         dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, _O_NOFOLLOW_ATTR, 0)
         descriptor = os.open(anchor, dir_flags)
         try:
+            if not root_parts and not self._check_cache_dir_permissions(
+                descriptor, temporary_anchor=True, runner_anchor=True
+            ):
+                bad_fd = descriptor
+                descriptor = -1
+                os.close(bad_fd)
+                return None
             for idx, part in enumerate(root_parts):
                 child = self._open_child_dir(descriptor, part, dir_flags, create=False)
                 os.close(descriptor)

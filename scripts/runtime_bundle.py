@@ -142,7 +142,12 @@ def regular_file(path: Path, *, dir_fd: int | None = None) -> Iterator[BinaryIO]
         os.O_RDONLY | getattr(os, _O_NOFOLLOW_ATTR, 0) | getattr(os, "O_NONBLOCK", 0),
         dir_fd=dir_fd,
     )
-    with os.fdopen(descriptor, "rb") as stream:
+    try:
+        stream = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("Installer input must be a regular file")
         yield stream

@@ -1448,6 +1448,70 @@ def test_corrupt_legacy_archive_falls_back_to_download_online(tmp_path, monkeypa
     assert called == [True]
 
 
+def test_regular_file_closes_fd_on_directory_input(tmp_path):
+    import os
+
+    fd_dir = Path("/proc/self/fd")
+    if not fd_dir.is_dir():
+        pytest.skip("/proc/self/fd is required for fd leak check")
+    target = tmp_path / "subdir"
+    target.mkdir()
+    before = len(os.listdir(fd_dir))
+    with pytest.raises(IsADirectoryError), runtime_bundle.regular_file(target):
+        pass
+    assert len(os.listdir(fd_dir)) == before
+
+
+def test_reuse_marker_rejects_unnormalized_dotdot_install_dir(tmp_path, monkeypatch):
+    runner = tmp_path / "runner"
+    bin_dir = runner / "pkg" / "bin"
+    bin_dir.mkdir(parents=True)
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    with pytest.raises(ValueError, match="normalized"):
+        verify_inso_release._record_reuse_marker(bin_dir / "..", "13.3.1")
+
+
+def test_valid_legacy_archive_does_not_download_on_bad_install_dir(
+    tmp_path, monkeypatch
+):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    bad_install = runner / "bin"
+    bad_install.symlink_to(outside, target_is_directory=True)
+    binary = b"verified-inso-legacy"
+    raw = _make_tar_stream([("inso", binary, "file")]).getvalue()
+    archive_digest = hashlib.sha256(raw).hexdigest()
+    binary_digest = hashlib.sha256(binary).hexdigest()
+    (cache_dir / "archive").write_bytes(raw)
+    called = []
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    monkeypatch.setattr(
+        verify_inso_release,
+        "_download_and_stage_binary",
+        lambda *a, **kw: called.append(True),
+    )
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=bad_install,
+        download_token_origin="",
+        download_origin=[],
+        offline_install=False,
+    )
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        verify_inso_release._install_cached_release(
+            args,
+            "https://example.invalid/inso.tar.xz",
+            archive_digest,
+            binary_digest=binary_digest,
+        )
+    assert called == []
+
+
 def test_cleanup_scratch_subdir_closes_safely_and_removes_dir(
     tmp_path, monkeypatch, capsys
 ):

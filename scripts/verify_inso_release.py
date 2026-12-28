@@ -197,6 +197,8 @@ def _open_reuse_parent_and_stat(
     root = Path(os.environ[_RUNNER_TEMP_ENV])
     runner_path(install_dir, root)
     runner_path(install_dir.parent, root)
+    if install_dir.name in {"", ".", ".."}:
+        raise ValueError("Inso install directory must be a normalized path")
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, _O_NOFOLLOW_ATTR, 0)
     with open_directory(install_dir.parent, create=False) as parent:
         bin_fd = os.open(install_dir.name, dir_flags, dir_fd=parent)
@@ -493,6 +495,7 @@ def _try_install_legacy_archive(
             source = stack.enter_context(
                 regular_file(Path(_INSO_BINARY_NAME), dir_fd=scratch_fd)
             )
+            committing = True
             cache_commit = stack.enter_context(
                 staged_verified_binary_file(
                     source,
@@ -507,7 +510,6 @@ def _try_install_legacy_archive(
                 install_commit = stack.enter_context(
                     staged_verified_binary_file(source, binary_digest, args.install_dir)
                 )
-            committing = True
             require_directory_identity(args.cache_directory, parent)
             cache_commit()
             if install_commit is not None:
