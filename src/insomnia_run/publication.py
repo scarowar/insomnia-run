@@ -855,17 +855,32 @@ def _graphql_comment_to_rest(node: object) -> dict[str, Any]:
     return {"id": item.get(_FIELD_DATABASE_ID), "body": item.get("body"), "user": user}
 
 
-def _needs_rest_comment_fallback(nodes: list[object], author_login: str) -> bool:
+def _author_matches_fallback_candidate(
+    author: dict[str, Any], author_id: int, target_login: str
+) -> bool:
+    raw_author_id = author.get(_FIELD_DATABASE_ID)
+    if _positive_int(raw_author_id):
+        return raw_author_id == author_id
+    return (
+        author.get("__typename") == "Bot"
+        and _graphql_login(author).lower().removesuffix(_BOT_SUFFIX) == target_login
+    )
+
+
+def _needs_rest_comment_fallback(
+    nodes: list[object], author_id: int, author_login: str
+) -> bool:
     target_login = author_login.lower().removesuffix(_BOT_SUFFIX)
     for node in nodes:
         if not isinstance(node, dict):
             continue
         author = node.get(_FIELD_AUTHOR)
-        if (
-            isinstance(author, dict)
-            and author.get("__typename") == "Bot"
-            and not _positive_int(author.get(_FIELD_DATABASE_ID))
-            and _graphql_login(author).lower().removesuffix(_BOT_SUFFIX) == target_login
+        if not isinstance(author, dict):
+            continue
+        if not _author_matches_fallback_candidate(author, author_id, target_login):
+            continue
+        if not _positive_int(author.get(_FIELD_DATABASE_ID)) or not _positive_int(
+            node.get(_FIELD_DATABASE_ID)
         ):
             return True
     return False
@@ -885,7 +900,7 @@ def _resolve_pr_entries(
     nodes = comments.get("nodes")
     if not isinstance(nodes, list) or len(nodes) > 100:
         raise ValueError("Invalid comment page.")
-    if _needs_rest_comment_fallback(nodes, author[1]):
+    if _needs_rest_comment_fallback(nodes, author[0], author[1]):
         return _comment_pages(request, comments_url)
     return [_graphql_comment_to_rest(node) for node in nodes]
 

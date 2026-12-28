@@ -1617,6 +1617,61 @@ def test_graphql_zero_bot_comment_id_falls_back_to_rest(context, scope):
     assert any(call[0] == "GET" and "/comments?" in call[1] for call in fallback.calls)
 
 
+@pytest.mark.parametrize("comment_id", [None, 0])
+def test_graphql_missing_comment_id_with_valid_author_falls_back_to_rest(
+    context, scope, comment_id
+):
+    fallback = FakeTransport(context, [[old_comment(scope)]])
+
+    def transport(method, url, headers, body):
+        if url.endswith("/graphql"):
+            return ApiResponse(
+                200,
+                {
+                    "data": {
+                        "viewer": fallback.author,
+                        "repository": {
+                            "databaseId": 12,
+                            "nameWithOwner": "owner/project",
+                            "pullRequest": {
+                                "number": 8,
+                                "author": {"__typename": "User", "login": "maintainer"},
+                                "headRepository": {
+                                    "databaseId": 12,
+                                    "nameWithOwner": "owner/project",
+                                },
+                                "baseRepository": {
+                                    "databaseId": 12,
+                                    "nameWithOwner": "owner/project",
+                                },
+                                "comments": {
+                                    "pageInfo": {"hasPreviousPage": False},
+                                    "nodes": [
+                                        {
+                                            "databaseId": comment_id,
+                                            "body": old_comment(scope)["body"],
+                                            "author": {
+                                                "__typename": "Bot",
+                                                "login": fallback.author["login"],
+                                                "databaseId": fallback.author[
+                                                    "databaseId"
+                                                ],
+                                            },
+                                        }
+                                    ],
+                                },
+                            },
+                        },
+                    }
+                },
+            )
+        return fallback(method, url, headers, body)
+
+    result = publish(context, scope, transport)
+    assert result.status == "updated"
+    assert any(call[0] == "GET" and "/comments?" in call[1] for call in fallback.calls)
+
+
 @pytest.fixture
 def action_env(context, tmp_path, monkeypatch):
     event = tmp_path / "event.json"
