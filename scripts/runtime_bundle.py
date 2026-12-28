@@ -115,8 +115,9 @@ def open_directory(path: Path, *, create: bool = False) -> Iterator[int]:
         system_walk = root == Path(path.absolute().anchor)
         for index, part in enumerate(relative.parts):
             child = _open_child_directory(descriptor, part, flags, create=create)
-            os.close(descriptor)
+            old_fd = descriptor
             descriptor = child
+            os.close(old_fd)
             check_directory_permissions(
                 descriptor,
                 temporary_anchor=system_walk and index < len(relative.parts) - 1,

@@ -426,9 +426,41 @@ def test_capability_cache_distinguishes_launcher_aliases(tmp_path, monkeypatch):
     assert fp_a is not None
     assert fp_b is not None
     assert fp_a[0] != fp_b[0]
-    assert fp_a[1:] == fp_b[1:]
+    assert fp_a[1] != fp_b[1]
+    assert fp_a[2:] == fp_b[2:]
     assert runner._supports_native_report() is True
     assert len(calls) == 2
+
+    holder = tmp_path / "holder"
+    holder.mkdir()
+    env_a = tmp_path / "env_a"
+    env_b = tmp_path / "env_b"
+    (env_a / "sub").mkdir(parents=True)
+    (env_b / "sub").mkdir(parents=True)
+    (env_a / "inso").symlink_to(launcher)
+    (env_b / "inso").symlink_to(launcher)
+    (holder / "link_a").symlink_to(env_a / "sub", target_is_directory=True)
+    (holder / "link_b").symlink_to(env_b / "sub", target_is_directory=True)
+    monkeypatch.setenv("PATH", str(holder / "link_a" / ".."))
+    dotdot_a = runner._inso_fingerprint()
+    monkeypatch.setenv("PATH", str(holder / "link_b" / ".."))
+    dotdot_b = runner._inso_fingerprint()
+    assert dotdot_a is not None
+    assert dotdot_b is not None
+    assert dotdot_a[0] == dotdot_b[0]
+    assert dotdot_a[1] != dotdot_b[1]
+
+    dyn = tmp_path / "dyn"
+    dyn.symlink_to(env_a, target_is_directory=True)
+    monkeypatch.setenv("PATH", str(dyn))
+    dyn_a = runner._inso_fingerprint()
+    dyn.unlink()
+    dyn.symlink_to(env_b, target_is_directory=True)
+    dyn_b = runner._inso_fingerprint()
+    assert dyn_a is not None
+    assert dyn_b is not None
+    assert dyn_a[0] == dyn_b[0]
+    assert dyn_a[1] != dyn_b[1]
 
 
 def test_capability_cache_ignores_symlink_loop_runtime_error_and_writable_file(
@@ -475,3 +507,40 @@ def test_capability_cache_ignores_symlink_loop_runtime_error_and_writable_file(
     assert runner._open_capability_cache_dir(create=False) is None
     assert runner._supports_native_report() is True
     assert len(calls) == 1
+
+
+def test_walk_capability_parts_avoids_double_close_and_child_leak_on_close_error(
+    tmp_path, monkeypatch
+):
+    import os
+
+    root = tmp_path / "runner_temp"
+    cache_dir = root / "cache"
+    cache_dir.mkdir(parents=True)
+    runner = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=cache_dir,
+        capability_cache_root=root,
+    )
+    real_open = os.open
+    real_close = os.close
+    opened_fds: list[int] = []
+    close_counts: dict[int, int] = {}
+
+    def tracked_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened_fds.append(fd)
+        return fd
+
+    def fail_first_close(fd):
+        close_counts[fd] = close_counts.get(fd, 0) + 1
+        real_close(fd)
+        if len(close_counts) == 1:
+            raise OSError(5, "Simulated EIO on close")
+
+    monkeypatch.setattr(os, "open", tracked_open)
+    monkeypatch.setattr(os, "close", fail_first_close)
+    with pytest.raises(OSError, match="Simulated EIO"):
+        runner._open_capability_cache_dir(create=False)
+    assert all(count == 1 for count in close_counts.values())
+    assert set(opened_fds) == set(close_counts)

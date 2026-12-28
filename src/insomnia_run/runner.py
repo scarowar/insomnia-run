@@ -305,16 +305,18 @@ class InsoRunner:
         try:
             for idx, part in enumerate(parts):
                 child = self._open_child_dir(descriptor, part, dir_flags, create=create)
-                os.close(descriptor)
+                old_fd = descriptor
                 descriptor = child
+                os.close(old_fd)
                 runner_anchor = runner_anchor_last and idx == len(parts) - 1
                 if not self._check_cache_dir_permissions(
                     descriptor,
                     temporary_anchor=temporary_anchor,
                     runner_anchor=runner_anchor,
                 ):
-                    os.close(descriptor)
+                    bad_fd = descriptor
                     descriptor = -1
+                    os.close(bad_fd)
                     return None
             result = descriptor
             descriptor = -1
@@ -380,12 +382,14 @@ class InsoRunner:
             return None
         try:
             invoked = os.path.abspath(binary)
+            invoked_dir = os.path.realpath(os.path.dirname(binary) or ".")
             resolved = os.path.realpath(binary)
             st = os.stat(resolved)
         except OSError:
             return None
         return [
             invoked,
+            invoked_dir,
             resolved,
             st.st_dev,
             st.st_ino,
