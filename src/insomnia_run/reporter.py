@@ -5,7 +5,14 @@ from decimal import Decimal
 from html import escape
 from urllib.parse import urlsplit
 
-from .models import InsoResult, InsoRunReport, InsoStatus, RequestExecution, RunType
+from .models import (
+    InsoResult,
+    InsoRunReport,
+    InsoStatus,
+    RequestExecution,
+    RunError,
+    RunType,
+)
 
 
 _UTF8 = "utf-8"
@@ -766,6 +773,33 @@ def _junit_result_xml(parts: list[str], classname: str, result: InsoResult) -> N
         parts.append(f"{_TESTCASE_PREFIX}{attrs} />\n")
 
 
+def _junit_context(classname: str, execution: RequestExecution | None) -> str:
+    if execution is None:
+        return classname
+    context = f"{classname} / {execution.name} / Execution {execution.id}"
+    if execution.iteration is not None:
+        context += f" / Iteration {execution.iteration + 1}"
+    return _xml_text(context)
+
+
+def _junit_error_xml(escaped_classname: str, run_error: RunError) -> str:
+    message = _xml_text(run_error.message)
+    error_attrs = (
+        f'type="{_xml_escape_attr(run_error.kind)}" '
+        f'message="{_xml_escape_attr(_junit_summary(message))}"'
+    )
+    error_xml = (
+        f"    <error {error_attrs}>{_xml_escape_text(message)}</error>\n"
+        if message
+        else f"    <error {error_attrs} />\n"
+    )
+    return (
+        f'{_TESTCASE_PREFIX}classname="{escaped_classname}" name="Inso run error">\n'
+        + error_xml
+        + "  </testcase>\n"
+    )
+
+
 class Reporter:
     @staticmethod
     def _run_label(report: InsoRunReport) -> str:
@@ -874,31 +908,10 @@ class Reporter:
                 if result.execution_id is not None
                 else None
             )
-            if execution is not None:
-                context = f"{classname} / {execution.name} / Execution {execution.id}"
-                if execution.iteration is not None:
-                    context += f" / Iteration {execution.iteration + 1}"
-                context = _xml_text(context)
-            else:
-                context = classname
-            _junit_result_xml(parts, context, result)
+            _junit_result_xml(parts, _junit_context(classname, execution), result)
 
         if run_error:
-            message = _xml_text(run_error.message)
-            error_attrs = (
-                f'type="{_xml_escape_attr(run_error.kind)}" '
-                f'message="{_xml_escape_attr(_junit_summary(message))}"'
-            )
-            error_xml = (
-                f"    <error {error_attrs}>{_xml_escape_text(message)}</error>\n"
-                if message
-                else f"    <error {error_attrs} />\n"
-            )
-            parts.append(
-                f'{_TESTCASE_PREFIX}classname="{escaped_classname}" name="Inso run error">\n'
-                + error_xml
-                + "  </testcase>\n"
-            )
+            parts.append(_junit_error_xml(escaped_classname, run_error))
 
         if not parts:
             return (
