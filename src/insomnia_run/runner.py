@@ -397,6 +397,9 @@ class InsoRunner:
         self._last_fresh_report = None
         return owned
 
+    def _owns_native_report(self) -> bool:
+        return self._native_report is _DEFAULT_NATIVE_REPORT
+
     def _completed_report(
         self,
         result: subprocess.CompletedProcess[str],
@@ -406,7 +409,7 @@ class InsoRunner:
     ) -> InsoRunReport:
         owns_report = True
         if native_path is not None and native_path.exists():
-            owns_report = self._native_report is InsoRunner._native_report
+            owns_report = self._owns_native_report()
             report = self._native_report(native_path, options)
         else:
             report = (
@@ -482,7 +485,7 @@ class InsoRunner:
         stdout, stderr = self._text(error.output), self._text(error.stderr)
         owns_report = True
         if native_path is not None and native_path.exists():
-            owns_report = self._native_report is InsoRunner._native_report
+            owns_report = self._owns_native_report()
             report = self._native_report(native_path, options)
             if (
                 report.run_error
@@ -572,3 +575,6 @@ class InsoRunner:
             cmd.extend(["--", options.identifier])
 
         return self._execute(cmd, options, RunType.TEST)
+
+
+_DEFAULT_NATIVE_REPORT = InsoRunner._native_report

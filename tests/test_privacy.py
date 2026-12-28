@@ -449,3 +449,52 @@ def test_stubbed_completed_report_is_not_mutated_in_place(monkeypatch):
         emit_markdown=False,
     )
     assert caller_report.results[0].message == "Authorization: Bearer supersecretvalue"
+
+
+def test_native_report_ownership_distinguishes_default_and_patched_methods(
+    tmp_path, monkeypatch
+):
+    import subprocess
+    from insomnia_run import runner
+    from insomnia_run.models import RunType
+
+    native_path = tmp_path / "report.json"
+    native_path.write_text("{}", encoding="utf-8")
+    options = InsoCollectionOptions(working_dir=str(tmp_path), identifier="wrk_1")
+    cp = subprocess.CompletedProcess(args=["inso"], returncode=0, stdout="", stderr="")
+    default_report = InsoRunReport(plan_end=1)
+    monkeypatch.setattr(runner, "parse_native_report", lambda *_, **__: default_report)
+
+    instance = runner.InsoRunner()
+    completed = instance._completed_report(cp, options, RunType.COLLECTION, native_path)
+    assert completed is default_report
+    assert instance.consume_fresh_report(completed) is True
+
+    timeout_err = subprocess.TimeoutExpired(
+        cmd=["inso"], timeout=1, output="", stderr=""
+    )
+    timed_out = instance._timeout_report(timeout_err, options, native_path)
+    assert timed_out is default_report
+    assert instance.consume_fresh_report(timed_out) is True
+
+    caller_report = InsoRunReport(plan_end=1)
+    instance._native_report = lambda *_, **__: caller_report
+    patched_inst = instance._completed_report(
+        cp, options, RunType.COLLECTION, native_path
+    )
+    assert instance.consume_fresh_report(patched_inst) is False
+    patched_inst_to = instance._timeout_report(timeout_err, options, native_path)
+    assert instance.consume_fresh_report(patched_inst_to) is False
+
+    del instance._native_report
+    monkeypatch.setattr(
+        runner.InsoRunner,
+        "_native_report",
+        staticmethod(lambda *_, **__: caller_report),
+    )
+    patched_cls = instance._completed_report(
+        cp, options, RunType.COLLECTION, native_path
+    )
+    assert instance.consume_fresh_report(patched_cls) is False
+    patched_cls_to = instance._timeout_report(timeout_err, options, native_path)
+    assert instance.consume_fresh_report(patched_cls_to) is False
