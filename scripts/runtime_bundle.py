@@ -368,14 +368,20 @@ def staged_verified_binary_file(
     *,
     binary_name: str = "inso",
     max_bytes: int = MAX_ARCHIVE_BYTES,
+    parent_fd: int | None = None,
 ) -> Iterator[Callable[[], Path]]:
     """Stream a binary, verify its SHA-256, and yield an atomic commit callable."""
     _validate_binary_name(binary_name)
     expected = require_digest(expected_digest)
-    if destination.is_symlink():
+    if parent_fd is None and destination.is_symlink():
         raise ValueError("Inso destination must not be a symlink")
     staged = f".{binary_name}-{secrets.token_hex(12)}"
-    with open_directory(destination, create=True) as parent:
+    parent_cm = (
+        open_directory(destination, create=True)
+        if parent_fd is None
+        else nullcontext(parent_fd)
+    )
+    with parent_cm as parent:
         _check_existing_binary(parent, binary_name)
         fd = os.open(
             staged,

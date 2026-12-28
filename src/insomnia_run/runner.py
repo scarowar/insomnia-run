@@ -303,7 +303,14 @@ class InsoRunner:
             st = os.stat(resolved)
         except OSError:
             return None
-        return [resolved, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+        return [
+            resolved,
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+        ]
 
     def _read_capability_cache(self, fingerprint: list[str | int]) -> bool | None:
         try:
@@ -409,7 +416,11 @@ class InsoRunner:
                 "'inso run collection --help' succeeds, then retry."
             )
         supported = bool(re.search(r"^\s+(?:-\w,\s+)?--output\b", result.stdout, re.M))
-        if fingerprint is not None and self._inso_fingerprint() == fingerprint:
+        if fingerprint is not None:
+            if self._inso_fingerprint() != fingerprint:
+                raise InsoConfigurationError(
+                    "Inso changed during capability discovery. Retry the run."
+                )
             self._write_capability_cache(fingerprint, supported)
         return supported
 

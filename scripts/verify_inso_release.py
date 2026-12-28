@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sys
 import tarfile
 from typing import BinaryIO, Callable, Iterator
 import zipfile
@@ -286,13 +287,26 @@ def _cleanup_scratch_subdir(parent: int, name: str, scratch_fd: int) -> None:
                     os.unlink(entry.name, dir_fd=scratch_fd)
                 except FileNotFoundError:
                     pass
-    except OSError:
-        pass
+                except OSError as error:
+                    print(
+                        f"Warning: failed to remove scratch entry '{entry.name}': {error}",
+                        file=sys.stderr,
+                    )
+    except OSError as error:
+        print(
+            f"Warning: failed to scan scratch directory '{name}': {error}",
+            file=sys.stderr,
+        )
     os.close(scratch_fd)
     try:
         os.rmdir(name, dir_fd=parent)
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError as error:
+        print(
+            f"Warning: failed to remove scratch directory '{name}': {error}",
+            file=sys.stderr,
+        )
 
 
 @contextmanager
@@ -305,8 +319,13 @@ def _scratch_subdir(parent: int, prefix: str) -> Iterator[tuple[str, int]]:
     except BaseException:
         try:
             os.rmdir(name, dir_fd=parent)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as error:
+            print(
+                f"Warning: failed to remove scratch directory '{name}': {error}",
+                file=sys.stderr,
+            )
         raise
     try:
         yield name, scratch_fd
@@ -327,23 +346,31 @@ def _download_and_stage_binary(
             _scratch_subdir(parent, ".insomnia-extract-")
         )
         extract_dir = args.cache_directory / scratch_name
-        commit: Callable[[], Path] | None = None
+        cache_commit: Callable[[], Path] | None = None
+        install_commit: Callable[[], Path] | None = None
         extracted: Path | None = None
 
         def _extract_and_verify(stream: BinaryIO) -> None:
-            nonlocal commit, extracted
+            nonlocal cache_commit, extracted, install_commit
             extracted = extract_single_binary_from_stream(
                 stream, extract_dir, destination_dir_fd=scratch_fd
             )
-            target = Path(_INSO_BINARY_NAME)
-            if args.install_dir is None:
-                if sha256_file(target, dir_fd=scratch_fd) != binary_digest:
-                    raise ValueError(BINARY_SHA_ERROR)
-                return
-            source = stack.enter_context(regular_file(target, dir_fd=scratch_fd))
-            commit = stack.enter_context(
-                staged_verified_binary_file(source, binary_digest, args.install_dir)
+            source = stack.enter_context(
+                regular_file(Path(_INSO_BINARY_NAME), dir_fd=scratch_fd)
             )
+            cache_commit = stack.enter_context(
+                staged_verified_binary_file(
+                    source,
+                    binary_digest,
+                    args.cache_directory,
+                    parent_fd=parent,
+                )
+            )
+            if args.install_dir is not None:
+                source.seek(0)
+                install_commit = stack.enter_context(
+                    staged_verified_binary_file(source, binary_digest, args.install_dir)
+                )
 
         try:
             download_archive(
@@ -358,16 +385,11 @@ def _download_and_stage_binary(
                 on_verified_stream=_extract_and_verify,
             )
             require_directory_identity(args.cache_directory, parent)
-            if extracted is None:
+            if extracted is None or cache_commit is None:
                 raise ValueError(BINARY_SHA_ERROR)
-            os.replace(
-                _INSO_BINARY_NAME,
-                _INSO_BINARY_NAME,
-                src_dir_fd=scratch_fd,
-                dst_dir_fd=parent,
-            )
-            if commit is not None:
-                commit()
+            cache_commit()
+            if install_commit is not None:
+                install_commit()
             try:
                 os.unlink(_ARCHIVE_CACHE_NAME, dir_fd=parent)
             except (FileNotFoundError, IsADirectoryError, PermissionError):

@@ -5,7 +5,7 @@ from subprocess import CompletedProcess
 import pytest
 
 from insomnia_run.models import InsoCollectionOptions
-from insomnia_run.runner import InsoRunner
+from insomnia_run.runner import InsoConfigurationError, InsoRunner
 
 
 @pytest.mark.parametrize("version", ["12.2.0", "12.6.0", "13.1.0", "13.3.1"])
@@ -221,3 +221,82 @@ def test_capability_cache_resists_directory_swap_to_outside_root(tmp_path, monke
         is False
     )
     assert os.path.islink(cache_dir)
+
+
+def test_capability_cache_invalidates_on_same_size_update_with_restored_mtime(
+    tmp_path, monkeypatch
+):
+    import os
+    import time
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    inso = fake_bin / "inso"
+    inso.write_text("#!/bin/sh\necho old-bin\n")
+    inso.chmod(0o755)
+    orig_stat = inso.stat()
+    root = tmp_path / "runner_temp"
+    cache_dir = root / "cache"
+    root.mkdir()
+    monkeypatch.setenv("PATH", str(fake_bin))
+
+    outputs = iter(["no native flag\n", "  --output <file>\n"])
+    calls = []
+
+    def execute(cmd, timeout):
+        calls.append(cmd)
+        return CompletedProcess(cmd, 0, next(outputs), "")
+
+    monkeypatch.setattr(InsoRunner, "_run_command", staticmethod(execute))
+    runner = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=cache_dir,
+        capability_cache_root=root,
+    )
+    assert runner._supports_native_report() is False
+    assert len(calls) == 1
+
+    # Sleep briefly so ctime_ns advances while size and mtime_ns stay identical.
+    time.sleep(0.01)
+    inso.write_text("#!/bin/sh\necho new-bin\n")
+    inso.chmod(0o755)
+    os.utime(inso, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    new_stat = inso.stat()
+    assert new_stat.st_size == orig_stat.st_size
+    assert new_stat.st_mtime_ns == orig_stat.st_mtime_ns
+    assert new_stat.st_ctime_ns != orig_stat.st_ctime_ns
+
+    assert runner._supports_native_report() is True
+    assert len(calls) == 2
+    assert runner._supports_native_report() is True
+    assert len(calls) == 2
+
+
+def test_capability_probe_raises_when_binary_changes_mid_probe(tmp_path, monkeypatch):
+    import time
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    inso = fake_bin / "inso"
+    inso.write_text("#!/bin/sh\necho old-bin\n")
+    inso.chmod(0o755)
+    root = tmp_path / "runner_temp"
+    cache_dir = root / "cache"
+    root.mkdir()
+    monkeypatch.setenv("PATH", str(fake_bin))
+
+    def execute(cmd, timeout):
+        time.sleep(0.01)
+        inso.write_text("#!/bin/sh\necho replaced-binary\n")
+        inso.chmod(0o755)
+        return CompletedProcess(cmd, 0, "  --output <file>\n", "")
+
+    monkeypatch.setattr(InsoRunner, "_run_command", staticmethod(execute))
+    runner = InsoRunner(
+        verified_version="13.4.0",
+        capability_cache_dir=cache_dir,
+        capability_cache_root=root,
+    )
+    with pytest.raises(InsoConfigurationError, match="changed during capability"):
+        runner._supports_native_report()
+    assert not (cache_dir / ".capability-cache.json").exists()
