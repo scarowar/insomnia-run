@@ -1538,6 +1538,85 @@ def test_graphql_ignores_comment_with_deleted_author(context, scope):
     assert "Accept-Encoding" not in transport.calls[0][2]
 
 
+def test_https_adapter_accepts_close_delimited_and_rejects_short_length(monkeypatch):
+    close_resp = FakeClientResponse(payload=b'{"eof":true}', will_close=True)
+    close_resp.closed = False
+    close_resp.isclosed = lambda: False
+    close_resp.length = None
+    close_resp.chunked = False
+    conn = FakeConnection([close_resp])
+    pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(pool, "_open_connection", lambda target, proxy, *_: conn)
+    with pool:
+        result = pool("GET", "https://api.github.com/eof", {}, None)
+    assert result.data == {"eof": True}
+    assert conn.closed
+
+    short_resp = FakeClientResponse(payload=b'{"a":1}', will_close=True)
+    short_resp.closed = False
+    short_resp.isclosed = lambda: False
+    short_resp.length = 43
+    short_resp.chunked = False
+    short_conn = FakeConnection([short_resp])
+    short_pool = publication._PooledHttpsTransport()
+    monkeypatch.setattr(
+        short_pool, "_open_connection", lambda target, proxy, *_: short_conn
+    )
+    with short_pool, pytest.raises(ValueError, match="Incomplete"):
+        short_pool("GET", "https://api.github.com/short", {}, None)
+    assert short_conn.closed
+
+
+def test_graphql_zero_bot_comment_id_falls_back_to_rest(context, scope):
+    fallback = FakeTransport(context, [[old_comment(scope)]])
+
+    def transport(method, url, headers, body):
+        if url.endswith("/graphql"):
+            return ApiResponse(
+                200,
+                {
+                    "data": {
+                        "viewer": fallback.author,
+                        "repository": {
+                            "databaseId": 12,
+                            "nameWithOwner": "owner/project",
+                            "pullRequest": {
+                                "number": 8,
+                                "author": {"__typename": "User", "login": "maintainer"},
+                                "headRepository": {
+                                    "databaseId": 12,
+                                    "nameWithOwner": "owner/project",
+                                },
+                                "baseRepository": {
+                                    "databaseId": 12,
+                                    "nameWithOwner": "owner/project",
+                                },
+                                "comments": {
+                                    "pageInfo": {"hasPreviousPage": False},
+                                    "nodes": [
+                                        {
+                                            "databaseId": 123,
+                                            "body": old_comment(scope)["body"],
+                                            "author": {
+                                                "__typename": "Bot",
+                                                "login": "publisher",
+                                                "databaseId": 0,
+                                            },
+                                        }
+                                    ],
+                                },
+                            },
+                        },
+                    }
+                },
+            )
+        return fallback(method, url, headers, body)
+
+    result = publish(context, scope, transport)
+    assert result.status == "updated"
+    assert any(call[0] == "GET" and "/comments?" in call[1] for call in fallback.calls)
+
+
 @pytest.fixture
 def action_env(context, tmp_path, monkeypatch):
     event = tmp_path / "event.json"

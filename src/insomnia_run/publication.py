@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeGuard
 from urllib.parse import unquote, urlsplit
 
 from .privacy import (
@@ -30,9 +30,11 @@ _BOT_SUFFIX = "[bot]"
 _FIELD_DATABASE_ID = "databaseId"
 _FIELD_NUMBER = "number"
 _FIELD_LOGIN = "login"
+_FIELD_AUTHOR = "author"
+_FIELD_FULL_NAME = "full_name"
 _FIELD_PULL_REQUEST = "pull_request"
 _FIELD_REPOSITORY = "repository"
-_STATUS_SKIPPED: Literal["skipped"] = "skipped"
+_STATUS_SKIPPED: Final = "skipped"
 _PATH_REPOS = "/repos/"
 _PATH_ISSUES = "/issues/"
 _PATH_COMMENTS = "/comments"
@@ -502,9 +504,14 @@ class _PooledHttpsTransport:
             data = response.read(_MAX_RESPONSE_BYTES + 1)
             if len(data) > _MAX_RESPONSE_BYTES:
                 raise ValueError(_SIZE_LIMIT_ERROR)
-            if not response.isclosed():
+            close_delimited = (
+                response.will_close
+                and getattr(response, "length", None) is None
+                and not getattr(response, "chunked", False)
+            )
+            if not response.isclosed() and not close_delimited:
                 raise ValueError("Incomplete GitHub API response.")
-            reusable = not response.will_close
+            reusable = bool(response.isclosed() and not response.will_close)
             if method == "HEAD":
                 return ApiResponse(response.status, None), reusable
             content_encoding = response.getheader("Content-Encoding") or ""
@@ -644,7 +651,7 @@ def _trusted_pr(pull: object, repository: str, repository_id: object) -> bool:
             not isinstance(repo, dict)
             or not _positive_int(repo.get("id"))
             or repo["id"] != repository_id
-            or str(repo.get("full_name", "")).lower() != repository.lower()
+            or str(repo.get(_FIELD_FULL_NAME, "")).lower() != repository.lower()
         ):
             return False
     return True
@@ -747,6 +754,24 @@ def publish_pr_comment(
         return CommentPublication("warning", warning=COMMENT_WARNING)
 
 
+def _make_requester(
+    transport: Transport, headers: dict[str, str], graphql: str
+) -> Callable[[str, str, object], object]:
+    def request(method: str, url: str, payload: object = None) -> object:
+        data = (
+            json.dumps(payload, ensure_ascii=True).encode(_UTF8)
+            if payload is not None
+            else None
+        )
+        response = transport(method, url, headers, data)
+        expected = 201 if method == "POST" and url != graphql else 200
+        if response.status != expected:
+            raise ValueError("GitHub API request failed.")
+        return response.data
+
+    return request
+
+
 def _publish(
     context: CommentContext,
     scope: CommentScope,
@@ -780,23 +805,12 @@ def _publish(
     }
     if accept_gzip:
         headers["Accept-Encoding"] = "gzip"
-
-    def request(method: str, url: str, payload: object = None) -> object:
-        data = (
-            json.dumps(payload, ensure_ascii=True).encode(_UTF8)
-            if payload is not None
-            else None
-        )
-        response = transport(method, url, headers, data)
-        if response.status != (201 if method == "POST" and url != graphql else 200):
-            raise ValueError("GitHub API request failed.")
-        return response.data
-
     graphql = (
         api.removesuffix(_GHES_API_PATH) + "/api/graphql"
         if api.endswith(_GHES_API_PATH)
         else api + "/graphql"
     )
+    request = _make_requester(transport, headers, graphql)
     if issue_number is None:
         return _publish_pr_event(
             context, scope, generation, redacted_body, request, api, graphql
@@ -834,7 +848,7 @@ def _matches_graphql_repo(repo: object, repository_id: object, full_name: str) -
 
 def _graphql_comment_to_rest(node: object) -> dict[str, Any]:
     item = _object(node)
-    author = item.get("author")
+    author = item.get(_FIELD_AUTHOR)
     user: dict[str, Any] | None = None
     if isinstance(author, dict) and _positive_int(author.get(_FIELD_DATABASE_ID)):
         user = {"id": author[_FIELD_DATABASE_ID], _FIELD_LOGIN: _graphql_login(author)}
@@ -846,11 +860,11 @@ def _needs_rest_comment_fallback(nodes: list[object], author_login: str) -> bool
     for node in nodes:
         if not isinstance(node, dict):
             continue
-        author = node.get("author")
+        author = node.get(_FIELD_AUTHOR)
         if (
             isinstance(author, dict)
             and author.get("__typename") == "Bot"
-            and author.get(_FIELD_DATABASE_ID) is None
+            and not _positive_int(author.get(_FIELD_DATABASE_ID))
             and _graphql_login(author).lower().removesuffix(_BOT_SUFFIX) == target_login
         ):
             return True
@@ -920,7 +934,6 @@ def _publish_pr_event(
         or context.event[_FIELD_NUMBER] != number
     ):
         raise ValueError(_INVALID_PR_NUMBER)
-    marker, body = _prepare_comment_body(scope, generation, redacted_body)
     owner, repo_name = context.repository.split("/", 1)
     gql_response = _object(
         request(
@@ -935,16 +948,16 @@ def _publish_pr_event(
     if gql_response.get("errors"):
         raise ValueError("GitHub identity query failed.")
     data = _object(gql_response.get("data"))
-    author = _parse_viewer(data)
     repo = data.get(_FIELD_REPOSITORY)
-    if not _matches_graphql_repo(repo, repository_id, context.repository):
+    if not isinstance(repo, dict) or not _matches_graphql_repo(
+        repo, repository_id, context.repository
+    ):
         return CommentPublication(_STATUS_SKIPPED, notice=COMMENT_SKIP_NOTICE)
-    assert isinstance(repo, dict)
     live_pull = repo.get("pullRequest")
     if not isinstance(live_pull, dict):
         return CommentPublication(_STATUS_SKIPPED, notice=COMMENT_SKIP_NOTICE)
     if (
-        _graphql_login(live_pull.get("author")).lower() in _DEPENDABOT
+        _graphql_login(live_pull.get(_FIELD_AUTHOR)).lower() in _DEPENDABOT
         or not _matches_graphql_repo(
             live_pull.get("headRepository"), repository_id, context.repository
         )
@@ -956,6 +969,8 @@ def _publish_pr_event(
     live_number = live_pull.get(_FIELD_NUMBER)
     if not _positive_int(live_number) or live_number != number:
         raise ValueError("Mismatched pull request number.")
+    author = _parse_viewer(data)
+    marker, body = _prepare_comment_body(scope, generation, redacted_body)
     repo_url = f"{api}{_PATH_REPOS}{context.repository}"
     entries = _resolve_pr_entries(
         _object(live_pull.get("comments")),
@@ -1084,13 +1099,13 @@ def _target(
         raise ValueError(_INVALID_PR_NUMBER)
     repository = _object(request("GET", repo_url, None))
     if str(
-        repository.get("full_name", "")
+        repository.get(_FIELD_FULL_NAME, "")
     ).lower() != context.repository.lower() or not _positive_int(repository.get("id")):
         raise ValueError("Mismatched repository identity.")
     return (
         issue_number,
         repository["id"],
-        f"{api}{_PATH_REPOS}{repository['full_name']}",
+        f"{api}{_PATH_REPOS}{repository[_FIELD_FULL_NAME]}",
     )
 
 
