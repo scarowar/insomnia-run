@@ -268,6 +268,7 @@ def _read_action_report(
                 payload = outcome.json_payload
             else:
                 payload = raw_bytes.decode(_UTF8)
+                del raw_bytes
                 report = InsoRunReport.model_validate_json(payload)
         except (ValueError, OSError):
             code = 2

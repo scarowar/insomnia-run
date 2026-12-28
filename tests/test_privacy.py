@@ -559,8 +559,8 @@ _ALL_HEADER_NAMES = (
 @pytest.mark.parametrize("case", ("lower", "upper"))
 def test_ascii_prefilter_redacts_all_credential_names(name, case):
     rendered_name = name.upper() if case == "upper" else name
-    redacted = Redactor().redact(f"{rendered_name}=supersecret123")
-    assert "supersecret123" not in redacted
+    redacted = Redactor().redact(f"{rendered_name}=privateval")
+    assert "privateval" not in redacted
     assert "[REDACTED]" in redacted
 
 
@@ -568,6 +568,7 @@ def test_ascii_prefilter_redacts_all_credential_names(name, case):
 @pytest.mark.parametrize("case", ("lower", "upper"))
 def test_ascii_prefilter_redacts_all_header_names(header, case):
     rendered_header = header.upper() if case == "upper" else header
-    redacted = Redactor().redact(f"{rendered_header}: supersecret123")
-    assert "supersecret123" not in redacted
+    redacted = Redactor().redact(f"{rendered_header}: alpha123 beta456")
+    assert "alpha123" not in redacted
+    assert "beta456" not in redacted
     assert "[REDACTED]" in redacted

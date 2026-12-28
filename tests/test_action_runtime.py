@@ -1165,10 +1165,23 @@ def test_read_action_report_enforces_regular_file_and_raw_output_guards(tmp_path
     json_file.unlink()
 
     if hasattr(os, "mkfifo"):
+        import threading
+
         os.mkfifo(json_file)
-        loaded, _, _, code = action_runtime._read_action_report({}, tmp_path, 0)
-        assert loaded is None
-        assert code == 2
+        fifo_error: list[BaseException] = []
+
+        def _read_fifo() -> None:
+            try:
+                action_runtime._read_regular_bytes(json_file)
+            except BaseException as exc:
+                fifo_error.append(exc)
+
+        thread = threading.Thread(target=_read_fifo, daemon=True)
+        thread.start()
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+        assert len(fifo_error) == 1
+        assert isinstance(fifo_error[0], ValueError)
         json_file.unlink()
 
     json_file.write_bytes(valid.encode("utf-8"))
