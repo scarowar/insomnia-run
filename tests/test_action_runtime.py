@@ -1095,14 +1095,15 @@ def test_read_action_report_rejects_same_size_tampering_and_oserror(
         if expected_code == 0:
             assert loaded is report
 
-    orig_read_bytes = Path.read_bytes
+    json_file.write_bytes(valid.encode("utf-8"))
+    orig_read_regular_bytes = action_runtime._read_regular_bytes
 
-    def fail_read(self):
-        if self == json_file:
+    def fail_read(path, *args, **kwargs):
+        if path == json_file:
             raise PermissionError("EACCES")
-        return orig_read_bytes(self)
+        return orig_read_regular_bytes(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    monkeypatch.setattr(action_runtime, "_read_regular_bytes", fail_read)
     loaded, _, _, code = action_runtime._read_action_report(
         {}, tmp_path, 0, outcome=outcome
     )

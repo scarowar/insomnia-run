@@ -6,7 +6,7 @@ import re
 import tempfile
 import time
 from threading import Event, Thread
-from typing import IO
+from typing import Final, IO
 from urllib.parse import urlencode
 
 # Inso must be executed as a subprocess.
@@ -24,6 +24,7 @@ from .parser import TapParser
 from .privacy import Redactor
 
 _MAX_CAPTURE_BYTES = 32 * 1024 * 1024
+_PROTOCOL_ERROR: Final = "protocol"
 _MIN_CAPABILITY_PROBE_TIMEOUT = 1
 _MAX_CAPABILITY_PROBE_TIMEOUT = 3600
 _RUNTIME_ENVIRONMENT = frozenset(
@@ -388,7 +389,7 @@ class InsoRunner:
                 plan_end=0,
                 complete=False,
                 run_error=RunError(
-                    kind="protocol", message="Inso wrote an invalid native report."
+                    kind=_PROTOCOL_ERROR, message="Inso wrote an invalid native report."
                 ),
             )
 
@@ -396,9 +397,6 @@ class InsoRunner:
         owned = report is self._last_fresh_report
         self._last_fresh_report = None
         return owned
-
-    def _owns_native_report(self) -> bool:
-        return self._native_report is _DEFAULT_NATIVE_REPORT
 
     def _completed_report(
         self,
@@ -409,8 +407,9 @@ class InsoRunner:
     ) -> InsoRunReport:
         owns_report = True
         if native_path is not None and native_path.exists():
-            owns_report = self._owns_native_report()
-            report = self._native_report(native_path, options)
+            native_reader = self._native_report
+            owns_report = native_reader is _DEFAULT_NATIVE_REPORT
+            report = native_reader(native_path, options)
         else:
             report = (
                 InsoRunReport(plan_end=0)
@@ -437,11 +436,8 @@ class InsoRunner:
     def _execution_error_message(
         self, result: subprocess.CompletedProcess[str], options
     ) -> str:
-        env_vars = getattr(options, "env_var", None)
-        redactor = (
-            self._redactor
-            if not env_vars and type(self._redactor) is Redactor
-            else Redactor(self._redactor.values, env_vars=env_vars)
+        redactor = Redactor(
+            self._redactor.values, env_vars=getattr(options, "env_var", None)
         )
         lines = [
             line.strip()
@@ -472,7 +468,7 @@ class InsoRunner:
             and not report.run_error
         ):
             report.run_error = RunError(
-                kind="protocol",
+                kind=_PROTOCOL_ERROR,
                 message=(
                     "Inso did not write its native report. Check the export path, "
                     "collection identifier, and selected environment."
@@ -485,11 +481,12 @@ class InsoRunner:
         stdout, stderr = self._text(error.output), self._text(error.stderr)
         owns_report = True
         if native_path is not None and native_path.exists():
-            owns_report = self._owns_native_report()
-            report = self._native_report(native_path, options)
+            native_reader = self._native_report
+            owns_report = native_reader is _DEFAULT_NATIVE_REPORT
+            report = native_reader(native_path, options)
             if (
                 report.run_error
-                and report.run_error.kind == "protocol"
+                and report.run_error.kind == _PROTOCOL_ERROR
                 and not options.verbose
             ):
                 report = TapParser().parse(stdout, require_tap=True)
