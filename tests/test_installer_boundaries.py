@@ -1469,6 +1469,10 @@ def test_reuse_marker_rejects_unnormalized_dotdot_install_dir(tmp_path, monkeypa
     monkeypatch.setenv("RUNNER_TEMP", str(runner))
     with pytest.raises(ValueError, match="normalized"):
         verify_inso_release._record_reuse_marker(bin_dir / "..", "13.3.1")
+    with pytest.raises(ValueError, match="normalized"):
+        verify_inso_release._record_reuse_marker(
+            runner / "pkg" / "link" / ".." / "bin", "13.3.1"
+        )
 
 
 def test_valid_legacy_archive_does_not_download_on_bad_install_dir(
@@ -1510,6 +1514,39 @@ def test_valid_legacy_archive_does_not_download_on_bad_install_dir(
             binary_digest=binary_digest,
         )
     assert called == []
+
+
+def test_legacy_archive_wrong_binary_digest_falls_back_online(tmp_path, monkeypatch):
+    import argparse
+
+    runner = tmp_path / "runner"
+    cache_dir = runner / "cache"
+    cache_dir.mkdir(parents=True)
+    binary = b"verified-inso-legacy"
+    raw = _make_tar_stream([("inso", binary, "file")]).getvalue()
+    archive_digest = hashlib.sha256(raw).hexdigest()
+    (cache_dir / "archive").write_bytes(raw)
+    called = []
+    monkeypatch.setenv("RUNNER_TEMP", str(runner))
+    monkeypatch.setattr(
+        verify_inso_release,
+        "_download_and_stage_binary",
+        lambda *a, **kw: called.append(True),
+    )
+    args = argparse.Namespace(
+        cache_directory=cache_dir,
+        install_dir=runner / "bin",
+        download_token_origin="",
+        download_origin=[],
+        offline_install=False,
+    )
+    verify_inso_release._install_cached_release(
+        args,
+        "https://example.invalid/inso.tar.xz",
+        archive_digest,
+        binary_digest="f" * 64,
+    )
+    assert called == [True]
 
 
 def test_cleanup_scratch_subdir_closes_safely_and_removes_dir(

@@ -197,7 +197,7 @@ def _open_reuse_parent_and_stat(
     root = Path(os.environ[_RUNNER_TEMP_ENV])
     runner_path(install_dir, root)
     runner_path(install_dir.parent, root)
-    if install_dir.name in {"", ".", ".."}:
+    if install_dir.name in {"", ".", ".."} or ".." in install_dir.parts:
         raise ValueError("Inso install directory must be a normalized path")
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, _O_NOFOLLOW_ATTR, 0)
     with open_directory(install_dir.parent, create=False) as parent:
@@ -496,14 +496,19 @@ def _try_install_legacy_archive(
                 regular_file(Path(_INSO_BINARY_NAME), dir_fd=scratch_fd)
             )
             committing = True
-            cache_commit = stack.enter_context(
-                staged_verified_binary_file(
-                    source,
-                    binary_digest,
-                    args.cache_directory,
-                    parent_fd=parent,
+            try:
+                cache_commit = stack.enter_context(
+                    staged_verified_binary_file(
+                        source,
+                        binary_digest,
+                        args.cache_directory,
+                        parent_fd=parent,
+                    )
                 )
-            )
+            except ValueError as error:
+                if not args.offline_install and str(error) == BINARY_SHA_ERROR:
+                    return False
+                raise
             install_commit: Callable[[], Path] | None = None
             if args.install_dir is not None:
                 source.seek(0)
