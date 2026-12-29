@@ -1278,25 +1278,21 @@ def test_download_and_stage_binary_parent_swap_preserves_outside_scratch(
     binary_digest = hashlib.sha256(binary).hexdigest()
     source = tmp_path / "source.tar.xz"
     source.write_bytes(raw)
-    original_extract = verify_inso_release.extract_single_binary_from_stream
-    outside_sentinel: Path | None = None
+    original_stage = verify_inso_release.staged_single_binary_from_stream
+    outside_sentinel = outside / "sentinel"
+    outside_sentinel.write_bytes(b"keep")
 
-    def extract_then_swap(stream, extract_dir, **kwargs):
-        nonlocal outside_sentinel
-        result = original_extract(stream, extract_dir, **kwargs)
-        mirrored = outside / extract_dir.name
-        mirrored.mkdir()
-        outside_sentinel = mirrored / "sentinel"
-        outside_sentinel.write_bytes(b"keep")
+    def stage_then_swap(stream, dest, **kwargs):
+        ctx = original_stage(stream, dest, **kwargs)
         cache_dir.rename(runner / "previous")
         cache_dir.symlink_to(outside, target_is_directory=True)
-        return result
+        return ctx
 
     monkeypatch.setenv("RUNNER_TEMP", str(runner))
     monkeypatch.setattr(
         verify_inso_release,
-        "extract_single_binary_from_stream",
-        extract_then_swap,
+        "staged_single_binary_from_stream",
+        stage_then_swap,
     )
     args = argparse.Namespace(
         cache_directory=cache_dir,
@@ -1309,8 +1305,8 @@ def test_download_and_stage_binary_parent_swap_preserves_outside_scratch(
         verify_inso_release._install_cached_release(
             args, str(source), archive_digest, binary_digest=binary_digest
         )
-    assert outside_sentinel is not None
     assert outside_sentinel.read_bytes() == b"keep"
+    assert sorted(p.name for p in outside.iterdir()) == ["sentinel"]
     assert not (runner / "bin" / "inso").exists()
     assert not capsys.readouterr().out
 
@@ -1514,30 +1510,127 @@ def test_legacy_archive_wrong_binary_digest_falls_back_online(tmp_path, monkeypa
     assert called == [True]
 
 
-def test_cleanup_scratch_subdir_closes_safely_and_removes_dir(
-    tmp_path, monkeypatch, capsys
-):
+def test_staged_verified_binary_hardlinks_same_fs_and_falls_back(tmp_path, monkeypatch):
+    import errno
     import os
 
-    runner = tmp_path / "runner"
-    runner.mkdir()
-    monkeypatch.setenv("RUNNER_TEMP", str(runner))
-    parent = os.open(runner, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        name = ".closefail-test"
-        os.mkdir(name, mode=0o700, dir_fd=parent)
-        scratch_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)
-        real_close = os.close
+    cache_dir = tmp_path / "cache"
+    install_dir = tmp_path / "bin"
+    cache_dir.mkdir()
+    payload = b"verified-hardlink-binary"
+    digest = hashlib.sha256(payload).hexdigest()
+    cached = cache_dir / "inso"
+    cached.write_bytes(payload)
+    cached.chmod(0o700)
 
-        def fail_once(fd):
-            if fd == scratch_fd:
-                real_close(fd)
-                raise OSError(5, "EIO on close")
-            return real_close(fd)
+    with (
+        runtime_bundle.open_directory(cache_dir) as src_fd,
+        runtime_bundle.regular_file(Path("inso"), dir_fd=src_fd) as src,
+    ):
+        src_stat = os.fstat(src.fileno())
+        with runtime_bundle.staged_verified_binary_file(
+            src, digest, install_dir, link_from=(src_fd, "inso", src_stat)
+        ) as commit:
+            target = commit()
+    assert target.read_bytes() == payload
+    assert target.stat().st_ino == cached.stat().st_ino
+    assert (target.stat().st_mode & 0o777) == 0o700
 
-        monkeypatch.setattr(os, "close", fail_once)
-        verify_inso_release._cleanup_scratch_subdir(parent, name, scratch_fd)
-    finally:
-        os.close(parent)
-    assert not (runner / ".closefail-test").exists()
-    assert "EIO on close" in capsys.readouterr().err
+    # Cross-device OSError falls back to streaming copy cleanly.
+    fallback_dir = tmp_path / "bin_exdev"
+
+    def fail_link(*_args, **_kwargs):
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    monkeypatch.setattr(runtime_bundle.os, "link", fail_link)
+    with (
+        runtime_bundle.open_directory(cache_dir) as src_fd,
+        runtime_bundle.regular_file(Path("inso"), dir_fd=src_fd) as src,
+    ):
+        src_stat = os.fstat(src.fileno())
+        with runtime_bundle.staged_verified_binary_file(
+            src, digest, fallback_dir, link_from=(src_fd, "inso", src_stat)
+        ) as commit:
+            copied = commit()
+    assert copied.read_bytes() == payload
+    assert copied.stat().st_ino != cached.stat().st_ino
+    assert (copied.stat().st_mode & 0o777) == 0o700
+
+
+def test_staged_verified_binary_rejects_tampered_source_before_hardlink(tmp_path):
+    import os
+
+    cache_dir = tmp_path / "cache"
+    install_dir = tmp_path / "bin"
+    cache_dir.mkdir()
+    cached = cache_dir / "inso"
+    cached.write_bytes(b"tampered")
+    cached.chmod(0o700)
+    expected = hashlib.sha256(b"real").hexdigest()
+
+    def _run():
+        with (
+            runtime_bundle.open_directory(cache_dir) as src_fd,
+            runtime_bundle.regular_file(Path("inso"), dir_fd=src_fd) as src,
+        ):
+            src_stat = os.fstat(src.fileno())
+            with runtime_bundle.staged_verified_binary_file(
+                src, expected, install_dir, link_from=(src_fd, "inso", src_stat)
+            ) as commit:
+                commit()
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        _run()
+    assert not (install_dir / "inso").exists()
+
+
+def test_staged_verified_binary_non_0700_mode_copies_and_normalizes(tmp_path):
+    import os
+
+    cache_dir = tmp_path / "cache"
+    install_dir = tmp_path / "bin"
+    cache_dir.mkdir()
+    payload = b"mode-0755-binary"
+    digest = hashlib.sha256(payload).hexdigest()
+    cached = cache_dir / "inso"
+    cached.write_bytes(payload)
+    cached.chmod(0o755)
+
+    with (
+        runtime_bundle.open_directory(cache_dir) as src_fd,
+        runtime_bundle.regular_file(Path("inso"), dir_fd=src_fd) as src,
+    ):
+        src_stat = os.fstat(src.fileno())
+        with runtime_bundle.staged_verified_binary_file(
+            src, digest, install_dir, link_from=(src_fd, "inso", src_stat)
+        ) as commit:
+            target = commit()
+    assert target.read_bytes() == payload
+    assert target.stat().st_ino != cached.stat().st_ino
+    assert (target.stat().st_mode & 0o777) == 0o700
+
+
+def test_verify_inso_cache_key_skips_heavy_imports():
+    import subprocess
+
+    script = (
+        "import runpy, sys;"
+        "sys.path.insert(0, 'scripts');"
+        "sys.argv=['verify_inso_release.py','--asset','inso-linux-x64-13.3.1.tar.xz',"
+        "'--cache-directory','/tmp/ir-ck-test','--cache-key'];"
+        "runpy.run_path('scripts/verify_inso_release.py', run_name='__main__');"
+    )
+    probe = (
+        script
+        + "bad=[m for m in ('install_runtime','tarfile','zipfile','subprocess','urllib.request') if m in sys.modules];"
+        + "assert not bad, f'unexpected imports: {bad}'"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip().startswith("insomnia-run-inso-bin-v1-")

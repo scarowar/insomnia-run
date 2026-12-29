@@ -363,6 +363,9 @@ runs:
       env:
         INSO_VERSION: ${{ inputs.inso-version }}
         INSO_ARCHIVE: ${{ inputs.inso-archive }}
+        INSO_SHA256: ${{ inputs.inso-sha256 }}
+        PYTHON_BIN: ${{ steps.python.outputs.executable }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         mkdir -p "${HOME}/.cache/pkg"
@@ -376,17 +379,28 @@ runs:
             if [[ "$installed_version" == "$INSO_VERSION" ]]; then
               printf 'found=true\nversion=%s\n' "$installed_version" >> "$GITHUB_OUTPUT"
               echo "Using preinstalled Inso CLI ${installed_version}"
+              exit 0
             else
-              echo "found=false" >> "$GITHUB_OUTPUT"
               echo "Preinstalled Inso CLI does not match requested version ${INSO_VERSION}"
             fi
           else
-            echo "found=false" >> "$GITHUB_OUTPUT"
             echo "Preinstalled Inso CLI version could not be determined"
           fi
-        else
-          echo "found=false" >> "$GITHUB_OUTPUT"
         fi
+        prior_inso="${RUNNER_TEMP:-}/insomnia-run-inso/bin/inso"
+        if [[ -n "${RUNNER_TEMP:-}" && -x "$prior_inso" && -n "${PYTHON_BIN:-}" && -n "${ACTION_PATH:-}" ]]; then
+          case "${RUNNER_OS:-}-${RUNNER_ARCH:-}" in
+            Linux-X64) asset="inso-linux-x64-${INSO_VERSION}.tar.xz" ;;
+            macOS-X64|macOS-ARM64) asset="inso-macos-${INSO_VERSION}.zip" ;;
+            *) asset="" ;;
+          esac
+          if [[ -n "$asset" ]] && verified_ver="$("$PYTHON_BIN" "${ACTION_PATH}/scripts/verify_inso_release.py" --asset "$asset" --cache-directory "${RUNNER_TEMP}/insomnia-run-download/${INSO_VERSION}" --inso-sha256 "${INSO_SHA256:-}" --verify-file "$prior_inso" 2>/dev/null)"; then
+            printf 'found=true\nversion=%s\nuse-installed=true\n' "$verified_ver" >> "$GITHUB_OUTPUT"
+            echo "Reusing verified Inso CLI ${verified_ver}"
+            exit 0
+          fi
+        fi
+        echo "found=false" >> "$GITHUB_OUTPUT"
 
     - name: Resolve Inso archive identity
       id: inso-identity
@@ -418,6 +432,7 @@ runs:
         key: ${{ steps.inso-identity.outputs.key }}
 
     - name: Install Inso CLI
+      id: install-inso
       if: steps.detect-inso.outputs.found != 'true'
       shell: bash
       env:
@@ -436,6 +451,7 @@ runs:
         set -euo pipefail
         mkdir -p "${HOME}/.cache/pkg"
         args=(--asset "$INSO_ASSET" --cache-directory "${RUNNER_TEMP}/insomnia-run-download/${INSO_VERSION}" --inso-sha256 "$INSO_SHA256" --inso-archive "$INSO_ARCHIVE" --install-dir "${RUNNER_TEMP}/insomnia-run-inso/bin")
+        [[ -n "${GITHUB_OUTPUT:-}" ]] && args+=(--github-output "$GITHUB_OUTPUT")
         while IFS= read -r origin; do
           [[ -z "$origin" ]] || args+=(--download-origin "$origin")
         done <<< "${DOWNLOAD_ORIGINS:-}"
@@ -451,7 +467,7 @@ runs:
 
     - name: Verify Inso CLI
       id: verify-inso
-      if: steps.detect-inso.outputs.found != 'true'
+      if: steps.detect-inso.outputs.found != 'true' && steps.install-inso.outputs.verified-binary != 'true'
       shell: bash
       env:
         INSO_VERSION: ${{ inputs.inso-version }}
@@ -526,8 +542,8 @@ runs:
         INSOMNIA_RUN_VENV: ${{ steps.install-runtime.outputs.venv }}
         PYTHON_BIN: ${{ steps.python.outputs.executable }}
         ACTION_PATH: ${{ github.action_path }}
-        INSOMNIA_RUN_INSO_VERSION: ${{ steps.detect-inso.outputs.version || steps.verify-inso.outputs.version }}
-        USE_INSTALLED_INSO: ${{ steps.detect-inso.outputs.found != 'true' }}
+        INSOMNIA_RUN_INSO_VERSION: ${{ steps.detect-inso.outputs.version || steps.install-inso.outputs.version || steps.verify-inso.outputs.version }}
+        USE_INSTALLED_INSO: ${{ steps.detect-inso.outputs.found != 'true' || steps.detect-inso.outputs.use-installed == 'true' }}
         EXECUTION_TIMEOUT: ${{ inputs.execution-timeout }}
         COMMAND: ${{ inputs.command }}
         WORKING_DIR: ${{ inputs.working-directory }}

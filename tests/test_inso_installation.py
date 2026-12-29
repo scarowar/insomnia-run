@@ -468,6 +468,7 @@ def test_bundled_binary_cache_cold_install_and_offline_hit(tmp_path, monkeypatch
             return ArchiveResponse(source.read_bytes())
 
     monkeypatch.setattr("install_runtime.build_opener", lambda handler: Opener())
+    gh_output = tmp_path / "github-output"
     args = [
         "verify_inso_release.py",
         "--asset",
@@ -476,6 +477,8 @@ def test_bundled_binary_cache_cold_install_and_offline_hit(tmp_path, monkeypatch
         str(cache_dir),
         "--install-dir",
         str(install_dir),
+        "--github-output",
+        str(gh_output),
     ]
     monkeypatch.setattr(sys, "argv", args)
     inso_installer.main()
@@ -483,14 +486,20 @@ def test_bundled_binary_cache_cold_install_and_offline_hit(tmp_path, monkeypatch
     assert len(requests) == 1
     assert (cache_dir / "inso").read_bytes() == binary
     assert not (cache_dir / "archive").exists()
+    assert not list(cache_dir.glob(".insomnia-extract-*"))
     assert (install_dir / "inso").read_bytes() == binary
+    assert (install_dir / "inso").stat().st_ino == (cache_dir / "inso").stat().st_ino
     assert ((install_dir / "inso").stat().st_mode & 0o777) == 0o700
+    assert gh_output.read_text() == "verified-binary=true\nversion=13.3.1\n"
 
     source.unlink()
+    gh_output.unlink()
     monkeypatch.setattr(sys, "argv", args + ["--offline-install"])
     inso_installer.main()
     assert len(requests) == 1
     assert (install_dir / "inso").read_bytes() == binary
+    assert (install_dir / "inso").stat().st_ino == (cache_dir / "inso").stat().st_ino
+    assert gh_output.read_text() == "verified-binary=true\nversion=13.3.1\n"
     assert (
         hashlib.sha256((install_dir / "inso").read_bytes()).hexdigest() == binary_digest
     )

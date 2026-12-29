@@ -126,41 +126,12 @@ class _ReadOnlyStream:
         raise io.UnsupportedOperation(_NOT_WRITABLE)
 
 
-class _SealableBytesIO(io.BytesIO):
-    def __init__(self) -> None:
-        super().__init__()
-        self._sealed = False
-
-    def seal(self) -> None:
-        self._sealed = True
-        self.seek(0)
-
-    def writable(self) -> bool:
-        return not self._sealed
-
-    def _require_writable(self) -> None:
-        if self._sealed:
-            raise io.UnsupportedOperation(_NOT_WRITABLE)
-
-    def write(self, buffer: Any) -> int:
-        self._require_writable()
-        return super().write(buffer)
-
-    def writelines(self, lines: Any) -> None:
-        self._require_writable()
-        super().writelines(lines)
-
-    def truncate(self, size: int | None = None) -> int:
-        self._require_writable()
-        return super().truncate(size)
-
-
 class _TeeMemoryWriter:
     def __init__(self, output: BinaryIO, memory_limit: int) -> None:
         self._output = output
         self._memory_limit = memory_limit
         self._size = 0
-        self.buffer: _SealableBytesIO | None = _SealableBytesIO()
+        self.buffer: io.BytesIO | None = io.BytesIO()
 
     def write(self, data: bytes) -> int:
         if self.buffer is not None:
@@ -436,28 +407,18 @@ def _invoke_verified_callback(
     parent: int,
     output_fd: int,
     expected_sha256: str,
-    memory_buf: _SealableBytesIO | None,
+    memory_buf: io.BytesIO | None,
     on_verified_stream: Callable[[BinaryIO], None],
 ) -> None:
     if memory_buf is not None:
-        memory_buf.seal()
-        on_verified_stream(memory_buf)
+        memory_buf.seek(0)
+        on_verified_stream(cast(BinaryIO, _ReadOnlyStream(memory_buf)))
         return
-    ro_fd = os.open(
-        staged,
-        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
-        dir_fd=parent,
-    )
-    try:
-        if not os.path.samestat(os.fstat(ro_fd), os.fstat(output_fd)):
+    with regular_file(staged, dir_fd=parent) as ro_stream:
+        if not os.path.samestat(os.fstat(ro_stream.fileno()), os.fstat(output_fd)):
             raise ValueError("Download staging file changed before extraction")
-        with (
-            os.fdopen(ro_fd, "rb", closefd=False) as ro_stream,
-            snapshot_verified_fileobj(ro_stream, expected_sha256) as verified_stream,
-        ):
+        with snapshot_verified_fileobj(ro_stream, expected_sha256) as verified_stream:
             on_verified_stream(cast(BinaryIO, _ReadOnlyStream(verified_stream)))
-    finally:
-        os.close(ro_fd)
 
 
 def download_archive(
