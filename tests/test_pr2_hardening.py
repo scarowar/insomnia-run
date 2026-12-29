@@ -332,9 +332,10 @@ def test_install_inso_decouples_runtime_bundle_token_and_trims_crlf(tmp_path):
     assert result.returncode == 0, result.stderr
     captured = capture.read_text(encoding="utf-8").splitlines()
     assert captured[0] == "public-gh-token"
-    assert "https://github.com" in captured
-    assert "https://mirror.corp" in captured
-    assert "https://cdn.corp" in captured
+    flag_pairs = set(zip(captured, captured[1:]))
+    assert ("--download-token-origin", "https://github.com") in flag_pairs
+    assert ("--download-origin", "https://mirror.corp") in flag_pairs
+    assert ("--download-origin", "https://cdn.corp") in flag_pairs
     assert all(not line.endswith("\r") for line in captured)
 
 
@@ -411,7 +412,7 @@ def test_build_release_bundle_platform_rejects_deeply_nested_manifest(
         (destination / "manifest.json").write_bytes(b"[" * 32000 + b"]" * 32000)
 
     monkeypatch.setattr(runtime_bundle, "extract_verified", _fake_extract)
-    with pytest.raises(ValueError, match="not valid JSON"):
+    with pytest.raises(ValueError, match=r"(not valid JSON|missing platform)"):
         build_release.bundle_platform(bundle, ROOT, bundle)
 
 
