@@ -5,54 +5,112 @@ from decimal import Decimal
 from html import escape
 from urllib.parse import urlsplit
 
-# XML is generated, not parsed.
-from xml.etree import ElementTree  # nosec B405
+from .models import (
+    InsoResult,
+    InsoRunReport,
+    InsoStatus,
+    RequestExecution,
+    RunError,
+    RunType,
+)
 
-from .models import InsoResult, InsoRunReport, InsoStatus, RequestExecution, RunType
 
-
+_UTF8 = "utf-8"
 _MAX_NAME_BYTES = 160
 _MAX_RAW_OUTPUT_BYTES = 8192
 _MAX_MESSAGE_BYTES = 2048
 _MAX_MARKDOWN_BYTES = 60000
 _DETAILS_CLOSE = "\n</details>\n\n"
 _LINE_BREAK = "<br /> "
+_TESTCASE_PREFIX = "  <testcase "
 _OVERVIEW_HEADER = "| Request | Passed | Failed | Skipped | Response |\n| --- | ---: | ---: | ---: | --- |\n"
 _FAILURE_HEADER = (
     "### Failed assertions\n\n| Request | Assertion | Failure |\n| --- | --- | --- |\n"
 )
 _OMITTED_PREVIEW = "Failure reason omitted"
+_OMITTED_PREVIEW_BYTES = len((_OMITTED_PREVIEW + " |\n").encode(_UTF8))
 _STATUS_LABELS = {
     InsoStatus.PASS: "passed",
     InsoStatus.FAIL: "failed",
     InsoStatus.SKIP: "skipped",
 }
+_XML_INVALID_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_WORKFLOW_BAD_RE = re.compile(r"[<>\\\x00-\x1f\x7f\uD800-\uDFFF]")
+_DISPLAY_PREFIX_RE = re.compile(r"^error:\s+(?:(?:Assertion)?Error:\s+)?")
+_DISPLAY_ACTUAL_RE = re.compile(
+    r" \| ACTUAL: ([^\r\n|]{0,512}) \| EXPECTED: ([^\r\n|]{0,512})$"
+)
+_TABLE_CODE_RE = re.compile(r"[\\`*_\[\]!~|@#]")
+_TABLE_TEXT_RE = re.compile(r"[\\`*_\[\]!~|@#.:]")
+_XML_TEXT_TRANS = str.maketrans({"&": "&amp;", "<": "&lt;", ">": "&gt;"})
+_XML_ATTR_TRANS = str.maketrans(
+    {
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "\r": "&#13;",
+        "\n": "&#10;",
+        "\t": "&#09;",
+    }
+)
+
+
+def _utf8_len(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode(_UTF8))
+
+
+def _html_entity(match: re.Match[str]) -> str:
+    return f"&#{ord(match[0])};"
+
+
+def _xml_escape_text(text: str) -> str:
+    return (
+        text.translate(_XML_TEXT_TRANS)
+        if ("&" in text or "<" in text or ">" in text)
+        else text
+    )
+
+
+def _xml_escape_attr(text: str) -> str:
+    if (
+        "&" in text
+        or "<" in text
+        or ">" in text
+        or '"' in text
+        or "\r" in text
+        or "\n" in text
+        or "\t" in text
+    ):
+        return text.translate(_XML_ATTR_TRANS)
+    return text
 
 
 def _xml_text(value: str) -> str:
     # XML 1.0 forbids some characters that are valid in Python strings.
-    return re.sub(
-        r"[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]",
-        "\ufffd",
-        value,
-    )
+    return _XML_INVALID_RE.sub("\ufffd", value)
 
 
 def _bounded_text(value: str, budget: int) -> str:
     text = _xml_text(value)
-    encoded = text.encode("utf-8")
+    if text.isascii() and len(text) <= budget:
+        return text
+    encoded = text.encode(_UTF8)
     if len(encoded) > budget:
         marker = " ... (truncated)"
         if budget < len(marker):
             return marker[: max(0, budget)]
-        return encoded[: budget - len(marker)].decode("utf-8", errors="ignore") + marker
+        return encoded[: budget - len(marker)].decode(_UTF8, errors="ignore") + marker
     return text
 
 
 def _inline_code(value: str) -> str:
     text = _bounded_text(" ".join(value.split()), _MAX_NAME_BYTES)
+    if "`" not in text:
+        return f"` {text} `"
     # GFM limits delimiter runs; the shortest unused run stays small for bounded names.
-    used_lengths = {len(match[0]) for match in re.finditer(r"`+", text)}
+    used_lengths = {len(match[0]) for match in _BACKTICK_RUN_RE.finditer(text)}
     length = 1
     while length in used_lengths:
         length += 1
@@ -64,8 +122,8 @@ def _workflow_link(workflow_url: str | None) -> str:
     fallback = "workflow run"
     if (
         not workflow_url
-        or re.search(r"[<>\\\x00-\x1f\x7f\uD800-\uDFFF]", workflow_url)
-        or len(workflow_url.encode("utf-8")) > 2048
+        or _WORKFLOW_BAD_RE.search(workflow_url)
+        or _utf8_len(workflow_url) > 2048
         or any(char.isspace() for char in workflow_url)
     ):
         return fallback
@@ -79,13 +137,16 @@ def _workflow_link(workflow_url: str | None) -> str:
 
 
 def _display_message(value: str) -> str:
-    text = re.sub(r"^error:\s+(?:(?:Assertion)?Error:\s+)?", "", value, count=1)
+    text = (
+        _DISPLAY_PREFIX_RE.sub("", value, count=1)
+        if value.startswith("error:")
+        else value
+    )
     trailer = "| ACTUAL: undefined | EXPECTED: undefined"
     if text.endswith(trailer):
         text = text[: -len(trailer)].rstrip()
-    if "\n" in text:
-        text = re.sub(
-            r" \| ACTUAL: ([^\r\n|]{0,512}) \| EXPECTED: ([^\r\n|]{0,512})$",
+    if "\n" in text and " | ACTUAL: " in text:
+        text = _DISPLAY_ACTUAL_RE.sub(
             r"\nActual: \1\nExpected: \2",
             text,
         )
@@ -96,16 +157,16 @@ def _literal_block(value: str, max_bytes: int | None = None) -> str:
     text = _bounded_text(value, _MAX_MESSAGE_BYTES)
     opening, closing = "<pre><code>", "</code></pre>\n\n"
     block = opening + escape(text, quote=False) + closing
-    if max_bytes is None or len(block.encode("utf-8")) <= max_bytes:
+    if max_bytes is None or _utf8_len(block) <= max_bytes:
         return block
     marker = " ... (truncated)"
-    available = max_bytes - len((opening + closing + marker).encode("utf-8"))
+    available = max_bytes - _utf8_len(opening + closing + marker)
     if available < 1:
         return ""
     pieces = []
     for char in text:
         escaped = escape(char, quote=False)
-        size = len(escaped.encode("utf-8"))
+        size = _utf8_len(escaped)
         if size > available:
             break
         pieces.append(escaped)
@@ -136,18 +197,20 @@ def _result_block(
     return block
 
 
-@dataclass
+@dataclass(slots=True)
 class _Assertion:
     result: InsoResult
     description: str
     reason: str
+    description_bytes: int = 0
     preview: str = ""
+    preview_bytes: int = 0
     preview_shown: bool = False
     shown: bool = False
     reason_shown: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class _RequestGroup:
     execution: RequestExecution | None
     assertions: list[_Assertion]
@@ -155,6 +218,8 @@ class _RequestGroup:
     row: str
     headers: str
     counts: dict[InsoStatus, int]
+    label_bytes: int = 0
+    row_bytes: int = 0
     row_shown: bool = False
     headers_shown: bool = False
     selected_counts: dict[InsoStatus, int] = field(default_factory=dict)
@@ -190,13 +255,13 @@ def _plural(count: int, singular: str) -> str:
 
 def _table_code(value: str) -> str:
     text = escape(_bounded_text(" ".join(value.split()), _MAX_NAME_BYTES), quote=False)
-    text = re.sub(r"[\\`*_\[\]!~|@#]", lambda match: f"&#{ord(match[0])};", text)
+    text = _TABLE_CODE_RE.sub(_html_entity, text)
     return f"<code>{text}</code>"
 
 
 def _table_text(value: str) -> str:
     text = escape(_bounded_text(" ".join(value.split()), _MAX_NAME_BYTES), quote=False)
-    return re.sub(r"[\\`*_\[\]!~|@#.:]", lambda match: f"&#{ord(match[0])};", text)
+    return _TABLE_TEXT_RE.sub(_html_entity, text)
 
 
 def _failure_preview(result: InsoResult, *, native: bool) -> str:
@@ -285,15 +350,20 @@ def _make_assertion(result: InsoResult, name: str, *, native: bool) -> _Assertio
         if native:
             message = _display_message(message)
         reason = _literal_block(message)
+    is_fail = result.status == InsoStatus.FAIL
+    description = (
+        f"| {name} | {_table_text(result.description)} | "
+        if is_fail
+        else _result_block(result, include_message=False)
+    )
+    preview = _failure_preview(result, native=native) if is_fail else ""
     return _Assertion(
         result,
-        f"| {name} | {_table_text(result.description)} | "
-        if result.status == InsoStatus.FAIL
-        else _result_block(result, include_message=False),
+        description,
         reason,
-        preview=_failure_preview(result, native=native)
-        if result.status == InsoStatus.FAIL
-        else "",
+        description_bytes=_utf8_len(description),
+        preview=preview,
+        preview_bytes=_utf8_len(preview) if preview else 0,
     )
 
 
@@ -316,7 +386,14 @@ def _make_group(
             )
     assertions = [_make_assertion(result, name, native=native) for result in results]
     return _RequestGroup(
-        execution, assertions, label, row, headers, Counter(r.status for r in results)
+        execution,
+        assertions,
+        label,
+        row,
+        headers,
+        Counter(r.status for r in results),
+        label_bytes=_utf8_len(label),
+        row_bytes=_utf8_len(row) if row else 0,
     )
 
 
@@ -348,11 +425,7 @@ class _MarkdownReport:
         self.raw_shown = False
         self.started: set[InsoStatus] = set()
         self.counts = {
-            status: sum(
-                a.result.status == status
-                for group in self.groups
-                for a in group.assertions
-            )
+            status: sum(group.counts.get(status, 0) for group in self.groups)
             for status in InsoStatus
         }
 
@@ -493,14 +566,14 @@ class _MarkdownReport:
 
     def _description_cost(self, group: _RequestGroup, assertion: _Assertion) -> int:
         status = assertion.result.status
-        cost = len(assertion.description.encode("utf-8"))
+        cost = assertion.description_bytes
         if status == InsoStatus.FAIL:
-            cost += len((_OMITTED_PREVIEW + " |\n").encode("utf-8"))
+            cost += _OMITTED_PREVIEW_BYTES
         if not group.selected_counts.get(status):
             # Reserve the largest local omission notice before adding this group.
             count = group.counts[status]
             reserve = f"\n{count} {_STATUS_LABELS[status]} assertions omitted; {count} assertion reasons omitted in this request. Use JSON or JUnit for complete evidence.\n\n"
-            cost += len((group.label + reserve).encode("utf-8"))
+            cost += group.label_bytes + _utf8_len(reserve)
         if status not in self.started:
             count = self.counts[status]
             frame = (
@@ -511,7 +584,7 @@ class _MarkdownReport:
                     "",
                 )
             )
-            cost += len(frame.encode("utf-8"))
+            cost += _utf8_len(frame)
         return cost
 
     def _select_descriptions(self, status: InsoStatus, remaining: int) -> int:
@@ -532,7 +605,7 @@ class _MarkdownReport:
     def _select_previews(self, remaining: int) -> int:
         for group in self.groups:
             for assertion in group.selected(InsoStatus.FAIL):
-                cost = len(assertion.preview.encode("utf-8")) - len(_OMITTED_PREVIEW)
+                cost = assertion.preview_bytes - len(_OMITTED_PREVIEW)
                 if cost <= remaining:
                     assertion.preview_shown = True
                     remaining -= cost
@@ -556,16 +629,17 @@ class _MarkdownReport:
                 if not assertion.reason:
                     continue
                 frame = self._reason_frame(group, assertion, first=first)
+                frame_bytes = _utf8_len(frame)
                 block = _literal_block(
                     _display_message(assertion.result.message or "")
                     if self.report.source == "native"
                     else assertion.result.message or "",
-                    max_bytes=remaining - len(frame.encode("utf-8")),
+                    max_bytes=remaining - frame_bytes,
                 )
                 if block:
                     assertion.reason = block
                     assertion.reason_shown = True
-                    remaining -= len((frame + block).encode("utf-8"))
+                    remaining -= frame_bytes + _utf8_len(block)
                     first = False
         return remaining
 
@@ -577,11 +651,12 @@ class _MarkdownReport:
             if total > 10
             else "### Requests\n\n" + frame
         )
+        frame_bytes = _utf8_len(frame)
         first = True
         for group in self.groups:
             if not group.row:
                 continue
-            cost = len((group.row + (frame if first else "")).encode("utf-8"))
+            cost = group.row_bytes + (frame_bytes if first else 0)
             if cost <= remaining:
                 group.row_shown = True
                 remaining -= cost
@@ -594,7 +669,8 @@ class _MarkdownReport:
             if not group.headers:
                 continue
             frame = _disclosure("Captured response headers", "") if first else ""
-            available = remaining - len((frame + group.label).encode("utf-8"))
+            frame_bytes = _utf8_len(frame) + group.label_bytes
+            available = remaining - frame_bytes
             block = (
                 _literal_block(
                     "\n".join(f"{k}: {v}" for k, v in group.execution.headers.items()),
@@ -606,17 +682,17 @@ class _MarkdownReport:
             if block:
                 group.headers = block
                 group.headers_shown = True
-                remaining -= len((frame + group.label + block).encode("utf-8"))
+                remaining -= frame_bytes + _utf8_len(block)
                 first = False
         return remaining
 
     def bounded_with_status(self, budget: int) -> _RenderedMarkdown:
         self._set_complete(True)
         complete = self.render()
-        if len(complete.encode("utf-8")) <= budget:
+        if _utf8_len(complete) <= budget:
             return _RenderedMarkdown(complete, truncated=False)
         self._set_complete(False)
-        remaining = budget - len(self.render().encode("utf-8"))
+        remaining = budget - _utf8_len(self.render())
         if remaining < 0:
             status, _ = _report_status(self.report)
             return _RenderedMarkdown(
@@ -634,11 +710,19 @@ class _MarkdownReport:
             remaining = self._select_descriptions(status, remaining)
             remaining = self._select_reasons(status, remaining)
         remaining = self._select_headers(remaining)
-        self.raw_shown = bool(self.raw) and len(self.raw.encode("utf-8")) <= remaining
+        self.raw_shown = bool(self.raw) and _utf8_len(self.raw) <= remaining
         return _RenderedMarkdown(self.render(), truncated=True)
 
 
 def _junit_time(value: float | Decimal) -> str:
+    if type(value) is float:
+        text = str(value)
+        if (
+            "e" not in text
+            and "E" not in text
+            and text.endswith(("1", "2", "3", "4", "5", "6", "7", "8", "9"))
+        ):
+            return text
     return format(Decimal(str(value)).normalize(), "f")
 
 
@@ -658,25 +742,62 @@ def _junit_summary(message: str) -> str:
     return _bounded_text(message.splitlines()[0] if message.splitlines() else "", 512)
 
 
-def _junit_result(
-    suite: ElementTree.Element, classname: str, result: InsoResult
-) -> None:
+def _junit_result_xml(parts: list[str], classname: str, result: InsoResult) -> None:
     description = _xml_text(result.description)
-    attributes = {"classname": classname, "name": description}
+    attrs = (
+        f'classname="{_xml_escape_attr(classname)}" '
+        f'name="{_xml_escape_attr(description)}"'
+    )
     if result.duration_seconds is not None:
-        attributes["time"] = _junit_time(result.duration_seconds)
-    testcase = ElementTree.SubElement(suite, "testcase", attributes)
+        attrs += f' time="{_xml_escape_attr(_junit_time(result.duration_seconds))}"'
     message = _xml_text(result.message) if result.message else None
     if result.status == InsoStatus.FAIL:
-        failure = ElementTree.SubElement(
-            testcase, "failure", {"message": _junit_summary(message or description)}
+        summary = _xml_escape_attr(_junit_summary(message or description))
+        body = _xml_escape_text(message or "Inso reported this test as failed.")
+        parts.append(
+            f'{_TESTCASE_PREFIX}{attrs}>\n    <failure message="{summary}">{body}</failure>\n  </testcase>\n'
         )
-        failure.text = message or "Inso reported this test as failed."
     elif result.status == InsoStatus.SKIP:
-        skipped = ElementTree.SubElement(
-            testcase, "skipped", {"message": _junit_summary(message)} if message else {}
+        msg_attr = (
+            f' message="{_xml_escape_attr(_junit_summary(message))}"' if message else ""
         )
-        skipped.text = message
+        if message is not None:
+            parts.append(
+                f"{_TESTCASE_PREFIX}{attrs}>\n    <skipped{msg_attr}>{_xml_escape_text(message)}</skipped>\n  </testcase>\n"
+            )
+        else:
+            parts.append(
+                f"{_TESTCASE_PREFIX}{attrs}>\n    <skipped{msg_attr} />\n  </testcase>\n"
+            )
+    else:
+        parts.append(f"{_TESTCASE_PREFIX}{attrs} />\n")
+
+
+def _junit_context(classname: str, execution: RequestExecution | None) -> str:
+    if execution is None:
+        return classname
+    context = f"{classname} / {execution.name} / Execution {execution.id}"
+    if execution.iteration is not None:
+        context += f" / Iteration {execution.iteration + 1}"
+    return _xml_text(context)
+
+
+def _junit_error_xml(escaped_classname: str, run_error: RunError) -> str:
+    message = _xml_text(run_error.message)
+    error_attrs = (
+        f'type="{_xml_escape_attr(run_error.kind)}" '
+        f'message="{_xml_escape_attr(_junit_summary(message))}"'
+    )
+    error_xml = (
+        f"    <error {error_attrs}>{_xml_escape_text(message)}</error>\n"
+        if message
+        else f"    <error {error_attrs} />\n"
+    )
+    return (
+        f'{_TESTCASE_PREFIX}classname="{escaped_classname}" name="Inso run error">\n'
+        + error_xml
+        + "  </testcase>\n"
+    )
 
 
 class Reporter:
@@ -737,8 +858,8 @@ class Reporter:
         )
         raw = ""
         if include_raw_output and report.raw_output and report.raw_output.strip():
-            encoded = _xml_text(report.raw_output.strip()).encode("utf-8")
-            text = encoded[:_MAX_RAW_OUTPUT_BYTES].decode("utf-8", errors="ignore")
+            encoded = _xml_text(report.raw_output.strip()).encode(_UTF8)
+            text = encoded[:_MAX_RAW_OUTPUT_BYTES].decode(_UTF8, errors="ignore")
             body = f"<pre><code>{escape(text, quote=False)}</code></pre>\n\n"
             if len(encoded) > _MAX_RAW_OUTPUT_BYTES:
                 body += f"Raw output truncated at {_MAX_RAW_OUTPUT_BYTES} bytes.\n\n"
@@ -766,17 +887,20 @@ class Reporter:
         run_label = self._run_label(report)
         suite_name = f"Insomnia {run_label}"
         classname = _xml_text(report.target_name or suite_name)
+        escaped_classname = _xml_escape_attr(classname)
         run_error = report.evidence_error
-        suite = ElementTree.Element(
-            "testsuite",
-            {
-                "name": suite_name,
-                "tests": str(report.total_tests + int(run_error is not None)),
-                "failures": str(report.failed_count),
-                "errors": str(int(run_error is not None)),
-                "skipped": str(report.skipped_count),
-            },
+        suite_attrs = (
+            f'name="{_xml_escape_attr(suite_name)}" '
+            f'tests="{report.total_tests + int(run_error is not None)}" '
+            f'failures="{report.failed_count}" '
+            f'errors="{int(run_error is not None)}" '
+            f'skipped="{report.skipped_count}"'
         )
+        suite_time = self._suite_duration(report)
+        if suite_time is not None:
+            suite_attrs += f' time="{_xml_escape_attr(suite_time)}"'
+
+        parts: list[str] = []
         executions = {execution.id: execution for execution in report.executions}
         for result in report.results:
             execution = (
@@ -784,27 +908,26 @@ class Reporter:
                 if result.execution_id is not None
                 else None
             )
-            context = classname
-            if execution is not None:
-                context += f" / {execution.name} / Execution {execution.id}"
-                if execution.iteration is not None:
-                    context += f" / Iteration {execution.iteration + 1}"
-            _junit_result(suite, _xml_text(context), result)
+            _junit_result_xml(parts, _junit_context(classname, execution), result)
 
         if run_error:
-            testcase = ElementTree.SubElement(
-                suite, "testcase", {"classname": classname, "name": "Inso run error"}
+            parts.append(_junit_error_xml(escaped_classname, run_error))
+
+        if not parts:
+            return (
+                f'<?xml version="1.0" encoding="UTF-8"?>\n<testsuite {suite_attrs} />\n'
             )
-            message = _xml_text(run_error.message)
-            error = ElementTree.SubElement(
-                testcase,
-                "error",
-                {"type": run_error.kind, "message": _junit_summary(message)},
-            )
-            error.text = message
+        return (
+            f'<?xml version="1.0" encoding="UTF-8"?>\n<testsuite {suite_attrs}>\n'
+            + "".join(parts)
+            + "</testsuite>\n"
+        )
+
+    @staticmethod
+    def _suite_duration(report: InsoRunReport) -> str | None:
         if report.duration_seconds is not None:
-            suite.set("time", _junit_time(report.duration_seconds))
-        elif report.results and all(
+            return _junit_time(report.duration_seconds)
+        if report.results and all(
             result.duration_seconds is not None for result in report.results
         ):
             duration = sum(
@@ -814,17 +937,8 @@ class Reporter:
                 ),
                 start=Decimal(0),
             )
-            suite.set(
-                "time",
-                _junit_time(duration),
-            )
-
-        ElementTree.indent(suite, space="  ")
-        return (
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            + ElementTree.tostring(suite, encoding="unicode")
-            + "\n"
-        )
+            return _junit_time(duration)
+        return None
 
 
 _DEFAULT_GENERATE_MARKDOWN = Reporter.generate_markdown
