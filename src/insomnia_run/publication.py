@@ -229,11 +229,11 @@ class _PoolKey:
 
 
 def _has_control_chars(value: str) -> bool:
-    return any(ord(c) < 32 or ord(c) == 127 for c in value)
+    return any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F for c in value)
 
 
 def _has_whitespace_or_control_chars(value: str) -> bool:
-    return any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)
+    return any(c.isspace() or ord(c) < 32 or 0x7F <= ord(c) <= 0x9F for c in value)
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -447,12 +447,18 @@ class _PooledHttpsTransport:
         self.close()
 
     def close(self) -> None:
+        first_error: Exception | None = None
         while self._conns:
             _, conn = self._conns.popitem()
             try:
                 conn.close()
             except OSError:
                 pass
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
 
     def _get_ssl_context(
         self, cert_file: str | None, cert_dir: str | None
@@ -792,7 +798,7 @@ def _publish(
         r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", context.repository
     ):
         raise ValueError("Invalid repository.")
-    if _has_control_chars(token):
+    if not token or any(not (0x21 <= ord(c) <= 0x7E) for c in token):
         raise ValueError("Invalid publication token.")
     api = github_api_url(context.server_url)
     headers = {

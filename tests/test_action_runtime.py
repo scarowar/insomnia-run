@@ -1199,3 +1199,63 @@ def test_read_action_report_enforces_regular_file_and_raw_output_guards(tmp_path
     assert loaded is not None
     assert loaded is not report_with_raw
     assert loaded.raw_output is None
+
+
+def test_oversized_report_json_fails_without_model_validation(tmp_path, monkeypatch):
+    from insomnia_run.models import InsoResult, InsoRunReport, InsoStatus
+
+    (tmp_path / "report.md").write_text("# report\n", encoding="utf-8")
+    (tmp_path / "junit.xml").write_text("<testsuite/>\n", encoding="utf-8")
+    report = InsoRunReport(
+        plan_end=1,
+        results=[InsoResult(id=1, status=InsoStatus.PASS, description="ok")],
+    )
+    json_file = tmp_path / "report.json"
+    json_file.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    monkeypatch.setattr(action_runtime, "_MAX_REPORT_FILE_BYTES", 16)
+
+    def _forbidden(_payload):
+        raise AssertionError("model_validate_json must not run on oversized payload")
+
+    monkeypatch.setattr(InsoRunReport, "model_validate_json", staticmethod(_forbidden))
+    loaded, _, _, code = action_runtime._read_action_report({}, tmp_path, 0)
+    assert loaded is None
+    assert code == 2
+
+
+def test_non_regular_markdown_and_junit_fail_closed(tmp_path):
+    from insomnia_run.models import InsoResult, InsoRunReport, InsoStatus
+
+    report = InsoRunReport(
+        plan_end=1,
+        results=[InsoResult(id=1, status=InsoStatus.PASS, description="ok")],
+    )
+    (tmp_path / "report.json").write_text(
+        report.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    real_md = tmp_path / "real.md"
+    real_md.write_text("# external\n", encoding="utf-8")
+    (tmp_path / "report.md").symlink_to(real_md)
+    (tmp_path / "junit.xml").write_text("<testsuite/>\n", encoding="utf-8")
+
+    loaded, _, markdown, code = action_runtime._read_action_report({}, tmp_path, 0)
+    assert loaded is not None
+    assert markdown == ""
+    assert code == 2
+
+    (tmp_path / "report.md").unlink()
+    (tmp_path / "report.md").write_text("# ok\n", encoding="utf-8")
+    real_junit = tmp_path / "real.xml"
+    real_junit.write_text("<testsuite/>\n", encoding="utf-8")
+    junit_link = tmp_path / "junit.xml"
+    junit_link.unlink()
+    junit_link.symlink_to(real_junit)
+    dest = tmp_path / "copied-junit.xml"
+    _, copy_code = action_runtime._copy_junit_report(
+        {"RUNNER_TEMP": str(tmp_path), "JUNIT_OUTPUT_FILE": str(dest)},
+        tmp_path,
+        report,
+        0,
+    )
+    assert copy_code == 2
+    assert not dest.exists()

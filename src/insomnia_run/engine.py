@@ -28,6 +28,8 @@ _MSG_UNABLE_TO_EXECUTE = (
 _MSG_LEGACY_VERBOSE = "Legacy run-test does not support --verbose because script logs can spoof TAP results."
 _MSG_INVALID_CONFIG = "Invalid Inso configuration. Check command options."
 _KEY_RAW_OUTPUT = "raw_output"
+_REPLACE_ERRORS = "replace"
+_UTF8 = "utf-8"
 
 
 class InsoStartupError(RuntimeError):
@@ -72,8 +74,8 @@ def _echo(message: str, *, err: bool = False, nl: bool = True) -> None:
         stream.write(output)
     except UnicodeEncodeError:
         encoding = getattr(stream, "encoding", None) or "ascii"
-        safe_output = output.encode(encoding, errors="replace").decode(
-            encoding, errors="replace"
+        safe_output = output.encode(encoding, errors=_REPLACE_ERRORS).decode(
+            encoding, errors=_REPLACE_ERRORS
         )
         stream.write(safe_output)
     stream.flush()
@@ -280,22 +282,41 @@ def emit_annotations(report: InsoRunReport, *, err: bool) -> None:
 
 
 _DEFAULT_REDACT_REPORT = Redactor.redact_report
+_RAW_OUTPUT_LIMIT_BYTES = 1024 * 1024
+
+
+def _truncate_utf8_tail(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    safe = text.translate(_SURROGATE_MAP) if not text.isascii() else text
+    encoded = safe.encode(_UTF8, errors=_REPLACE_ERRORS)
+    if len(encoded) <= limit:
+        return safe
+    return encoded[-limit:].decode(_UTF8, errors="ignore")
+
+
+_SURROGATE_MAP = dict.fromkeys(range(0xD800, 0xE000), 0xFFFD)
 
 
 def _redact_report(
     report: InsoRunReport, redactor: Redactor, *, in_place: bool
 ) -> InsoRunReport:
-    if (
+    use_in_place = (
         in_place
         and getattr(redactor.redact_report, "__func__", None) is _DEFAULT_REDACT_REPORT
-    ):
-        redacted = redactor.redact_report(report, in_place=True)
-    else:
-        redacted = redactor.redact_report(report)
+    )
+    redacted = (
+        redactor.redact_report(report, in_place=True)
+        if use_in_place
+        else redactor.redact_report(report)
+    )
     if redacted.raw_output:
-        redacted.raw_output = redacted.raw_output.encode("utf-8")[
-            -1024 * 1024 :
-        ].decode("utf-8", errors="ignore")
+        truncated = _truncate_utf8_tail(redacted.raw_output, _RAW_OUTPUT_LIMIT_BYTES)
+        if truncated != redacted.raw_output:
+            if not use_in_place and redacted is report:
+                redacted = redacted.model_copy(update={_KEY_RAW_OUTPUT: truncated})
+            else:
+                redacted.raw_output = truncated
     return redacted
 
 
@@ -399,6 +420,7 @@ def execute_run(
         verified_version=verified_version,
         redactor=redactor,
         capture_raw=capture_raw,
+        environ=environ,
     )
     try:
         report = execute_report(

@@ -25,6 +25,7 @@ _JUNIT_OUTPUT_FILE_ENV = "JUNIT_OUTPUT_FILE"
 _KEEP_FILE_ENV = "KEEP_FILE"
 _COMMAND_COLLECTION = "collection"
 _MAX_REPORT_JSON_BYTES = 64 * 1024 * 1024
+_MAX_REPORT_FILE_BYTES = 128 * 1024 * 1024
 _JSON_REPORT = "report.json"
 _MARKDOWN_REPORT = "report.md"
 _JUNIT_REPORT = "junit.xml"
@@ -223,10 +224,12 @@ def _artifact_options_valid(env: dict[str, str]) -> bool:
 
 
 def _read_raw_markdown(markdown_file: Path) -> str:
-    if not markdown_file.is_file():
+    try:
+        return _read_regular_bytes(
+            markdown_file, max_bytes=_MAX_REPORT_FILE_BYTES
+        ).decode(_UTF8)
+    except FileNotFoundError:
         return ""
-    with markdown_file.open(encoding=_UTF8, newline="") as handle:
-        return handle.read()
 
 
 def _required_report_files(
@@ -240,7 +243,7 @@ def _required_report_files(
     return required_files
 
 
-def _read_regular_bytes(path: Path) -> bytes:
+def _read_regular_bytes(path: Path, *, max_bytes: int | None = None) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
@@ -249,9 +252,17 @@ def _read_regular_bytes(path: Path) -> bytes:
         os.close(fd)
         raise
     with stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        file_stat = os.fstat(stream.fileno())
+        if not stat.S_ISREG(file_stat.st_mode):
             raise ValueError("Report file must be a regular file.")
-        return stream.read()
+        if max_bytes is None:
+            return stream.read()
+        if file_stat.st_size > max_bytes:
+            raise ValueError("Report file exceeds maximum size.")
+        data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("Report file exceeds maximum size.")
+        return data
 
 
 def _outcome_matches_disk(
@@ -282,7 +293,7 @@ def _read_action_report(
     include_raw = _env_bool(env, _INCLUDE_RAW_ENV)
     if json_file.is_file():
         try:
-            raw_bytes = _read_regular_bytes(json_file)
+            raw_bytes = _read_regular_bytes(json_file, max_bytes=_MAX_REPORT_FILE_BYTES)
             if outcome is not None and _outcome_matches_disk(
                 outcome, raw_bytes, include_raw=include_raw
             ):
@@ -296,7 +307,11 @@ def _read_action_report(
             code = 2
     else:
         code = max(code, 2)
-    markdown = _read_raw_markdown(markdown_file)
+    try:
+        markdown = _read_raw_markdown(markdown_file)
+    except (OSError, ValueError):
+        markdown = ""
+        code = 2
     if any(
         not path.is_file()
         for path in _required_report_files(env, report_dir, markdown_file)
@@ -322,9 +337,12 @@ def _copy_junit_report(
         from .report_files import write_report_file
 
         try:
+            junit_text = _read_regular_bytes(
+                junit, max_bytes=_MAX_REPORT_FILE_BYTES
+            ).decode(_UTF8)
             junit = write_report_file(
                 env[_JUNIT_OUTPUT_FILE_ENV],
-                junit.read_text(encoding=_UTF8),
+                junit_text,
                 environ=env,
                 other_paths=[report_dir / name for name in _REPORT_FILES],
             )
