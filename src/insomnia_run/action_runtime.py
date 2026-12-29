@@ -21,7 +21,9 @@ from .runner import InsoConfigurationError
 _UTF8 = "utf-8"
 _INCLUDE_RAW_ENV = "INCLUDE_RAW_OUTPUT"
 _JUNIT_REPORT_ENV = "JUNIT_REPORT"
+_JUNIT_OUTPUT_FILE_ENV = "JUNIT_OUTPUT_FILE"
 _KEEP_FILE_ENV = "KEEP_FILE"
+_COMMAND_COLLECTION = "collection"
 _MAX_REPORT_JSON_BYTES = 64 * 1024 * 1024
 _JSON_REPORT = "report.json"
 _MARKDOWN_REPORT = "report.md"
@@ -98,8 +100,8 @@ _BOOLEAN_INPUTS = (
 
 
 def _validate_inputs(env: dict[str, str]) -> None:
-    command = env.get("COMMAND", "collection")
-    if command not in {"collection", "test"}:
+    command = env.get("COMMAND", _COMMAND_COLLECTION)
+    if command not in {_COMMAND_COLLECTION, "test"}:
         raise ValueError("Invalid command. Must be collection or test.")
     output_format = env.get("OUTPUT_FORMAT", "").lower()
     if output_format not in {"", "json"}:
@@ -115,13 +117,13 @@ def _validate_inputs(env: dict[str, str]) -> None:
         else ("TEST_NAME_PATTERN",)
     )
     unsupported = [variable for variable in incompatible if env.get(variable)]
-    if command == "collection" and _env_bool(env, _KEEP_FILE_ENV):
+    if command == _COMMAND_COLLECTION and _env_bool(env, _KEEP_FILE_ENV):
         unsupported.append(_KEEP_FILE_ENV)
     if unsupported:
         names = ", ".join(
             variable.lower().replace("_", "-") for variable in unsupported
         )
-        supported = "collection" if command == "test" else "test"
+        supported = _COMMAND_COLLECTION if command == "test" else "test"
         raise ValueError(
             f"Unsupported inputs for command {command}: {names}. "
             f"These inputs are {supported}-only. Remove them or use command: {supported}."
@@ -129,12 +131,12 @@ def _validate_inputs(env: dict[str, str]) -> None:
 
 
 def _action_options(env: dict[str, str]) -> InsoCollectionOptions | InsoTestOptions:
-    command = env.get("COMMAND", "collection")
+    command = env.get("COMMAND", _COMMAND_COLLECTION)
     valued = {
         **_COMMON,
         **(
             _COLLECTION
-            if command == "collection"
+            if command == _COMMAND_COLLECTION
             else {"TEST_NAME_PATTERN": "test_name_pattern"}
         ),
     }
@@ -149,7 +151,7 @@ def _action_options(env: dict[str, str]) -> InsoCollectionOptions | InsoTestOpti
             for key in ("BAIL", "DISABLE_CERT_VALIDATION", "VERBOSE")
         },
     )
-    if command == "collection":
+    if command == _COMMAND_COLLECTION:
         pairs = [pair for pair in env.get("ENV_VAR", "").splitlines() if pair]
         if any("=" not in pair for pair in pairs):
             raise ValueError("Invalid env-var format. Expected KEY=VALUE.")
@@ -315,13 +317,13 @@ def _copy_junit_report(
         _env_bool(env, _JUNIT_REPORT_ENV, default=True)
         and junit.is_file()
         and report
-        and env.get("JUNIT_OUTPUT_FILE")
+        and env.get(_JUNIT_OUTPUT_FILE_ENV)
     ):
         from .report_files import write_report_file
 
         try:
             junit = write_report_file(
-                env["JUNIT_OUTPUT_FILE"],
+                env[_JUNIT_OUTPUT_FILE_ENV],
                 junit.read_text(encoding=_UTF8),
                 environ=env,
                 other_paths=[report_dir / name for name in _REPORT_FILES],
@@ -468,13 +470,13 @@ def run_action(env: dict[str, str]) -> int:
         tempfile.mkdtemp(prefix="insomnia-run-reports.", dir=env["RUNNER_TEMP"])
     )
     try:
-        if env.get("JUNIT_OUTPUT_FILE") and _env_bool(
+        if env.get(_JUNIT_OUTPUT_FILE_ENV) and _env_bool(
             env, _JUNIT_REPORT_ENV, default=True
         ):
             from .report_files import validate_destination
 
             validate_destination(
-                env["JUNIT_OUTPUT_FILE"],
+                env[_JUNIT_OUTPUT_FILE_ENV],
                 environ=env,
                 other_paths=[report_dir / name for name in _REPORT_FILES],
             )
