@@ -20,15 +20,14 @@ from .runner import InsoConfigurationError
 
 _UTF8 = "utf-8"
 _INCLUDE_RAW_ENV = "INCLUDE_RAW_OUTPUT"
+_JUNIT_REPORT_ENV = "JUNIT_REPORT"
+_KEEP_FILE_ENV = "KEEP_FILE"
 _MAX_REPORT_JSON_BYTES = 64 * 1024 * 1024
 _JSON_REPORT = "report.json"
 _MARKDOWN_REPORT = "report.md"
 _JUNIT_REPORT = "junit.xml"
 _RAW_REPORT = "raw.txt"
 _REPORT_FILES = (_JUNIT_REPORT, _JSON_REPORT, _MARKDOWN_REPORT, _RAW_REPORT)
-
-
-_JUNIT_REPORT_ENV = "JUNIT_REPORT"
 _EMPTY_REPORT_OUTPUTS: dict[str, str] = {
     "report-directory": "",
     "json-file": "",
@@ -91,7 +90,7 @@ _BOOLEAN_INPUTS = (
     "VERBOSE",
     "PROGRESS",
     "ANNOTATIONS",
-    "KEEP_FILE",
+    _KEEP_FILE_ENV,
     _INCLUDE_RAW_ENV,
     _JUNIT_REPORT_ENV,
     "UPLOAD_ARTIFACT",
@@ -116,8 +115,8 @@ def _validate_inputs(env: dict[str, str]) -> None:
         else ("TEST_NAME_PATTERN",)
     )
     unsupported = [variable for variable in incompatible if env.get(variable)]
-    if command == "collection" and _env_bool(env, "KEEP_FILE"):
-        unsupported.append("KEEP_FILE")
+    if command == "collection" and _env_bool(env, _KEEP_FILE_ENV):
+        unsupported.append(_KEEP_FILE_ENV)
     if unsupported:
         names = ", ".join(
             variable.lower().replace("_", "-") for variable in unsupported
@@ -162,7 +161,7 @@ def _action_options(env: dict[str, str]) -> InsoCollectionOptions | InsoTestOpti
             ),
         )
         return InsoCollectionOptions.model_validate(values)
-    values["keep_file"] = _env_bool(env, "KEEP_FILE")
+    values["keep_file"] = _env_bool(env, _KEEP_FILE_ENV)
     return InsoTestOptions.model_validate(values)
 
 

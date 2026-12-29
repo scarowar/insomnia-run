@@ -1,6 +1,6 @@
 import os
 import signal
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 import re
 import tempfile
@@ -201,53 +201,62 @@ def _wait_for_inso(
     return _read_captures(streams)
 
 
+def _flag_truthy(cmd: list[str], flag: str, value: object) -> None:
+    if value:
+        cmd.append(flag)
+
+
+def _flag_if_truthy(cmd: list[str], flag: str, value: object) -> None:
+    if value:
+        cmd.extend((flag, str(value)))
+
+
+def _flag_if_not_none(cmd: list[str], flag: str, value: object) -> None:
+    if value is not None:
+        cmd.extend((flag, str(value)))
+
+
+def _flag_each(cmd: list[str], flag: str, value: object) -> None:
+    if isinstance(value, list):
+        for entry in value:
+            cmd.extend((flag, entry))
+
+
 _COMMON_CLI_SPECS = (
-    ("environment", "--env", "truthy"),
-    ("request_timeout", "--requestTimeout", "not_none"),
-    ("disable_cert_validation", "--disableCertValidation", "bool"),
-    ("https_proxy", "--httpsProxy", "truthy"),
-    ("http_proxy", "--httpProxy", "truthy"),
-    ("no_proxy", "--noProxy", "truthy"),
-    ("data_folders", "--dataFolders", "list"),
-    ("verbose", "--verbose", "bool"),
+    ("environment", "--env", _flag_if_truthy),
+    ("request_timeout", "--requestTimeout", _flag_if_not_none),
+    ("disable_cert_validation", "--disableCertValidation", _flag_truthy),
+    ("https_proxy", "--httpsProxy", _flag_if_truthy),
+    ("http_proxy", "--httpProxy", _flag_if_truthy),
+    ("no_proxy", "--noProxy", _flag_if_truthy),
+    ("data_folders", "--dataFolders", _flag_each),
+    ("verbose", "--verbose", _flag_truthy),
 )
 _COLLECTION_CLI_PREFIX_SPECS = (
-    ("request_name_pattern", "--requestNamePattern", "truthy"),
-    ("item", "--item", "list"),
-    ("globals", "--globals", "truthy"),
-    ("delay_request", "--delay-request", "not_none"),
+    ("request_name_pattern", "--requestNamePattern", _flag_if_truthy),
+    ("item", "--item", _flag_each),
+    ("globals", "--globals", _flag_if_truthy),
+    ("delay_request", "--delay-request", _flag_if_not_none),
 )
 _COLLECTION_CLI_SUFFIX_SPECS = (
-    ("iteration_count", "--iteration-count", "truthy"),
-    ("iteration_data", "--iteration-data", "truthy"),
-    ("bail", "--bail", "bool"),
+    ("iteration_count", "--iteration-count", _flag_if_truthy),
+    ("iteration_data", "--iteration-data", _flag_if_truthy),
+    ("bail", "--bail", _flag_truthy),
 )
 _TEST_CLI_SPECS = (
-    ("test_name_pattern", "--testNamePattern", "truthy"),
-    ("bail", "--bail", "bool"),
-    ("keep_file", "--keepFile", "bool"),
+    ("test_name_pattern", "--testNamePattern", _flag_if_truthy),
+    ("bail", "--bail", _flag_truthy),
+    ("keep_file", "--keepFile", _flag_truthy),
 )
 
 
 def _extend_cli_flags(
     cmd: list[str],
     options: InsoCollectionOptions | InsoTestOptions,
-    specs: tuple[tuple[str, str, str], ...],
+    specs: tuple[tuple[str, str, Callable[[list[str], str, object], None]], ...],
 ) -> None:
-    for attr, flag, kind in specs:
-        value = getattr(options, attr)
-        if kind == "bool":
-            if value:
-                cmd.append(flag)
-        elif kind == "list":
-            if value:
-                for entry in value:
-                    cmd.extend((flag, entry))
-        elif kind == "not_none":
-            if value is not None:
-                cmd.extend((flag, str(value)))
-        elif value:
-            cmd.extend((flag, str(value)))
+    for attr, flag, emit in specs:
+        emit(cmd, flag, getattr(options, attr))
 
 
 class InsoConfigurationError(ValueError):
