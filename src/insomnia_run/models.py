@@ -297,7 +297,7 @@ def _try_enum_value(enum_cls: type[Enum], by_value: dict[Any, Enum], value: Any)
 
 
 def _make_enum(enum_cls: type[Enum]) -> _FieldValidator:
-    by_value = {member.value: member for member in enum_cls}
+    by_value = {member.value: member for member in enum_cls.__members__.values()}
 
     def _validate(
         value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
