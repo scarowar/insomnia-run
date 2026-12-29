@@ -390,28 +390,6 @@ def _atomic_binary_staging(
                 pass
 
 
-def _try_hardlink_binary(
-    parent: int,
-    staged: str,
-    source_fd: int,
-    link_from: tuple[int, str, os.stat_result],
-) -> bool:
-    src_parent_fd, src_name, src_stat = link_from
-    if (src_stat.st_mode & 0o777) != 0o700:
-        return False
-    if not os.path.samestat(src_stat, os.fstat(source_fd)):
-        raise ValueError("Verified binary changed before linking")
-    try:
-        os.link(src_name, staged, src_dir_fd=src_parent_fd, dst_dir_fd=parent)
-    except OSError:
-        return False
-    linked_stat = os.stat(staged, dir_fd=parent, follow_symlinks=False)
-    if not os.path.samestat(src_stat, linked_stat):
-        os.unlink(staged, dir_fd=parent)
-        raise ValueError("Staged binary link did not match verified source")
-    return True
-
-
 def _hash_or_copy(
     source: BinaryIO,
     expected: str,
@@ -442,21 +420,14 @@ def staged_verified_binary_file(
     binary_name: str = "inso",
     max_bytes: int = MAX_ARCHIVE_BYTES,
     parent_fd: int | None = None,
-    link_from: tuple[int, str, os.stat_result] | None = None,
 ) -> Iterator[Callable[[], Path]]:
-    """Verify binary SHA-256 and yield an atomic commit callable (hardlink or copy)."""
+    """Copy a binary into a private staged inode, verify SHA-256, and yield commit."""
     expected = require_digest(expected_digest)
     with _atomic_binary_staging(destination, binary_name, parent_fd) as (
         parent,
         staged,
         commit,
     ):
-        if link_from is not None:
-            _hash_or_copy(source, expected, max_bytes)
-            if _try_hardlink_binary(parent, staged, source.fileno(), link_from):
-                yield commit
-                return
-            source.seek(0)
         fd = os.open(
             staged,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0),

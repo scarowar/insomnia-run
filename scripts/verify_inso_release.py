@@ -180,14 +180,8 @@ def _try_cache_hit(
             return False
         try:
             if is_binary:
-                src_stat = os.fstat(source.fileno())
                 commit = stack.enter_context(
-                    staged_verified_binary_file(
-                        source,
-                        digest,
-                        args.install_dir,
-                        link_from=(parent, entry_name, src_stat),
-                    )
+                    staged_verified_binary_file(source, digest, args.install_dir)
                 )
                 require_directory_identity(args.cache_directory, parent)
                 commit()
@@ -226,16 +220,14 @@ def _commit_verified_binary(
     require_directory_identity(args.cache_directory, parent)
     cache_commit()
     if args.install_dir is not None:
-        with regular_file(Path(_INSO_BINARY_NAME), dir_fd=parent) as source:
-            src_stat = os.fstat(source.fileno())
-            with staged_verified_binary_file(
-                source,
-                binary_digest,
-                args.install_dir,
-                link_from=(parent, _INSO_BINARY_NAME, src_stat),
-            ) as commit:
-                require_directory_identity(args.cache_directory, parent)
-                commit()
+        with (
+            regular_file(Path(_INSO_BINARY_NAME), dir_fd=parent) as source,
+            staged_verified_binary_file(
+                source, binary_digest, args.install_dir
+            ) as commit,
+        ):
+            require_directory_identity(args.cache_directory, parent)
+            commit()
     _unlink_legacy_archive(parent)
 
 

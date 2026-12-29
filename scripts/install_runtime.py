@@ -111,6 +111,8 @@ class _ReadOnlyStream:
         self._stream = stream
 
     def __getattr__(self, name: str) -> Any:
+        if name in {"getbuffer", "detach", "fileno", "raw"}:
+            raise io.UnsupportedOperation(_NOT_WRITABLE)
         return getattr(self._stream, name)
 
     def writable(self) -> bool:
@@ -418,7 +420,17 @@ def _invoke_verified_callback(
         if not os.path.samestat(os.fstat(ro_stream.fileno()), os.fstat(output_fd)):
             raise ValueError("Download staging file changed before extraction")
         with snapshot_verified_fileobj(ro_stream, expected_sha256) as verified_stream:
-            on_verified_stream(cast(BinaryIO, _ReadOnlyStream(verified_stream)))
+            snapshot_name = getattr(verified_stream, "name", None)
+            if isinstance(snapshot_name, (str, os.PathLike)):
+                with regular_file(Path(snapshot_name)) as ro_snapshot:
+                    if not os.path.samestat(
+                        os.fstat(ro_snapshot.fileno()),
+                        os.fstat(verified_stream.fileno()),
+                    ):
+                        raise ValueError("Download snapshot changed before extraction")
+                    on_verified_stream(cast(BinaryIO, _ReadOnlyStream(ro_snapshot)))
+            else:
+                on_verified_stream(cast(BinaryIO, _ReadOnlyStream(verified_stream)))
 
 
 def download_archive(

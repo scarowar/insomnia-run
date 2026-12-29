@@ -938,6 +938,9 @@ def test_download_archive_callback_uses_sealed_memory_stream_despite_disk_rewrit
     def on_stream(stream):
         observed["writable"] = stream.writable()
         observed["data"] = stream.read()
+        for blocked in ("getbuffer", "fileno", "detach", "raw"):
+            with pytest.raises(io.UnsupportedOperation):
+                getattr(stream, blocked)()
         with pytest.raises(io.UnsupportedOperation):
             stream.write(b"x")
         with pytest.raises(io.UnsupportedOperation):
@@ -973,6 +976,9 @@ def test_download_archive_overflow_callback_receives_read_only_stream(
     def on_stream(stream):
         observed["writable"] = stream.writable()
         observed["data"] = stream.read()
+        for blocked in ("getbuffer", "fileno", "detach", "raw"):
+            with pytest.raises(io.UnsupportedOperation):
+                getattr(stream, blocked)()
         with pytest.raises(io.UnsupportedOperation):
             stream.write(b"x")
         with pytest.raises(io.UnsupportedOperation):
@@ -1510,14 +1516,11 @@ def test_legacy_archive_wrong_binary_digest_falls_back_online(tmp_path, monkeypa
     assert called == [True]
 
 
-def test_staged_verified_binary_hardlinks_same_fs_and_falls_back(tmp_path, monkeypatch):
-    import errno
-    import os
-
+def test_staged_verified_binary_isolates_cache_inode_from_in_place_rewrite(tmp_path):
     cache_dir = tmp_path / "cache"
     install_dir = tmp_path / "bin"
     cache_dir.mkdir()
-    payload = b"verified-hardlink-binary"
+    payload = b"verified-isolated-binary"
     digest = hashlib.sha256(payload).hexdigest()
     cached = cache_dir / "inso"
     cached.write_bytes(payload)
@@ -1526,85 +1529,13 @@ def test_staged_verified_binary_hardlinks_same_fs_and_falls_back(tmp_path, monke
     with (
         runtime_bundle.open_directory(cache_dir) as src_fd,
         runtime_bundle.regular_file(Path("inso"), dir_fd=src_fd) as src,
+        runtime_bundle.staged_verified_binary_file(src, digest, install_dir) as commit,
     ):
-        src_stat = os.fstat(src.fileno())
-        with runtime_bundle.staged_verified_binary_file(
-            src, digest, install_dir, link_from=(src_fd, "inso", src_stat)
-        ) as commit:
-            target = commit()
-    assert target.read_bytes() == payload
-    assert target.stat().st_ino == cached.stat().st_ino
-    assert (target.stat().st_mode & 0o777) == 0o700
+        with cached.open("r+b") as writer:
+            writer.write(b"mutated-after-stage!!")
+            writer.flush()
+        target = commit()
 
-    # Cross-device OSError falls back to streaming copy cleanly.
-    fallback_dir = tmp_path / "bin_exdev"
-
-    def fail_link(*_args, **_kwargs):
-        raise OSError(errno.EXDEV, "cross-device link")
-
-    monkeypatch.setattr(runtime_bundle.os, "link", fail_link)
-    with (
-        runtime_bundle.open_directory(cache_dir) as src_fd,
-        runtime_bundle.regular_file(Path("inso"), dir_fd=src_fd) as src,
-    ):
-        src_stat = os.fstat(src.fileno())
-        with runtime_bundle.staged_verified_binary_file(
-            src, digest, fallback_dir, link_from=(src_fd, "inso", src_stat)
-        ) as commit:
-            copied = commit()
-    assert copied.read_bytes() == payload
-    assert copied.stat().st_ino != cached.stat().st_ino
-    assert (copied.stat().st_mode & 0o777) == 0o700
-
-
-def test_staged_verified_binary_rejects_tampered_source_before_hardlink(tmp_path):
-    import os
-
-    cache_dir = tmp_path / "cache"
-    install_dir = tmp_path / "bin"
-    cache_dir.mkdir()
-    cached = cache_dir / "inso"
-    cached.write_bytes(b"tampered")
-    cached.chmod(0o700)
-    expected = hashlib.sha256(b"real").hexdigest()
-
-    def _run():
-        with (
-            runtime_bundle.open_directory(cache_dir) as src_fd,
-            runtime_bundle.regular_file(Path("inso"), dir_fd=src_fd) as src,
-        ):
-            src_stat = os.fstat(src.fileno())
-            with runtime_bundle.staged_verified_binary_file(
-                src, expected, install_dir, link_from=(src_fd, "inso", src_stat)
-            ) as commit:
-                commit()
-
-    with pytest.raises(ValueError, match="SHA-256"):
-        _run()
-    assert not (install_dir / "inso").exists()
-
-
-def test_staged_verified_binary_non_0700_mode_copies_and_normalizes(tmp_path):
-    import os
-
-    cache_dir = tmp_path / "cache"
-    install_dir = tmp_path / "bin"
-    cache_dir.mkdir()
-    payload = b"mode-0755-binary"
-    digest = hashlib.sha256(payload).hexdigest()
-    cached = cache_dir / "inso"
-    cached.write_bytes(payload)
-    cached.chmod(0o755)
-
-    with (
-        runtime_bundle.open_directory(cache_dir) as src_fd,
-        runtime_bundle.regular_file(Path("inso"), dir_fd=src_fd) as src,
-    ):
-        src_stat = os.fstat(src.fileno())
-        with runtime_bundle.staged_verified_binary_file(
-            src, digest, install_dir, link_from=(src_fd, "inso", src_stat)
-        ) as commit:
-            target = commit()
     assert target.read_bytes() == payload
     assert target.stat().st_ino != cached.stat().st_ino
     assert (target.stat().st_mode & 0o777) == 0o700
