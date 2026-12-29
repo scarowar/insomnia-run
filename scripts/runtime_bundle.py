@@ -65,30 +65,32 @@ def _check_directory_permissions(
 
 
 def _anchor_candidates() -> list[Path]:
-    values = (os.environ.get(_RUNNER_TEMP_ENV, ""), tempfile.gettempdir())
-    candidates = [Path(os.path.abspath(value)) for value in values if value]
-    candidates.extend(path.resolve() for path in tuple(candidates))
-    candidates.extend(parent for path in tuple(candidates) for parent in path.parents)
-    return list(dict.fromkeys(candidates))
+    primary: list[Path] = []
+    for value in (os.environ.get(_RUNNER_TEMP_ENV, ""), tempfile.gettempdir()):
+        if value:
+            candidate = Path(os.path.abspath(value))
+            primary.append(candidate)
+            primary.append(candidate.resolve())
+    darwin_aliases = (
+        [Path(os.sep, "tmp"), Path(os.sep, "var", "tmp")]
+        if sys.platform == "darwin"
+        else []
+    )
+    parents = [parent for path in tuple(primary) for parent in path.parents]
+    return list(dict.fromkeys((*primary, *darwin_aliases, *parents)))
 
 
 def _directory_anchor(path: Path) -> tuple[Path, Path, bool]:
     absolute = Path(os.path.abspath(path))
     roots = _anchor_candidates()
-    if sys.platform == "darwin":
-        roots = [*roots, Path(os.sep, "tmp"), Path(os.sep, "var", "tmp")]
     root = Path(absolute.anchor)
     relative = absolute.relative_to(root)
-    matched: Path | None = None
     for candidate in roots:
         candidate = Path(os.path.abspath(candidate))
-        if absolute.is_relative_to(candidate) and (
-            matched is None or len(candidate.parts) > len(matched.parts)
-        ):
-            matched = candidate
-    if matched is not None:
-        root = matched.resolve(strict=True)
-        relative = absolute.relative_to(matched)
+        if absolute.is_relative_to(candidate):
+            root = candidate.resolve(strict=True)
+            relative = absolute.relative_to(candidate)
+            break
     temporary_anchor = root in {candidate.resolve() for candidate in roots}
     return root, relative, temporary_anchor
 

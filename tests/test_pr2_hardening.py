@@ -1,6 +1,7 @@
 """Regression tests for installer safety, macOS /tmp anchoring, and action.yml."""
 
 import argparse
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -152,13 +153,30 @@ def test_run_verify_file_checks_owner_mode_digest_and_symlink(tmp_path, monkeypa
             result = real_fstat(fd)
             return _ForeignStat(result) if stat.S_ISREG(result.st_mode) else result
 
+        def _unexpected_sha256(*_args, **_kwargs):
+            raise AssertionError("owner check must fail before hashing")
+
         monkeypatch.setattr(os, "fstat", _fake_fstat)
+        monkeypatch.setattr(hashlib, "sha256", _unexpected_sha256)
         with pytest.raises(SystemExit) as owner_exc:
             verify_inso_release._run_verify_file(good_args, parser, "13.3.1")
         assert owner_exc.value.code == 1
-        monkeypatch.setattr(os, "fstat", real_fstat)
+        monkeypatch.undo()
+        monkeypatch.setenv("RUNNER_TEMP", str(runner))
+        monkeypatch.setattr(verify_inso_release, "MANIFEST", manifest_path)
+
+    real_binary = bin_dir / "real-inso"
+    real_binary.write_bytes(_BINARY_CONTENT)
+    real_binary.chmod(0o700)
+    binary.unlink()
+    binary.symlink_to(real_binary)
+    with pytest.raises(OSError) as symlink_exc:
+        verify_inso_release._run_verify_file(good_args, parser, "13.3.1")
+    assert symlink_exc.value.errno == errno.ELOOP
+    binary.unlink()
 
     binary.write_bytes(b"tampered")
+    binary.chmod(0o700)
     with pytest.raises(SystemExit) as sha_exc:
         verify_inso_release._run_verify_file(good_args, parser, "13.3.1")
     assert sha_exc.value.code == 1
@@ -226,6 +244,46 @@ def test_darwin_directory_anchor_prefers_var_tmp_over_var_parent(monkeypatch):
     assert temporary_anchor is True
 
 
+def test_open_directory_rejects_writable_or_symlink_below_runner_temp(
+    tmp_path, monkeypatch
+):
+    safe = tmp_path / "safe"
+    shared = safe / "shared"
+    tmp_dir = shared / "tmp"
+    tmp_dir.mkdir(parents=True)
+    safe.chmod(0o700)
+    shared.chmod(0o700)
+    tmp_dir.chmod(0o700)
+    monkeypatch.setenv("RUNNER_TEMP", str(safe))
+    monkeypatch.setattr(runtime_bundle.tempfile, "gettempdir", lambda: str(tmp_dir))
+
+    with runtime_bundle.open_directory(tmp_dir / "work", create=True):
+        pass
+
+    shared.chmod(0o777)
+    try:
+        with (
+            pytest.raises(ValueError, match="writable"),
+            runtime_bundle.open_directory(tmp_dir / "work"),
+        ):
+            pass
+    finally:
+        shared.chmod(0o700)
+
+    target = tmp_path / "target"
+    target_tmp = target / "tmp"
+    target_tmp.mkdir(parents=True)
+    target.chmod(0o700)
+    target_tmp.chmod(0o700)
+    link_shared = safe / "link_shared"
+    link_shared.symlink_to(target)
+    monkeypatch.setattr(
+        runtime_bundle.tempfile, "gettempdir", lambda: str(link_shared / "tmp")
+    )
+    with pytest.raises(OSError), runtime_bundle.open_directory(link_shared / "tmp"):
+        pass
+
+
 @pytest.mark.parametrize(
     ("var_name", "expected_msg"),
     [
@@ -250,6 +308,28 @@ def test_check_uv_validates_all_boolean_inputs(tmp_path, var_name, expected_msg)
     result = _run_bash_step(step, tmp_path, **env)
     assert result.returncode != 0
     assert expected_msg in result.stdout
+
+    env[var_name] = " false"
+    ws_result = _run_bash_step(step, tmp_path, **env)
+    assert ws_result.returncode != 0
+    assert expected_msg in ws_result.stdout
+
+
+def test_check_uv_accepts_boolean_case_variants(tmp_path):
+    step = _load_step("Check uv")
+    result = _run_bash_step(
+        step,
+        tmp_path,
+        INSOMNIA_RUN_UV_VERSION="0.13.1",
+        OFFLINE_INSTALL="false",
+        CACHE_INSO="True",
+        PR_COMMENT="FALSE",
+        FAIL_ON_ERROR="True",
+        PYTHON_VERSION="system",
+        RUNTIME_BUNDLE="",
+        RUNTIME_BUNDLE_SHA256="",
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_check_for_failures_empty_exit_code_message(tmp_path):
@@ -355,16 +435,30 @@ def test_detect_and_verify_inso_trim_version_line(tmp_path, version_text):
     inso = fake_bin / "inso"
     inso.write_text(f"#!/bin/bash\nprintf '{version_text}\\n'\n", encoding="utf-8")
     inso.chmod(0o755)
+    detect_dir = tmp_path / "detect"
+    verify_dir = tmp_path / "verify"
+    detect_dir.mkdir()
+    verify_dir.mkdir()
     detect = _run_bash_step(
         _load_step("Detect Inso CLI"),
-        tmp_path,
+        detect_dir,
         PATH=f"{fake_bin}:/usr/bin:/bin",
         INSO_VERSION="13.3.1",
         INSO_ARCHIVE="",
         INSO_SHA256="",
     )
     assert detect.returncode == 0, detect.stderr
-    assert "found=true" in (tmp_path / "output").read_text(encoding="utf-8")
+    assert "found=true" in (detect_dir / "output").read_text(encoding="utf-8")
+
+    verify = _run_bash_step(
+        _load_step("Verify Inso CLI"),
+        verify_dir,
+        PATH=f"{fake_bin}:/usr/bin:/bin",
+        INSO_VERSION="13.3.1",
+        USE_INSTALLED_INSO="false",
+    )
+    assert verify.returncode == 0, verify.stderr
+    assert "version=13.3.1" in (verify_dir / "output").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(

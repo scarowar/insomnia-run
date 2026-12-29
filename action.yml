@@ -255,9 +255,9 @@ runs:
       run: |
         set -euo pipefail
         [[ "$OFFLINE_INSTALL" == "true" || "$OFFLINE_INSTALL" == "false" ]] || { echo "::error::offline-install must be true or false."; exit 1; }
-        [[ "$CACHE_INSO" == "true" || "$CACHE_INSO" == "false" ]] || { echo "::error::cache-inso must be true or false."; exit 1; }
-        [[ "$PR_COMMENT" == "true" || "$PR_COMMENT" == "false" ]] || { echo "::error::pr-comment must be true or false."; exit 1; }
-        [[ "$FAIL_ON_ERROR" == "true" || "$FAIL_ON_ERROR" == "false" ]] || { echo "::error::fail-on-error must be true or false."; exit 1; }
+        case "$CACHE_INSO" in [Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]) ;; *) echo "::error::cache-inso must be true or false."; exit 1 ;; esac
+        case "$PR_COMMENT" in [Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]) ;; *) echo "::error::pr-comment must be true or false."; exit 1 ;; esac
+        case "$FAIL_ON_ERROR" in [Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]) ;; *) echo "::error::fail-on-error must be true or false."; exit 1 ;; esac
         [[ "$PYTHON_VERSION" == "system" || "$PYTHON_VERSION" == "3.14.8" ]] || { echo "::error::python-version must be system or 3.14.8."; exit 1; }
         if [[ -n "${RUNTIME_BUNDLE:-}" || -n "${RUNTIME_BUNDLE_SHA256:-}" ]]; then
           if [[ -z "${RUNTIME_BUNDLE:-}" || -z "${RUNTIME_BUNDLE_SHA256:-}" ]]; then
