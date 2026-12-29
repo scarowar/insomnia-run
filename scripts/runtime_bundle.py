@@ -75,14 +75,20 @@ def _anchor_candidates() -> list[Path]:
 def _directory_anchor(path: Path) -> tuple[Path, Path, bool]:
     absolute = Path(os.path.abspath(path))
     roots = _anchor_candidates()
+    if sys.platform == "darwin":
+        roots = [*roots, Path(os.sep, "tmp"), Path(os.sep, "var", "tmp")]
     root = Path(absolute.anchor)
     relative = absolute.relative_to(root)
+    matched: Path | None = None
     for candidate in roots:
         candidate = Path(os.path.abspath(candidate))
-        if absolute.is_relative_to(candidate):
-            root = candidate.resolve(strict=True)
-            relative = absolute.relative_to(candidate)
-            break
+        if absolute.is_relative_to(candidate) and (
+            matched is None or len(candidate.parts) > len(matched.parts)
+        ):
+            matched = candidate
+    if matched is not None:
+        root = matched.resolve(strict=True)
+        relative = absolute.relative_to(matched)
     temporary_anchor = root in {candidate.resolve() for candidate in roots}
     return root, relative, temporary_anchor
 

@@ -218,16 +218,31 @@ def _commit_verified_binary(
     cache_commit: Callable[[], Path],
     binary_digest: str,
 ) -> None:
-    require_directory_identity(args.cache_directory, parent)
-    cache_commit()
-    if args.install_dir is not None:
-        with (
-            regular_file(Path(_INSO_BINARY_NAME), dir_fd=parent) as source,
-            staged_verified_binary_file(
-                source, binary_digest, args.install_dir
-            ) as commit,
-        ):
+    with ExitStack() as stack:
+        install_fd: int | None = None
+        if args.install_dir is not None:
+            if args.install_dir.is_symlink():
+                raise ValueError("Inso destination must not be a symlink")
+            install_fd = stack.enter_context(
+                open_directory(args.install_dir, create=True)
+            )
+        require_directory_identity(args.cache_directory, parent)
+        cache_commit()
+        if args.install_dir is not None:
+            source = stack.enter_context(
+                regular_file(Path(_INSO_BINARY_NAME), dir_fd=parent)
+            )
+            commit = stack.enter_context(
+                staged_verified_binary_file(
+                    source,
+                    binary_digest,
+                    args.install_dir,
+                    parent_fd=install_fd,
+                )
+            )
             require_directory_identity(args.cache_directory, parent)
+            if install_fd is not None:
+                require_directory_identity(args.install_dir, install_fd)
             commit()
     _unlink_legacy_archive(parent)
 
@@ -281,14 +296,13 @@ def _download_and_stage_binary(
 def _try_install_legacy_archive(
     parent: int, args: argparse.Namespace, digest: str, binary_digest: str
 ) -> bool:
-    import tarfile
-    import zipfile
-
     archive = Path(_ARCHIVE_CACHE_NAME)
     try:
-        os.stat(archive, dir_fd=parent, follow_symlinks=False)
+        entry_stat = os.stat(archive, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
         return False
+    if not stat.S_ISREG(entry_stat.st_mode):
+        raise ValueError("Installer input must be a regular file")
     committing = False
     try:
         with (
@@ -311,7 +325,7 @@ def _try_install_legacy_archive(
                 raise
             _commit_verified_binary(parent, args, cache_commit, binary_digest)
         return True
-    except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile):
+    except (OSError, ValueError):
         if committing or args.offline_install:
             raise
         return False
@@ -393,6 +407,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def _run_verify_file(
     args: argparse.Namespace, parser: argparse.ArgumentParser, version: str
 ) -> None:
+    import hashlib
+
     _check_runner_paths(args.cache_directory, args.verify_file.parent)
     expected_digest(args.asset, MANIFEST, args.inso_sha256)
     binary_digest = expected_binary_digest(
@@ -401,11 +417,21 @@ def _run_verify_file(
     if not binary_digest:
         parser.exit(1, "")
     entry_name = args.verify_file.name
-    with open_directory(args.verify_file.parent) as parent_fd:
-        entry_stat = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
-        if not stat.S_ISREG(entry_stat.st_mode) or (entry_stat.st_mode & 0o022):
+    with ExitStack() as stack:
+        parent_fd = stack.enter_context(open_directory(args.verify_file.parent))
+        source = stack.enter_context(regular_file(Path(entry_name), dir_fd=parent_fd))
+        entry_stat = os.fstat(source.fileno())
+        if (
+            not stat.S_ISREG(entry_stat.st_mode)
+            or (entry_stat.st_mode & 0o022)
+            or (hasattr(os, "getuid") and entry_stat.st_uid not in (0, os.getuid()))
+        ):
             parser.exit(1, "")
-        if sha256_file(Path(entry_name), dir_fd=parent_fd) != binary_digest:
+        hasher = hashlib.sha256()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            hasher.update(chunk)
+        require_directory_identity(args.verify_file.parent, parent_fd)
+        if hasher.hexdigest() != binary_digest:
             parser.exit(1, "")
     print(version)
 

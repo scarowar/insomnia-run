@@ -14,6 +14,8 @@ import tempfile
 import tomllib
 from xml.etree import ElementTree  # nosec B405 # locally generated pytest XML only
 
+_UTF8 = "utf-8"
+
 
 _ACCEPTANCE_CREDENTIAL = "synthetic&credential+value"
 
@@ -97,9 +99,9 @@ def require_installed_wheel(root: Path) -> None:
     location = Path(insomnia_run.__file__).resolve()
     if location.is_relative_to(root / "src"):
         raise ValueError("Release validation must import the installed wheel.")
-    expected = tomllib.loads((root / "pyproject.toml").read_text())["project"][
-        "version"
-    ]
+    expected = tomllib.loads((root / "pyproject.toml").read_text(encoding=_UTF8))[
+        "project"
+    ]["version"]
     if version("insomnia-run") != expected:
         raise ValueError("Installed wheel version differs from the candidate.")
     source = root / "src" / "insomnia_run"
@@ -143,6 +145,7 @@ def render_gfm(markdown: str) -> str:
         ["gh", "api", "--method", "POST", "markdown", "--input", "-"],
         input=json.dumps({"text": markdown, "mode": "gfm"}),
         text=True,
+        encoding=_UTF8,
         capture_output=True,
         check=True,
     )
@@ -234,7 +237,7 @@ def validate_reports(output: Path) -> None:
         html = render_gfm(markdown)
         _require_rendered_identities(report, html)
         cases = list(ElementTree.fromstring(junit).iter("testcase"))  # nosec B314 # generated above
-        if len(cases) != report.total_tests or len(markdown.encode("utf-8")) > 60_000:
+        if len(cases) != report.total_tests or len(markdown.encode(_UTF8)) > 60_000:
             raise ValueError("Report evidence counts or Markdown size differ.")
         payload = report.model_dump_json(indent=2)
         # Rendered HTML can escape an already escaped Markdown or XML fragment.
@@ -249,16 +252,18 @@ def validate_reports(output: Path) -> None:
             ("xml", junit),
             ("html", html),
         ):
-            (output / f"{label}.{suffix}").write_text(contents, encoding="utf-8")
+            (output / f"{label}.{suffix}").write_text(contents, encoding=_UTF8)
         findings.append(
             {
                 "scenario": label,
                 "requests": len(counts),
                 "results": report.total_tests,
-                "markdown_bytes": len(markdown.encode("utf-8")),
+                "markdown_bytes": len(markdown.encode(_UTF8)),
             }
         )
-    (output / "report-checks.json").write_text(json.dumps(findings, indent=2) + "\n")
+    (output / "report-checks.json").write_text(
+        json.dumps(findings, indent=2) + "\n", encoding=_UTF8
+    )
 
 
 def validate(root: Path, output: Path) -> None:
@@ -298,7 +303,8 @@ def validate(root: Path, output: Path) -> None:
         json.dumps(
             {"version": version("insomnia-run"), "tests": count, "skipped": 0}, indent=2
         )
-        + "\n"
+        + "\n",
+        encoding=_UTF8,
     )
 
 

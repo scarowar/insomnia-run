@@ -246,12 +246,18 @@ runs:
       env:
         INSOMNIA_RUN_UV_VERSION: "0.13.1"
         OFFLINE_INSTALL: ${{ inputs.offline-install }}
+        CACHE_INSO: ${{ inputs.cache-inso }}
+        PR_COMMENT: ${{ inputs.pr-comment }}
+        FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
         PYTHON_VERSION: ${{ inputs.python-version }}
         RUNTIME_BUNDLE: ${{ inputs.runtime-bundle }}
         RUNTIME_BUNDLE_SHA256: ${{ inputs.runtime-bundle-sha256 }}
       run: |
         set -euo pipefail
         [[ "$OFFLINE_INSTALL" == "true" || "$OFFLINE_INSTALL" == "false" ]] || { echo "::error::offline-install must be true or false."; exit 1; }
+        [[ "$CACHE_INSO" == "true" || "$CACHE_INSO" == "false" ]] || { echo "::error::cache-inso must be true or false."; exit 1; }
+        [[ "$PR_COMMENT" == "true" || "$PR_COMMENT" == "false" ]] || { echo "::error::pr-comment must be true or false."; exit 1; }
+        [[ "$FAIL_ON_ERROR" == "true" || "$FAIL_ON_ERROR" == "false" ]] || { echo "::error::fail-on-error must be true or false."; exit 1; }
         [[ "$PYTHON_VERSION" == "system" || "$PYTHON_VERSION" == "3.14.8" ]] || { echo "::error::python-version must be system or 3.14.8."; exit 1; }
         if [[ -n "${RUNTIME_BUNDLE:-}" || -n "${RUNTIME_BUNDLE_SHA256:-}" ]]; then
           if [[ -z "${RUNTIME_BUNDLE:-}" || -z "${RUNTIME_BUNDLE_SHA256:-}" ]]; then
@@ -373,9 +379,16 @@ runs:
           echo "found=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
-        if command -v inso &> /dev/null; then
-          if version_output="$(inso --version 2>&1)" && [[ "$version_output" =~ ([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?) ]]; then
-            installed_version="${BASH_REMATCH[1]}"
+        if [[ -z "${INSO_SHA256:-}" ]] && command -v inso &> /dev/null; then
+          if version_output="$(inso --version 2>&1)" && version_line="$(printf '%s\n' "$version_output" | awk 'NF { line=$0 } END { print line }')"; then
+            version_line="${version_line%$'\r'}"
+            version_line="${version_line#"${version_line%%[![:space:]]*}"}"
+            version_line="${version_line%"${version_line##*[![:space:]]}"}"
+          else
+            version_line=""
+          fi
+          if [[ "$version_line" =~ ^(inso[[:space:]]+)?v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            installed_version="${BASH_REMATCH[2]}"
             if [[ "$installed_version" == "$INSO_VERSION" ]]; then
               printf 'found=true\nversion=%s\n' "$installed_version" >> "$GITHUB_OUTPUT"
               echo "Using preinstalled Inso CLI ${installed_version}"
@@ -445,6 +458,7 @@ runs:
         OFFLINE_INSTALL: ${{ inputs.offline-install }}
         CUSTOM_DOWNLOAD_TOKEN: ${{ inputs.download-token }}
         CUSTOM_DOWNLOAD_ORIGIN: ${{ inputs.download-token-origin }}
+        RUNTIME_BUNDLE: ${{ inputs.runtime-bundle }}
         DOWNLOAD_ORIGINS: ${{ inputs.download-origins }}
         PUBLIC_DOWNLOAD_TOKEN: ${{ inputs.github-com-token || (github.server_url == 'https://github.com' && github.token) || '' }}
       run: |
@@ -452,9 +466,15 @@ runs:
         mkdir -p "${HOME}/.cache/pkg"
         args=(--asset "$INSO_ASSET" --cache-directory "${RUNNER_TEMP}/insomnia-run-download/${INSO_VERSION}" --inso-sha256 "$INSO_SHA256" --inso-archive "$INSO_ARCHIVE" --install-dir "${RUNNER_TEMP}/insomnia-run-inso/bin")
         while IFS= read -r origin; do
+          origin="${origin%$'\r'}"
+          origin="${origin#"${origin%%[![:space:]]*}"}"
+          origin="${origin%"${origin##*[![:space:]]}"}"
           [[ -z "$origin" ]] || args+=(--download-origin "$origin")
         done <<< "${DOWNLOAD_ORIGINS:-}"
-        if [[ -n "$CUSTOM_DOWNLOAD_TOKEN" ]]; then
+        normalized_token_origin="$(printf '%s' "${CUSTOM_DOWNLOAD_ORIGIN%$'\r'}" | tr '[:upper:]' '[:lower:]')"
+        normalized_token_origin="${normalized_token_origin%/}"
+        normalized_token_origin="${normalized_token_origin%:443}"
+        if [[ -n "$CUSTOM_DOWNLOAD_TOKEN" && ( -n "$INSO_ARCHIVE" || -z "${RUNTIME_BUNDLE:-}" || "$normalized_token_origin" == "https://github.com" ) ]]; then
           export INSOMNIA_RUN_DOWNLOAD_TOKEN="$CUSTOM_DOWNLOAD_TOKEN"
           args+=(--download-token-origin "$CUSTOM_DOWNLOAD_ORIGIN")
         else
@@ -490,8 +510,12 @@ runs:
           echo "::error::Inso CLI could not start. Verify platform compatibility and runner prerequisites."
           exit 1
         fi
-        if [[ "$version_output" =~ ([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?) ]]; then
-          installed_version="${BASH_REMATCH[1]}"
+        version_line="$(printf '%s\n' "$version_output" | awk 'NF { line=$0 } END { print line }')"
+        version_line="${version_line%$'\r'}"
+        version_line="${version_line#"${version_line%%[![:space:]]*}"}"
+        version_line="${version_line%"${version_line##*[![:space:]]}"}"
+        if [[ "$version_line" =~ ^(inso[[:space:]]+)?v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+          installed_version="${BASH_REMATCH[2]}"
         else
           installed_version=""
         fi
@@ -518,7 +542,6 @@ runs:
       env:
         PYTHON_BIN: ${{ steps.python.outputs.executable }}
         ACTION_PATH: ${{ github.action_path }}
-        INSOMNIA_RUN_VENV: ${{ runner.temp }}/insomnia-run-venv
         RUNTIME_BUNDLE: ${{ inputs.runtime-bundle }}
         RUNTIME_BUNDLE_SHA256: ${{ inputs.runtime-bundle-sha256 }}
         INSOMNIA_RUN_DOWNLOAD_TOKEN: ${{ inputs.download-token }}
@@ -528,10 +551,13 @@ runs:
       run: |
         set -euo pipefail
         # Each invocation owns its environment; no package installation modifies the runner Python.
-        INSOMNIA_RUN_VENV="$(mktemp -d "${RUNNER_TEMP}/insomnia-run-venv.XXXXXX")"
-        rmdir "$INSOMNIA_RUN_VENV"
+        VENV_PARENT="$(mktemp -d "${RUNNER_TEMP}/insomnia-run-venv.XXXXXX")"
+        INSOMNIA_RUN_VENV="${VENV_PARENT}/venv"
         args=(--project "$ACTION_PATH" --venv "$INSOMNIA_RUN_VENV" --runtime-bundle "$RUNTIME_BUNDLE" --runtime-bundle-sha256 "$RUNTIME_BUNDLE_SHA256" --download-token-origin "$DOWNLOAD_TOKEN_ORIGIN")
         while IFS= read -r origin; do
+          origin="${origin%$'\r'}"
+          origin="${origin#"${origin%%[![:space:]]*}"}"
+          origin="${origin%"${origin##*[![:space:]]}"}"
           [[ -z "$origin" ]] || args+=(--download-origin "$origin")
         done <<< "${DOWNLOAD_ORIGINS:-}"
         [[ "$OFFLINE_INSTALL" == "true" ]] && args+=(--offline-install)
@@ -644,6 +670,7 @@ runs:
         EXIT_CODE: ${{ steps.run-cli.outputs.exit-code }}
         FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
       run: |
+        set -euo pipefail
         if [[ "$EXIT_CODE" == "0" ]]; then
           exit 0
         fi
@@ -652,6 +679,8 @@ runs:
             exit 0
           fi
           echo "::error::Tests failed. See the report above for details."
+        elif [[ -z "$EXIT_CODE" ]]; then
+          echo "::error::insomnia-run failed before producing a result. Check the earlier failed step diagnostics."
         else
           echo "::error::insomnia-run failed with a configuration or runtime error (exit code ${EXIT_CODE}). Check the step diagnostics."
         fi
