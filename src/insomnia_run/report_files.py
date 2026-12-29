@@ -5,7 +5,7 @@ import secrets
 import stat
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 _CONTROL_FILES = (
@@ -86,7 +86,8 @@ def _open_parent(destination: Path, restricted: bool) -> int:
             try:
                 child = os.open(part, flags, dir_fd=descriptor)
             except FileNotFoundError:
-                os.mkdir(part, mode=0o700, dir_fd=descriptor)
+                with suppress(FileExistsError):
+                    os.mkdir(part, mode=0o700, dir_fd=descriptor)
                 child = os.open(part, flags, dir_fd=descriptor)
             os.close(descriptor)
             descriptor = child

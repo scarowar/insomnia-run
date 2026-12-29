@@ -154,8 +154,8 @@ def report_redactor(
 def _safe_echo(message: str, *, err: bool) -> None:
     try:
         _echo(message, err=err)
-    except OSError:
-        pass
+    except (OSError, ValueError):
+        return
 
 
 @contextmanager
@@ -176,13 +176,16 @@ def _execution_progress(enabled: bool, *, err: bool) -> Iterator[None]:
     _safe_echo("Starting Inso execution.", err=err)
     worker = threading.Thread(target=heartbeat, name="insomnia-progress", daemon=True)
     worker.start()
+    completed = False
     try:
         yield
+        completed = True
     finally:
         stopped.set()
         worker.join()
+        outcome = "finished" if completed else "failed"
         _safe_echo(
-            f"Inso execution finished ({int(time.monotonic() - started)}s elapsed).",
+            f"Inso execution {outcome} ({int(time.monotonic() - started)}s elapsed).",
             err=err,
         )
 
@@ -258,14 +261,16 @@ def _write_report_files(
     return write_failed
 
 
-def emit_annotations(report: InsoRunReport, *, err: bool) -> None:
+def emit_annotations(
+    report: InsoRunReport, *, err: bool, leading_newline: bool = False
+) -> None:
     messages = [report.run_error.message] if report.run_error else []
-    contexts = {}
+    contexts: dict[int, str] = {}
     for execution in report.executions:
         label = execution.name
         if execution.iteration is not None:
             label += f" / Iteration {execution.iteration + 1}"
-        contexts[execution.id] = label
+        contexts.setdefault(execution.id, label)
     for result in report.results:
         if result.status != InsoStatus.FAIL:
             continue
@@ -277,7 +282,10 @@ def emit_annotations(report: InsoRunReport, *, err: bool) -> None:
         if result.execution_id in contexts:
             message = f"{contexts[result.execution_id]}: {message}"
         messages.append(message)
-    for command in failure_annotations(messages):
+    commands = failure_annotations(messages)
+    if leading_newline and commands:
+        _echo("", err=err)
+    for command in commands:
         _echo(command, err=err)
 
 
@@ -334,6 +342,22 @@ def _json_cache(
     return _serialize, holder
 
 
+def _needs_annotation_newline(
+    *,
+    emit_markdown: bool,
+    json_stderr: bool,
+    markdown: str,
+    files_failed: bool,
+) -> bool:
+    return (
+        emit_markdown
+        and json_stderr
+        and bool(markdown)
+        and not files_failed
+        and not markdown.endswith("\n")
+    )
+
+
 def finalize_report_result(
     report: InsoRunReport,
     *,
@@ -380,11 +404,21 @@ def finalize_report_result(
         "Markdown": lambda: markdown,
         "raw": lambda: report.raw_output or "",
     }
+    json_stderr = bool(output_format)
     files_failed = _write_report_files(
-        destinations, serializers, json_stderr=bool(output_format), environ=environ
+        destinations, serializers, json_stderr=json_stderr, environ=environ
     )
     if annotations:
-        emit_annotations(report, err=not bool(output_format))
+        emit_annotations(
+            report,
+            err=not json_stderr,
+            leading_newline=_needs_annotation_newline(
+                emit_markdown=emit_markdown,
+                json_stderr=json_stderr,
+                markdown=markdown,
+                files_failed=files_failed,
+            ),
+        )
     exit_code = 2 if (write_failed or files_failed) else report.exit_code
     return RunOutcome(
         exit_code=exit_code,

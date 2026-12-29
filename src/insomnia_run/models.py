@@ -20,6 +20,8 @@ from typing import (
     get_type_hints,
 )
 
+from .cli_options import MAX_EXECUTION_TIMEOUT
+
 _T = TypeVar("_T", bound="DataModel")
 _MISSING = object()
 _ASCII_INT_RE = re.compile(r"\A[+-]?\d+\Z", re.ASCII)
@@ -196,18 +198,16 @@ def _nonneg_strict_int(
     return parsed
 
 
-def _coerce_option_int(
+def _parse_option_int_value(
     value: Any,
     loc: tuple[str | int, ...],
     errors: list[dict[str, Any]],
-    *,
-    minimum: int,
 ) -> Optional[int]:
     if isinstance(value, int) and not isinstance(value, bool):
-        parsed = value
-    elif isinstance(value, str) and _ASCII_INT_RE.fullmatch(value) is not None:
+        return value
+    if isinstance(value, str) and _ASCII_INT_RE.fullmatch(value) is not None:
         try:
-            parsed = int(value)
+            return int(value)
         except ValueError:
             errors.append(
                 _make_error(
@@ -217,8 +217,20 @@ def _coerce_option_int(
                 )
             )
             return None
-    else:
-        errors.append(_make_error(loc, _MSG_INT, "int_parsing"))
+    errors.append(_make_error(loc, _MSG_INT, "int_parsing"))
+    return None
+
+
+def _coerce_option_int(
+    value: Any,
+    loc: tuple[str | int, ...],
+    errors: list[dict[str, Any]],
+    *,
+    minimum: int,
+    maximum: int | None = None,
+) -> Optional[int]:
+    parsed = _parse_option_int_value(value, loc, errors)
+    if parsed is None:
         return None
     if parsed < minimum:
         err_type = "greater_than" if minimum == 1 else _ERR_GTE
@@ -228,6 +240,15 @@ def _coerce_option_int(
             else "Input should be greater than or equal to 0"
         )
         errors.append(_make_error(loc, msg, err_type))
+        return None
+    if maximum is not None and parsed > maximum:
+        errors.append(
+            _make_error(
+                loc,
+                f"Input should be less than or equal to {maximum}",
+                "less_than_equal",
+            )
+        )
         return None
     return parsed
 
@@ -241,7 +262,9 @@ def _make_option_int(minimum: int) -> _FieldValidator:
 def _req_positive_option_int(
     value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
 ) -> int:
-    result = _coerce_option_int(value, loc, errors, minimum=1)
+    result = _coerce_option_int(
+        value, loc, errors, minimum=1, maximum=MAX_EXECUTION_TIMEOUT
+    )
     return 1 if result is None else result
 
 
@@ -269,7 +292,7 @@ def _nonneg_float(
     value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
 ) -> Optional[float]:
     if type(value) is float and math.isfinite(value) and value >= 0.0:
-        return value
+        return 0.0 if value == 0.0 else value
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         errors.append(_make_error(loc, _MSG_NONNEG_NUM, "float_type"))
         return None
@@ -281,7 +304,7 @@ def _nonneg_float(
     if not math.isfinite(number) or number < 0:
         errors.append(_make_error(loc, _MSG_NONNEG_NUM, _ERR_GTE))
         return None
-    return number
+    return 0.0 if number == 0.0 else number
 
 
 def _try_enum_value(enum_cls: type[Enum], by_value: dict[Any, Enum], value: Any) -> Any:
@@ -652,6 +675,13 @@ class DataModel:
         update: Mapping[str, Any] | None = None,
         deep: bool = False,
     ) -> _T:
+        if update:
+            allowed = {item.name for item in _dataclass_fields(type(self))}
+            unknown = [key for key in update if key not in allowed]
+            if unknown:
+                raise ValueError(
+                    f"Unknown field(s) in model_copy update: {', '.join(map(str, unknown))}"
+                )
         cloned = deepcopy(self) if deep else shallow_copy(self)
         if update:
             for key, val in update.items():
@@ -660,17 +690,23 @@ class DataModel:
 
     @classmethod
     def model_validate(cls: type[_T], data: Any) -> _T:
-        if isinstance(data, cls):
-            return data
+        target: type[_T] = cls
+        from_instance = isinstance(data, cls)
+        if from_instance:
+            target = type(data)
+            data = {
+                item.name: getattr(data, item.name)
+                for item in _dataclass_fields(target)
+            }
         if type(data) is not dict and not isinstance(data, Mapping):
             raise ValidationError(
                 [_make_error((), "Input should be a valid dictionary", "model_type")]
             )
         errors: list[dict[str, Any]] = []
-        instance = object.__new__(cls)
+        instance = object.__new__(target)
         setattr_ = object.__setattr__
         get_ = data.get
-        plan, _ = _class_plan(cls)
+        plan, _ = _class_plan(target)
         try:
             for name, default, factory, validator, loc in plan:
                 raw = get_(name, _MISSING)
@@ -680,6 +716,8 @@ class DataModel:
                         continue
                 elif validator is not None:
                     val = validator(raw, loc, errors)
+                elif from_instance:
+                    val = deepcopy(raw)
                 else:
                     val = raw
                 setattr_(instance, name, val)
