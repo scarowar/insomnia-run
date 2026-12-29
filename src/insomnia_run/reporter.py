@@ -1,5 +1,6 @@
 import re
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from html import escape
@@ -105,8 +106,21 @@ def _bounded_text(value: str, budget: int) -> str:
     return text
 
 
+def _bounded_name(value: str) -> str:
+    return _bounded_text(" ".join(value.split()), _MAX_NAME_BYTES)
+
+
+def _formatted_message(result: InsoResult, *, native: bool) -> str:
+    raw = result.message or ""
+    return _display_message(raw) if native else raw
+
+
+def _headers_text(headers: Mapping[str, str]) -> str:
+    return "\n".join(f"{k}: {v}" for k, v in headers.items())
+
+
 def _inline_code(value: str) -> str:
-    text = _bounded_text(" ".join(value.split()), _MAX_NAME_BYTES)
+    text = _bounded_name(value)
     if "`" not in text:
         return f"` {text} `"
     # GFM limits delimiter runs; the shortest unused run stays small for bounded names.
@@ -178,9 +192,7 @@ def _duration(value: float) -> str:
     return "<1 ms" if 0 < value < 0.001 else f"{value:.3f} s"
 
 
-def _result_block(
-    result: InsoResult, *, include_message: bool = True, native: bool = False
-) -> str:
+def _result_block(result: InsoResult) -> str:
     icon = {InsoStatus.PASS: "✅", InsoStatus.FAIL: "❌", InsoStatus.SKIP: "⏭️"}[
         result.status
     ]
@@ -189,12 +201,7 @@ def _result_block(
         if result.duration_seconds is not None
         else ""
     )
-    block = f"- {icon} **{_inline_code(result.description)}**{timing}\n"
-    if include_message and result.message:
-        block += "\n" + _literal_block(
-            _display_message(result.message) if native else result.message
-        )
-    return block
+    return f"- {icon} **{_inline_code(result.description)}**{timing}\n"
 
 
 @dataclass(slots=True)
@@ -254,18 +261,18 @@ def _plural(count: int, singular: str) -> str:
 
 
 def _table_code(value: str) -> str:
-    text = escape(_bounded_text(" ".join(value.split()), _MAX_NAME_BYTES), quote=False)
+    text = escape(_bounded_name(value), quote=False)
     text = _TABLE_CODE_RE.sub(_html_entity, text)
     return f"<code>{text}</code>"
 
 
 def _table_text(value: str) -> str:
-    text = escape(_bounded_text(" ".join(value.split()), _MAX_NAME_BYTES), quote=False)
+    text = escape(_bounded_name(value), quote=False)
     return _TABLE_TEXT_RE.sub(_html_entity, text)
 
 
 def _failure_preview(result: InsoResult, *, native: bool) -> str:
-    message = _display_message(result.message or "") if native else result.message or ""
+    message = _formatted_message(result, native=native)
     lines = message.splitlines()
     preview = lines[0] if lines else "No failure reason provided"
     return _table_text(preview)
@@ -312,11 +319,7 @@ def _request_counts(results: list[InsoResult]) -> str:
 def _request_response(execution: RequestExecution) -> str:
     response = []
     if execution.status_code is not None:
-        status = (
-            " " + _bounded_text(" ".join(execution.status.split()), _MAX_NAME_BYTES)
-            if execution.status
-            else ""
-        )
+        status = " " + _bounded_name(execution.status) if execution.status else ""
         response.append(_table_code(f"HTTP {execution.status_code}{status}"))
     elif execution.status:
         response.append(_table_code(execution.status))
@@ -344,17 +347,16 @@ def _request_identity(
 
 
 def _make_assertion(result: InsoResult, name: str, *, native: bool) -> _Assertion:
-    reason = ""
-    if result.message:
-        message = result.message
-        if native:
-            message = _display_message(message)
-        reason = _literal_block(message)
+    reason = (
+        _literal_block(_formatted_message(result, native=native))
+        if result.message
+        else ""
+    )
     is_fail = result.status == InsoStatus.FAIL
     description = (
         f"| {name} | {_table_text(result.description)} | "
         if is_fail
-        else _result_block(result, include_message=False)
+        else _result_block(result)
     )
     preview = _failure_preview(result, native=native) if is_fail else ""
     return _Assertion(
@@ -381,9 +383,7 @@ def _make_group(
         name, label = _request_identity(execution, repeated=repeated)
         row = f"| {name} | {_request_counts(results)} | {_request_response(execution)} |\n"
         if execution.headers:
-            headers = _literal_block(
-                "\n".join(f"{k}: {v}" for k, v in execution.headers.items())
-            )
+            headers = _literal_block(_headers_text(execution.headers))
     assertions = [_make_assertion(result, name, native=native) for result in results]
     return _RequestGroup(
         execution,
@@ -631,9 +631,9 @@ class _MarkdownReport:
                 frame = self._reason_frame(group, assertion, first=first)
                 frame_bytes = _utf8_len(frame)
                 block = _literal_block(
-                    _display_message(assertion.result.message or "")
-                    if self.report.source == "native"
-                    else assertion.result.message or "",
+                    _formatted_message(
+                        assertion.result, native=self.report.source == "native"
+                    ),
                     max_bytes=remaining - frame_bytes,
                 )
                 if block:
@@ -673,7 +673,7 @@ class _MarkdownReport:
             available = remaining - frame_bytes
             block = (
                 _literal_block(
-                    "\n".join(f"{k}: {v}" for k, v in group.execution.headers.items()),
+                    _headers_text(group.execution.headers),
                     max_bytes=available,
                 )
                 if group.execution

@@ -1,5 +1,6 @@
 """Composite-action adapter. Report files, not process streams, are authoritative."""
 
+from collections.abc import Mapping
 import os
 from pathlib import Path
 import secrets
@@ -19,12 +20,33 @@ from .runner import InsoConfigurationError
 
 _UTF8 = "utf-8"
 _INCLUDE_RAW_ENV = "INCLUDE_RAW_OUTPUT"
+_JUNIT_REPORT_ENV = "JUNIT_REPORT"
+_JUNIT_OUTPUT_FILE_ENV = "JUNIT_OUTPUT_FILE"
+_KEEP_FILE_ENV = "KEEP_FILE"
+_COMMAND_COLLECTION = "collection"
 _MAX_REPORT_JSON_BYTES = 64 * 1024 * 1024
 _JSON_REPORT = "report.json"
 _MARKDOWN_REPORT = "report.md"
 _JUNIT_REPORT = "junit.xml"
 _RAW_REPORT = "raw.txt"
 _REPORT_FILES = (_JUNIT_REPORT, _JSON_REPORT, _MARKDOWN_REPORT, _RAW_REPORT)
+_EMPTY_REPORT_OUTPUTS: dict[str, str] = {
+    "report-directory": "",
+    "json-file": "",
+    "junit-file": "",
+    "raw-file": "",
+    "total": "",
+    "passed": "",
+    "failed": "",
+    "skipped": "",
+    "requests": "",
+    "run-error": "",
+    "complete": "",
+}
+
+
+def _env_bool(env: Mapping[str, str], key: str, *, default: bool = False) -> bool:
+    return env.get(key, "true" if default else "").lower() == "true"
 
 
 def split_list(value: str) -> list[str]:
@@ -70,16 +92,16 @@ _BOOLEAN_INPUTS = (
     "VERBOSE",
     "PROGRESS",
     "ANNOTATIONS",
-    "KEEP_FILE",
+    _KEEP_FILE_ENV,
     _INCLUDE_RAW_ENV,
-    "JUNIT_REPORT",
+    _JUNIT_REPORT_ENV,
     "UPLOAD_ARTIFACT",
 )
 
 
 def _validate_inputs(env: dict[str, str]) -> None:
-    command = env.get("COMMAND", "collection")
-    if command not in {"collection", "test"}:
+    command = env.get("COMMAND", _COMMAND_COLLECTION)
+    if command not in {_COMMAND_COLLECTION, "test"}:
         raise ValueError("Invalid command. Must be collection or test.")
     output_format = env.get("OUTPUT_FORMAT", "").lower()
     if output_format not in {"", "json"}:
@@ -95,13 +117,13 @@ def _validate_inputs(env: dict[str, str]) -> None:
         else ("TEST_NAME_PATTERN",)
     )
     unsupported = [variable for variable in incompatible if env.get(variable)]
-    if command == "collection" and env.get("KEEP_FILE", "").lower() == "true":
-        unsupported.append("KEEP_FILE")
+    if command == _COMMAND_COLLECTION and _env_bool(env, _KEEP_FILE_ENV):
+        unsupported.append(_KEEP_FILE_ENV)
     if unsupported:
         names = ", ".join(
             variable.lower().replace("_", "-") for variable in unsupported
         )
-        supported = "collection" if command == "test" else "test"
+        supported = _COMMAND_COLLECTION if command == "test" else "test"
         raise ValueError(
             f"Unsupported inputs for command {command}: {names}. "
             f"These inputs are {supported}-only. Remove them or use command: {supported}."
@@ -109,12 +131,12 @@ def _validate_inputs(env: dict[str, str]) -> None:
 
 
 def _action_options(env: dict[str, str]) -> InsoCollectionOptions | InsoTestOptions:
-    command = env.get("COMMAND", "collection")
+    command = env.get("COMMAND", _COMMAND_COLLECTION)
     valued = {
         **_COMMON,
         **(
             _COLLECTION
-            if command == "collection"
+            if command == _COMMAND_COLLECTION
             else {"TEST_NAME_PATTERN": "test_name_pattern"}
         ),
     }
@@ -125,11 +147,11 @@ def _action_options(env: dict[str, str]) -> InsoCollectionOptions | InsoTestOpti
         working_dir=env.get("WORKING_DIR", ""),
         data_folders=split_list(env.get("DATA_FOLDERS", "")),
         **{
-            key.lower(): env.get(key, "").lower() == "true"
+            key.lower(): _env_bool(env, key)
             for key in ("BAIL", "DISABLE_CERT_VALIDATION", "VERBOSE")
         },
     )
-    if command == "collection":
+    if command == _COMMAND_COLLECTION:
         pairs = [pair for pair in env.get("ENV_VAR", "").splitlines() if pair]
         if any("=" not in pair for pair in pairs):
             raise ValueError("Invalid env-var format. Expected KEY=VALUE.")
@@ -141,7 +163,7 @@ def _action_options(env: dict[str, str]) -> InsoCollectionOptions | InsoTestOpti
             ),
         )
         return InsoCollectionOptions.model_validate(values)
-    values["keep_file"] = env.get("KEEP_FILE", "").lower() == "true"
+    values["keep_file"] = _env_bool(env, _KEEP_FILE_ENV)
     return InsoTestOptions.model_validate(values)
 
 
@@ -150,19 +172,19 @@ def _run_reports(
     report_dir: Path,
     options: InsoCollectionOptions | InsoTestOptions,
 ) -> RunOutcome:
-    raw = env.get(_INCLUDE_RAW_ENV, "").lower() == "true"
+    raw = _env_bool(env, _INCLUDE_RAW_ENV)
     reporting = ReportOptions(
         workflow_url=env.get("WORKFLOW_URL"),
         include_raw_output=raw,
         json_output=str(report_dir / _JSON_REPORT),
         markdown_output=str(report_dir / _MARKDOWN_REPORT),
         junit_output=str(report_dir / _JUNIT_REPORT)
-        if env.get("JUNIT_REPORT", "true").lower() == "true"
+        if _env_bool(env, _JUNIT_REPORT_ENV, default=True)
         else None,
         raw_output_file=str(report_dir / _RAW_REPORT) if raw else None,
         redact_value=env.get("REDACT_VALUES", "").splitlines(),
-        progress=env.get("PROGRESS", "").lower() == "true",
-        annotations=env.get("ANNOTATIONS", "").lower() == "true",
+        progress=_env_bool(env, "PROGRESS"),
+        annotations=_env_bool(env, "ANNOTATIONS"),
     )
     try:
         return execute_run(
@@ -179,7 +201,7 @@ def _run_reports(
 
 
 def _artifact_options_valid(env: dict[str, str]) -> bool:
-    if env.get("UPLOAD_ARTIFACT", "").lower() == "true":
+    if _env_bool(env, "UPLOAD_ARTIFACT"):
         from .publication import artifact_upload_supported
 
         if not artifact_upload_supported(env.get("GITHUB_SERVER_URL", "")):
@@ -211,9 +233,9 @@ def _required_report_files(
     env: dict[str, str], report_dir: Path, markdown_file: Path
 ) -> list[Path]:
     required_files = [markdown_file]
-    if env.get("JUNIT_REPORT", "true").lower() == "true":
+    if _env_bool(env, _JUNIT_REPORT_ENV, default=True):
         required_files.append(report_dir / _JUNIT_REPORT)
-    if env.get(_INCLUDE_RAW_ENV, "").lower() == "true":
+    if _env_bool(env, _INCLUDE_RAW_ENV):
         required_files.append(report_dir / _RAW_REPORT)
     return required_files
 
@@ -257,7 +279,7 @@ def _read_action_report(
     report = None
     payload = ""
     json_file, markdown_file = report_dir / _JSON_REPORT, report_dir / _MARKDOWN_REPORT
-    include_raw = env.get(_INCLUDE_RAW_ENV, "").lower() == "true"
+    include_raw = _env_bool(env, _INCLUDE_RAW_ENV)
     if json_file.is_file():
         try:
             raw_bytes = _read_regular_bytes(json_file)
@@ -292,16 +314,16 @@ def _copy_junit_report(
 ) -> tuple[Path, int]:
     junit = report_dir / _JUNIT_REPORT
     if (
-        env.get("JUNIT_REPORT", "true").lower() == "true"
+        _env_bool(env, _JUNIT_REPORT_ENV, default=True)
         and junit.is_file()
         and report
-        and env.get("JUNIT_OUTPUT_FILE")
+        and env.get(_JUNIT_OUTPUT_FILE_ENV)
     ):
         from .report_files import write_report_file
 
         try:
             junit = write_report_file(
-                env["JUNIT_OUTPUT_FILE"],
+                env[_JUNIT_OUTPUT_FILE_ENV],
                 junit.read_text(encoding=_UTF8),
                 environ=env,
                 other_paths=[report_dir / name for name in _REPORT_FILES],
@@ -320,19 +342,7 @@ def _report_outputs(
     report: InsoRunReport | None,
     junit: Path,
 ) -> dict[str, str]:
-    outputs = {
-        "report-directory": "",
-        "json-file": "",
-        "junit-file": "",
-        "raw-file": "",
-        "total": "",
-        "passed": "",
-        "failed": "",
-        "skipped": "",
-        "requests": "",
-        "run-error": "",
-        "complete": "",
-    }
+    outputs = dict(_EMPTY_REPORT_OUTPUTS)
     if not report:
         return outputs
     outputs.update(
@@ -350,7 +360,7 @@ def _report_outputs(
             "complete": str(report.complete).lower(),
         }
     )
-    if env.get("JUNIT_REPORT", "true").lower() == "true" and junit.is_file():
+    if _env_bool(env, _JUNIT_REPORT_ENV, default=True) and junit.is_file():
         outputs["junit-file"] = str(junit)
     if (report_dir / _RAW_REPORT).is_file():
         outputs["raw-file"] = str(report_dir / _RAW_REPORT)
@@ -381,7 +391,7 @@ def _write_job_summary(
         summary_markdown = Reporter().generate_markdown(
             report,
             workflow_url=env.get("WORKFLOW_URL"),
-            include_raw_output=env.get(_INCLUDE_RAW_ENV, "").lower() == "true",
+            include_raw_output=_env_bool(env, _INCLUDE_RAW_ENV),
             max_bytes=remaining,
         )
     else:
@@ -412,7 +422,7 @@ def _configuration_diagnostics(error: ValidationError) -> str:
 
 
 def _emit_workflow_masks(env: dict[str, str]) -> None:
-    if env.get("GITHUB_ACTIONS", "").lower() != "true":
+    if not _env_bool(env, "GITHUB_ACTIONS"):
         return
     from .privacy import PROXY_ENV_VARS, Redactor, mask_commands, proxy_credentials
 
@@ -460,14 +470,13 @@ def run_action(env: dict[str, str]) -> int:
         tempfile.mkdtemp(prefix="insomnia-run-reports.", dir=env["RUNNER_TEMP"])
     )
     try:
-        if (
-            env.get("JUNIT_OUTPUT_FILE")
-            and env.get("JUNIT_REPORT", "true").lower() == "true"
+        if env.get(_JUNIT_OUTPUT_FILE_ENV) and _env_bool(
+            env, _JUNIT_REPORT_ENV, default=True
         ):
             from .report_files import validate_destination
 
             validate_destination(
-                env["JUNIT_OUTPUT_FILE"],
+                env[_JUNIT_OUTPUT_FILE_ENV],
                 environ=env,
                 other_paths=[report_dir / name for name in _REPORT_FILES],
             )
