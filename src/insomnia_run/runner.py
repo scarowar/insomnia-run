@@ -201,6 +201,55 @@ def _wait_for_inso(
     return _read_captures(streams)
 
 
+_COMMON_CLI_SPECS = (
+    ("environment", "--env", "truthy"),
+    ("request_timeout", "--requestTimeout", "not_none"),
+    ("disable_cert_validation", "--disableCertValidation", "bool"),
+    ("https_proxy", "--httpsProxy", "truthy"),
+    ("http_proxy", "--httpProxy", "truthy"),
+    ("no_proxy", "--noProxy", "truthy"),
+    ("data_folders", "--dataFolders", "list"),
+    ("verbose", "--verbose", "bool"),
+)
+_COLLECTION_CLI_PREFIX_SPECS = (
+    ("request_name_pattern", "--requestNamePattern", "truthy"),
+    ("item", "--item", "list"),
+    ("globals", "--globals", "truthy"),
+    ("delay_request", "--delay-request", "not_none"),
+)
+_COLLECTION_CLI_SUFFIX_SPECS = (
+    ("iteration_count", "--iteration-count", "truthy"),
+    ("iteration_data", "--iteration-data", "truthy"),
+    ("bail", "--bail", "bool"),
+)
+_TEST_CLI_SPECS = (
+    ("test_name_pattern", "--testNamePattern", "truthy"),
+    ("bail", "--bail", "bool"),
+    ("keep_file", "--keepFile", "bool"),
+)
+
+
+def _extend_cli_flags(
+    cmd: list[str],
+    options: InsoCollectionOptions | InsoTestOptions,
+    specs: tuple[tuple[str, str, str], ...],
+) -> None:
+    for attr, flag, kind in specs:
+        value = getattr(options, attr)
+        if kind == "bool":
+            if value:
+                cmd.append(flag)
+        elif kind == "list":
+            if value:
+                for entry in value:
+                    cmd.extend((flag, entry))
+        elif kind == "not_none":
+            if value is not None:
+                cmd.extend((flag, str(value)))
+        elif value:
+            cmd.extend((flag, str(value)))
+
+
 class InsoConfigurationError(ValueError):
     """A fixed, public-safe diagnostic that must never contain input values."""
 
@@ -297,75 +346,24 @@ class InsoRunner:
     def _apply_common_options(
         cmd: list[str], options: InsoCollectionOptions | InsoTestOptions
     ):
-        if options.environment:
-            cmd.extend(["--env", options.environment])
-
-        if options.request_timeout is not None:
-            cmd.extend(["--requestTimeout", str(options.request_timeout)])
-
-        if options.disable_cert_validation:
-            cmd.append("--disableCertValidation")
-
-        if options.https_proxy:
-            cmd.extend(["--httpsProxy", options.https_proxy])
-
-        if options.http_proxy:
-            cmd.extend(["--httpProxy", options.http_proxy])
-
-        if options.no_proxy:
-            cmd.extend(["--noProxy", options.no_proxy])
-
-        if options.data_folders:
-            for folder in options.data_folders:
-                cmd.extend(["--dataFolders", folder])
-
-        if options.verbose:
-            cmd.append("--verbose")
+        _extend_cli_flags(cmd, options, _COMMON_CLI_SPECS)
 
     @staticmethod
     def _apply_collection_options(cmd: list[str], options: InsoCollectionOptions):
-        if options.request_name_pattern:
-            cmd.extend(["--requestNamePattern", options.request_name_pattern])
-
-        if options.item:
-            for item_id in options.item:
-                cmd.extend(["--item", item_id])
-
-        if options.globals:
-            cmd.extend(["--globals", options.globals])
-
-        if options.delay_request is not None:
-            cmd.extend(["--delay-request", str(options.delay_request)])
-
+        _extend_cli_flags(cmd, options, _COLLECTION_CLI_PREFIX_SPECS)
         if options.env_var:
-            if isinstance(options.env_var, dict):
-                env_vars = [
-                    urlencode({key: value}) for key, value in options.env_var.items()
-                ]
-            else:
-                env_vars = options.env_var
+            env_vars = (
+                [urlencode({key: value}) for key, value in options.env_var.items()]
+                if isinstance(options.env_var, dict)
+                else options.env_var
+            )
             for value in env_vars:
                 cmd.extend(["--env-var", value])
-
-        if options.iteration_count:
-            cmd.extend(["--iteration-count", str(options.iteration_count)])
-
-        if options.iteration_data:
-            cmd.extend(["--iteration-data", options.iteration_data])
-
-        if options.bail:
-            cmd.append("--bail")
+        _extend_cli_flags(cmd, options, _COLLECTION_CLI_SUFFIX_SPECS)
 
     @staticmethod
     def _apply_test_options(cmd: list[str], options: InsoTestOptions):
-        if options.test_name_pattern:
-            cmd.extend(["--testNamePattern", options.test_name_pattern])
-
-        if options.bail:
-            cmd.append("--bail")
-
-        if options.keep_file:
-            cmd.append("--keepFile")
+        _extend_cli_flags(cmd, options, _TEST_CLI_SPECS)
 
     @staticmethod
     def _text(value: str | bytes | None) -> str:
@@ -398,6 +396,14 @@ class InsoRunner:
         self._last_fresh_report = None
         return owned
 
+    def _read_native_report(
+        self, native_path: Path, options: InsoCollectionOptions
+    ) -> tuple[InsoRunReport, bool]:
+        native_reader = self._native_report
+        return native_reader(native_path, options), (
+            native_reader is _DEFAULT_NATIVE_REPORT
+        )
+
     def _completed_report(
         self,
         result: subprocess.CompletedProcess[str],
@@ -407,9 +413,7 @@ class InsoRunner:
     ) -> InsoRunReport:
         owns_report = True
         if native_path is not None and native_path.exists():
-            native_reader = self._native_report
-            owns_report = native_reader is _DEFAULT_NATIVE_REPORT
-            report = native_reader(native_path, options)
+            report, owns_report = self._read_native_report(native_path, options)
         else:
             report = (
                 InsoRunReport(plan_end=0)
@@ -481,9 +485,7 @@ class InsoRunner:
         stdout, stderr = self._text(error.output), self._text(error.stderr)
         owns_report = True
         if native_path is not None and native_path.exists():
-            native_reader = self._native_report
-            owns_report = native_reader is _DEFAULT_NATIVE_REPORT
-            report = native_reader(native_path, options)
+            report, owns_report = self._read_native_report(native_path, options)
             if (
                 report.run_error
                 and report.run_error.kind == _PROTOCOL_ERROR

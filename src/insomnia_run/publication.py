@@ -7,6 +7,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeGuard
@@ -60,31 +61,30 @@ _GENERATION = re.compile(
 )
 _DEPENDABOT = {"dependabot[bot]", "dependabot-preview[bot]"}
 _VIEWER_QUERY = "query { viewer { databaseId login } }"
-_PR_METADATA_QUERY = (
-    "query($owner: String!, $name: String!, $number: Int!) { "
-    "viewer { databaseId login } "
-    "repository(owner: $owner, name: $name) { "
-    "databaseId nameWithOwner "
-    "pullRequest(number: $number) { "
-    "number author { __typename login } "
-    "headRepository { databaseId nameWithOwner } "
-    "baseRepository { databaseId nameWithOwner } "
-    "} } }"
-)
-_PR_CONTEXT_QUERY = (
-    "query($owner: String!, $name: String!, $number: Int!) { "
-    "viewer { databaseId login } "
-    "repository(owner: $owner, name: $name) { "
-    "databaseId nameWithOwner "
-    "pullRequest(number: $number) { "
-    "number author { __typename login } "
-    "headRepository { databaseId nameWithOwner } "
-    "baseRepository { databaseId nameWithOwner } "
+
+
+def _pr_query(extra: str = "") -> str:
+    return (
+        "query($owner: String!, $name: String!, $number: Int!) { "
+        "viewer { databaseId login } "
+        "repository(owner: $owner, name: $name) { "
+        "databaseId nameWithOwner "
+        "pullRequest(number: $number) { "
+        "number author { __typename login } "
+        "headRepository { databaseId nameWithOwner } "
+        "baseRepository { databaseId nameWithOwner } "
+        f"{extra}"
+        "} } }"
+    )
+
+
+_PR_METADATA_QUERY = _pr_query()
+_PR_CONTEXT_QUERY = _pr_query(
     "comments(last: 100) { "
     "pageInfo { hasPreviousPage } "
     "nodes { databaseId body author { "
     "__typename login ... on User { databaseId } ... on Bot { databaseId } "
-    "} } } } } }"
+    "} } } "
 )
 
 
@@ -149,7 +149,7 @@ class Transport(Protocol):
 
 
 def _origin(server_url: str) -> tuple[str, str]:
-    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in server_url):
+    if _has_whitespace_or_control_chars(server_url):
         raise ValueError("Invalid GitHub server origin.")
     parsed = urlsplit(server_url)
     host = parsed.hostname or ""
@@ -294,9 +294,9 @@ def _matches_no_proxy_entry(host: str, port: int, raw_entry: str) -> bool:
         return False
     if entry == "*":
         return True
-    if "/" in entry:
-        import ipaddress
+    import ipaddress
 
+    if "/" in entry:
         try:
             network = ipaddress.ip_network(entry, strict=False)
             address = ipaddress.ip_address(host)
@@ -310,8 +310,6 @@ def _matches_no_proxy_entry(host: str, port: int, raw_entry: str) -> bool:
     norm_host = host.lower().removesuffix(".")
     if not norm_pattern:
         return False
-    import ipaddress
-
     try:
         return ipaddress.ip_address(norm_host) == ipaddress.ip_address(norm_pattern)
     except ValueError:
@@ -481,20 +479,21 @@ class _PooledHttpsTransport:
             )
         else:
             ssl_context = self._get_ssl_context(cert_file, cert_dir)
+            conn_host, conn_port = (
+                (proxy.host, proxy.port)
+                if proxy is not None
+                else (target.host, target.port)
+            )
+            conn = http.client.HTTPSConnection(
+                conn_host, conn_port, timeout=self._timeout, context=ssl_context
+            )
             if proxy is not None:
-                conn = http.client.HTTPSConnection(
-                    proxy.host, proxy.port, timeout=self._timeout, context=ssl_context
-                )
                 tunnel_headers = (
                     {"Proxy-Authorization": proxy.auth_header}
                     if proxy.auth_header
                     else None
                 )
                 conn.set_tunnel(target.host, target.port, headers=tunnel_headers)
-            else:
-                conn = http.client.HTTPSConnection(
-                    target.host, target.port, timeout=self._timeout, context=ssl_context
-                )
         try:
             conn.connect()
             if conn.sock is not None:
@@ -708,6 +707,9 @@ def _comment_pages(
     raise ValueError("Comment pagination exceeded the limit.")
 
 
+_SKIPPED_UNTRUSTED = CommentPublication(_STATUS_SKIPPED, notice=COMMENT_SKIP_NOTICE)
+
+
 def publish_pr_comment(
     *,
     context: CommentContext,
@@ -733,39 +735,19 @@ def publish_pr_comment(
     }:
         return CommentPublication(_STATUS_SKIPPED)
     try:
-        if transport is not None:
+        use_pool = transport is None and _https_transport is _default_https_transport
+        active = _https_transport if transport is None else transport
+        with _PooledHttpsTransport() if use_pool else nullcontext(active) as resolved:
             return _publish(
                 context,
                 scope,
                 generation,
                 redacted_body,
                 token,
-                transport,
+                resolved,
                 issue_number,
-                accept_gzip=False,
+                accept_gzip=use_pool,
             )
-        if _https_transport is _default_https_transport:
-            with _PooledHttpsTransport() as pool:
-                return _publish(
-                    context,
-                    scope,
-                    generation,
-                    redacted_body,
-                    token,
-                    pool,
-                    issue_number,
-                    accept_gzip=True,
-                )
-        return _publish(
-            context,
-            scope,
-            generation,
-            redacted_body,
-            token,
-            _https_transport,
-            issue_number,
-            accept_gzip=False,
-        )
     except Exception:
         # Publication is optional; exception text and API bodies may hold secrets.
         return CommentPublication("warning", warning=COMMENT_WARNING)
@@ -805,12 +787,12 @@ def _publish(
         context.actor.lower() in _DEPENDABOT
         or _login(event.get("sender")) in _DEPENDABOT
     ):
-        return CommentPublication(_STATUS_SKIPPED, notice=COMMENT_SKIP_NOTICE)
+        return _SKIPPED_UNTRUSTED
     if not re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", context.repository
     ):
         raise ValueError("Invalid repository.")
-    if any(ord(c) < 32 or ord(c) == 127 for c in token):
+    if _has_control_chars(token):
         raise ValueError("Invalid publication token.")
     api = github_api_url(context.server_url)
     headers = {
@@ -834,7 +816,7 @@ def _publish(
         )
     target = _verified_target(context, issue_number, request, api)
     if target is None:
-        return CommentPublication(_STATUS_SKIPPED, notice=COMMENT_SKIP_NOTICE)
+        return _SKIPPED_UNTRUSTED
     number, repo_url = target
     author = _authenticated_author(request, graphql)
     return _upsert_comment(
@@ -991,7 +973,7 @@ def _publish_pr_event(
     if not _trusted_pr(
         context.event.get(_FIELD_PULL_REQUEST), context.repository, repository_id
     ):
-        return CommentPublication(_STATUS_SKIPPED, notice=COMMENT_SKIP_NOTICE)
+        return _SKIPPED_UNTRUSTED
     pull = _object(context.event.get(_FIELD_PULL_REQUEST))
     number = pull.get(_FIELD_NUMBER)
     if (
@@ -1013,10 +995,10 @@ def _publish_pr_event(
     if not isinstance(repo, dict) or not _matches_graphql_repo(
         repo, repository_id, context.repository
     ):
-        return CommentPublication(_STATUS_SKIPPED, notice=COMMENT_SKIP_NOTICE)
+        return _SKIPPED_UNTRUSTED
     live_pull = repo.get("pullRequest")
     if not isinstance(live_pull, dict):
-        return CommentPublication(_STATUS_SKIPPED, notice=COMMENT_SKIP_NOTICE)
+        return _SKIPPED_UNTRUSTED
     if (
         _graphql_login(live_pull.get(_FIELD_AUTHOR)).lower() in _DEPENDABOT
         or not _matches_graphql_repo(
@@ -1026,7 +1008,7 @@ def _publish_pr_event(
             live_pull.get("baseRepository"), repository_id, context.repository
         )
     ):
-        return CommentPublication(_STATUS_SKIPPED, notice=COMMENT_SKIP_NOTICE)
+        return _SKIPPED_UNTRUSTED
     live_number = live_pull.get(_FIELD_NUMBER)
     if not _positive_int(live_number) or live_number != number:
         raise ValueError("Mismatched pull request number.")
