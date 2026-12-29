@@ -10,12 +10,14 @@ from types import UnionType
 from typing import (
     Any,
     ClassVar,
+    Final,
     Literal,
     Optional,
     TypeVar,
     Union,
     get_args,
     get_origin,
+    get_type_hints,
 )
 
 _T = TypeVar("_T", bound="DataModel")
@@ -43,9 +45,9 @@ _MSG_INT = "Input should be a valid integer"
 _MSG_NONNEG_NUM = "Input should be a finite number greater than or equal to 0"
 _ERR_STR = "string_type"
 _ERR_GTE = "greater_than_equal"
-_KIND_PROTOCOL: Literal["protocol"] = "protocol"
+_KIND_PROTOCOL: Final = "protocol"
 _RUN_ERROR_KINDS = frozenset({"execution", "timeout", _KIND_PROTOCOL})
-_SOURCE_NATIVE: Literal["native"] = "native"
+_SOURCE_NATIVE: Final = "native"
 _REPORT_SOURCES = frozenset({_SOURCE_NATIVE, "tap"})
 _REPORT_DEFS_ORDER = (
     "InsoResult",
@@ -63,6 +65,7 @@ _PLAN_CACHE: dict[
     type,
     tuple[
         Mapping[str, _FieldValidator],
+        dict[str, _FieldValidator],
         tuple[_FieldPlan, ...],
         tuple[_ExtraValidator, ...],
     ],
@@ -82,8 +85,8 @@ def _class_plan(
 ) -> tuple[tuple[_FieldPlan, ...], tuple[_ExtraValidator, ...]]:
     validators = cls._validators
     cached = _PLAN_CACHE.get(cls)
-    if cached is not None and cached[0] is validators:
-        return cached[1], cached[2]
+    if cached is not None and cached[0] is validators and cached[1] == validators:
+        return cached[2], cached[3]
     flds = _dataclass_fields(cls)
     field_names = {item.name for item in flds}
     plan = tuple(
@@ -101,7 +104,7 @@ def _class_plan(
         for name, validator in validators.items()
         if name not in field_names
     )
-    _PLAN_CACHE[cls] = (validators, plan, extra)
+    _PLAN_CACHE[cls] = (validators, dict(validators), plan, extra)
     return plan, extra
 
 
@@ -502,6 +505,17 @@ def _def_schema(tp: type[Any], defs: dict[str, Any]) -> dict[str, Any]:
     return {_KEY_REF: f"#/$defs/{name}"}
 
 
+def _union_schema(
+    args: tuple[Any, ...], defs: dict[str, Any], field_name: str
+) -> dict[str, Any]:
+    branches = [
+        _schema_for_type(arg, defs, field_name) for arg in args if arg is not type(None)
+    ]
+    if type(None) in args:
+        branches.append({_KEY_TYPE: _TYPE_NULL})
+    return {"anyOf": branches}
+
+
 def _schema_for_type(tp: Any, defs: dict[str, Any], field_name: str) -> dict[str, Any]:
     if tp in _TYPE_MAP:
         spec: dict[str, Any] = {_KEY_TYPE: _TYPE_MAP[tp]}
@@ -511,6 +525,8 @@ def _schema_for_type(tp: Any, defs: dict[str, Any], field_name: str) -> dict[str
     origin = get_origin(tp)
     if origin is Literal:
         return _literal_schema(get_args(tp))
+    if origin in (Union, UnionType):
+        return _union_schema(get_args(tp), defs, field_name)
     if origin is list:
         return {
             "items": _schema_for_type(get_args(tp)[0], defs, ""),
@@ -526,25 +542,23 @@ def _schema_for_type(tp: Any, defs: dict[str, Any], field_name: str) -> dict[str
     raise TypeError(f"Unsupported schema annotation: {tp!r}")
 
 
-def _schema_for_field(item: Any, defs: dict[str, Any]) -> dict[str, Any]:
-    origin = get_origin(item.type)
-    args = get_args(item.type)
-    if origin in (Union, UnionType) and type(None) in args:
-        branches = [
-            _schema_for_type(arg, defs, item.name)
-            for arg in args
-            if arg is not type(None)
-        ]
-        spec: dict[str, Any] = {"anyOf": [*branches, {_KEY_TYPE: _TYPE_NULL}]}
-        if item.default is not MISSING:
-            spec[_KEY_DEFAULT] = (
-                item.default.value if isinstance(item.default, Enum) else item.default
-            )
-        if not (len(branches) == 1 and _KEY_REF in branches[0]):
-            spec[_KEY_TITLE] = _title(item.name)
-        return spec
-    spec = _schema_for_type(item.type, defs, item.name)
-    if _KEY_REF not in spec:
+def _is_ref_schema(spec: dict[str, Any]) -> bool:
+    if _KEY_REF in spec:
+        return True
+    branches = spec.get("anyOf")
+    return (
+        isinstance(branches, list)
+        and len(branches) == 2
+        and branches[1] == {_KEY_TYPE: _TYPE_NULL}
+        and _KEY_REF in branches[0]
+    )
+
+
+def _schema_for_field(
+    item: Any, field_type: Any, defs: dict[str, Any]
+) -> dict[str, Any]:
+    spec = _schema_for_type(field_type, defs, item.name)
+    if not _is_ref_schema(spec):
         spec[_KEY_TITLE] = _title(item.name)
     if item.default is not MISSING:
         spec[_KEY_DEFAULT] = (
@@ -555,8 +569,12 @@ def _schema_for_field(item: Any, defs: dict[str, Any]) -> dict[str, Any]:
 
 def _object_schema(cls: type[Any], defs: dict[str, Any]) -> dict[str, Any]:
     flds = _dataclass_fields(cls)
+    hints = get_type_hints(cls, localns={cls.__name__: cls})
     return {
-        "properties": {item.name: _schema_for_field(item, defs) for item in flds},
+        "properties": {
+            item.name: _schema_for_field(item, hints.get(item.name, item.type), defs)
+            for item in flds
+        },
         "required": [
             item.name
             for item in flds

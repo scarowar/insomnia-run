@@ -412,3 +412,47 @@ def test_integral_finite_floats_are_accepted_for_report_integers():
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__context__ is None
     assert "TOP_SECRET_JSON" not in repr(exc_info.value)
+
+
+def test_in_place_validator_mutation_invalidates_plan_cache():
+    from dataclasses import dataclass
+    from typing import Any, ClassVar
+    from insomnia_run.models import DataModel, _strict_int, _strict_str
+
+    @dataclass(kw_only=True)
+    class Payload(DataModel):
+        value: Any
+        _validators: ClassVar[dict[str, Any]] = {"value": _strict_str}
+
+    assert Payload(value="ok").value == "ok"
+    assert Payload.model_validate({"value": "ok"}).value == "ok"
+
+    Payload._validators["value"] = _strict_int
+    with pytest.raises(ValidationError):
+        Payload(value="bad")
+    with pytest.raises(ValidationError):
+        Payload.model_validate({"value": "bad"})
+    assert Payload.model_validate({"value": 7}).value == 7
+
+
+def test_schema_generator_handles_forward_refs_and_nested_optionals():
+    from dataclasses import dataclass, field
+    from typing import Optional
+    from insomnia_run.models import _object_schema
+
+    @dataclass(kw_only=True)
+    class TreeReport(InsoRunReport):
+        child: Optional["TreeReport"] = None
+        scores: list[Optional[int]] = field(default_factory=list)
+        mapping: dict[str, Optional[float]] = field(default_factory=dict)
+
+    defs: dict = {}
+    schema = _object_schema(TreeReport, defs)
+    assert schema["properties"]["child"]["anyOf"][0] == {"$ref": "#/$defs/TreeReport"}
+    assert schema["properties"]["scores"]["items"] == {
+        "anyOf": [{"type": "integer"}, {"type": "null"}]
+    }
+    assert schema["properties"]["mapping"]["additionalProperties"] == {
+        "anyOf": [{"type": "number"}, {"type": "null"}]
+    }
+    assert "TreeReport" in defs
