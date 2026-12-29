@@ -1541,14 +1541,16 @@ def test_staged_verified_binary_isolates_cache_inode_from_in_place_rewrite(tmp_p
     assert (target.stat().st_mode & 0o777) == 0o700
 
 
-def test_verify_inso_cache_key_skips_heavy_imports():
+def test_verify_inso_cache_key_skips_heavy_imports(tmp_path):
+    import os
     import subprocess
 
+    cache_dir = tmp_path / "ir-ck-test"
     script = (
         "import runpy, sys;"
         "sys.path.insert(0, 'scripts');"
         "sys.argv=['verify_inso_release.py','--asset','inso-linux-x64-13.3.1.tar.xz',"
-        "'--cache-directory','/tmp/ir-ck-test','--cache-key'];"
+        f"'--cache-directory',{str(cache_dir)!r},'--cache-key'];"
         "runpy.run_path('scripts/verify_inso_release.py', run_name='__main__');"
     )
     probe = (
@@ -1559,6 +1561,7 @@ def test_verify_inso_cache_key_skips_heavy_imports():
     result = subprocess.run(
         [sys.executable, "-c", probe],
         cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "RUNNER_TEMP": str(tmp_path)},
         capture_output=True,
         text=True,
         check=False,
