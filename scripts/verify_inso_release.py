@@ -1,20 +1,16 @@
 """Install an Inso binary only from an explicitly verified release archive."""
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import secrets
 import stat
 import sys
-import tarfile
-from typing import BinaryIO, Callable, Iterator
-import zipfile
+from typing import Any, BinaryIO, Callable
 
-from install_runtime import download_archive
 from runtime_bundle import (
     ARCHIVE_SIZE_ERROR,
     BINARY_SHA_ERROR,
@@ -36,7 +32,21 @@ _INSO_BINARY_NAME = "inso"
 _ARCHIVE_CACHE_NAME = "archive"
 _ARCHIVE_SHA_ERROR = "Archive failed SHA-256 verification"
 _RUNNER_TEMP_ENV = "RUNNER_TEMP"
-_O_NOFOLLOW_ATTR = "O_NOFOLLOW"
+_DOWNLOAD_ARCHIVE_ATTR = "download_archive"
+_STORE_TRUE = "store_true"
+
+
+def __getattr__(name: str) -> Any:
+    if name == _DOWNLOAD_ARCHIVE_ATTR:
+        from install_runtime import download_archive
+
+        return download_archive
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _download_archive(*args: Any, **kwargs: Any) -> None:
+    fn = globals().get(_DOWNLOAD_ARCHIVE_ATTR) or __getattr__(_DOWNLOAD_ARCHIVE_ATTR)
+    fn(*args, **kwargs)
 
 
 def binary_asset_key(asset: str) -> str:
@@ -122,7 +132,6 @@ def install_inso(
     *,
     archive_dir_fd: int | None = None,
 ) -> Path:
-    # Explicit archives always take precedence over preinstalled executables.
     if destination.is_symlink():
         raise ValueError("Inso destination must not be a symlink")
     with snapshot_verified_stream(
@@ -146,124 +155,46 @@ def _is_directory_entry(name: str, *, dir_fd: int) -> bool:
         return False
 
 
-def _try_install_from_cache(
-    parent: int, args: argparse.Namespace, digest: str
+def _try_cache_hit(
+    parent: int,
+    args: argparse.Namespace,
+    entry_name: str,
+    digest: str,
+    *,
+    is_binary: bool,
 ) -> bool | None:
-    archive = Path(_ARCHIVE_CACHE_NAME)
+    entry = Path(entry_name)
     if args.install_dir is None:
         try:
-            cached = sha256_file(archive, dir_fd=parent)
+            cached = sha256_file(entry, dir_fd=parent)
         except FileNotFoundError:
             return False
         if cached == digest:
             require_directory_identity(args.cache_directory, parent)
             return None
         return True
+    sha_error = BINARY_SHA_ERROR if is_binary else _ARCHIVE_SHA_ERROR
     with ExitStack() as stack:
         try:
-            source = stack.enter_context(regular_file(archive, dir_fd=parent))
+            source = stack.enter_context(regular_file(entry, dir_fd=parent))
         except FileNotFoundError:
             return False
         try:
-            stream = stack.enter_context(snapshot_verified_fileobj(source, digest))
+            if is_binary:
+                commit = stack.enter_context(
+                    staged_verified_binary_file(source, digest, args.install_dir)
+                )
+                require_directory_identity(args.cache_directory, parent)
+                commit()
+            else:
+                stream = stack.enter_context(snapshot_verified_fileobj(source, digest))
+                require_directory_identity(args.cache_directory, parent)
+                extract_single_binary_from_stream(stream, args.install_dir)
         except ValueError as error:
-            if str(error) not in (_ARCHIVE_SHA_ERROR, ARCHIVE_SIZE_ERROR):
+            if str(error) not in (sha_error, ARCHIVE_SIZE_ERROR):
                 raise
             return True
-        require_directory_identity(args.cache_directory, parent)
-        extract_single_binary_from_stream(stream, args.install_dir)
         return None
-
-
-def _try_install_binary_from_cache(
-    parent: int, args: argparse.Namespace, binary_digest: str
-) -> bool | None:
-    target = Path(_INSO_BINARY_NAME)
-    if args.install_dir is None:
-        try:
-            cached = sha256_file(target, dir_fd=parent)
-        except FileNotFoundError:
-            return False
-        if cached == binary_digest:
-            require_directory_identity(args.cache_directory, parent)
-            return None
-        return True
-    with ExitStack() as stack:
-        try:
-            source = stack.enter_context(regular_file(target, dir_fd=parent))
-        except FileNotFoundError:
-            return False
-        try:
-            commit = stack.enter_context(
-                staged_verified_binary_file(source, binary_digest, args.install_dir)
-            )
-        except ValueError as error:
-            if str(error) not in (BINARY_SHA_ERROR, ARCHIVE_SIZE_ERROR):
-                raise
-            return True
-        require_directory_identity(args.cache_directory, parent)
-        commit()
-        return None
-
-
-def _cleanup_scratch_subdir(parent: int, name: str, scratch_fd: int) -> None:
-    try:
-        with os.scandir(scratch_fd) as entries:
-            for entry in entries:
-                try:
-                    os.unlink(entry.name, dir_fd=scratch_fd)
-                except FileNotFoundError:
-                    pass
-                except OSError as error:
-                    print(
-                        f"Warning: failed to remove scratch entry '{entry.name}': {error}",
-                        file=sys.stderr,
-                    )
-    except OSError as error:
-        print(
-            f"Warning: failed to scan scratch directory '{name}': {error}",
-            file=sys.stderr,
-        )
-    try:
-        os.close(scratch_fd)
-    except OSError as error:
-        print(
-            f"Warning: failed to close scratch directory '{name}': {error}",
-            file=sys.stderr,
-        )
-    try:
-        os.rmdir(name, dir_fd=parent)
-    except FileNotFoundError:
-        pass
-    except OSError as error:
-        print(
-            f"Warning: failed to remove scratch directory '{name}': {error}",
-            file=sys.stderr,
-        )
-
-
-@contextmanager
-def _scratch_subdir(parent: int, prefix: str) -> Iterator[tuple[str, int]]:
-    name = f"{prefix}{secrets.token_hex(12)}"
-    os.mkdir(name, mode=0o700, dir_fd=parent)
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, _O_NOFOLLOW_ATTR, 0)
-    try:
-        scratch_fd = os.open(name, flags, dir_fd=parent)
-    except BaseException:
-        try:
-            os.rmdir(name, dir_fd=parent)
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            print(
-                f"Warning: failed to remove scratch directory '{name}': {error}",
-                file=sys.stderr,
-            )
-        raise
-    try:
-        yield name, scratch_fd
-    finally:
-        _cleanup_scratch_subdir(parent, name, scratch_fd)
 
 
 def _unlink_legacy_archive(parent: int) -> None:
@@ -271,17 +202,34 @@ def _unlink_legacy_archive(parent: int) -> None:
         os.unlink(_ARCHIVE_CACHE_NAME, dir_fd=parent)
     except (FileNotFoundError, IsADirectoryError):
         pass
-    except PermissionError as error:
-        if not _is_directory_entry(_ARCHIVE_CACHE_NAME, dir_fd=parent):
-            print(
-                f"Warning: failed to remove legacy archive cache: {error}",
-                file=sys.stderr,
-            )
     except OSError as error:
+        if isinstance(error, PermissionError) and _is_directory_entry(
+            _ARCHIVE_CACHE_NAME, dir_fd=parent
+        ):
+            return
         print(
-            f"Warning: failed to remove legacy archive cache: {error}",
-            file=sys.stderr,
+            f"Warning: failed to remove legacy archive cache: {error}", file=sys.stderr
         )
+
+
+def _commit_verified_binary(
+    parent: int,
+    args: argparse.Namespace,
+    cache_commit: Callable[[], Path],
+    binary_digest: str,
+) -> None:
+    require_directory_identity(args.cache_directory, parent)
+    cache_commit()
+    if args.install_dir is not None:
+        with (
+            regular_file(Path(_INSO_BINARY_NAME), dir_fd=parent) as source,
+            staged_verified_binary_file(
+                source, binary_digest, args.install_dir
+            ) as commit,
+        ):
+            require_directory_identity(args.cache_directory, parent)
+            commit()
+    _unlink_legacy_archive(parent)
 
 
 def _download_and_stage_binary(
@@ -291,40 +239,25 @@ def _download_and_stage_binary(
     archive_digest: str,
     binary_digest: str,
 ) -> None:
+    import secrets
+
     temp_archive = args.cache_directory / f".insomnia-archive-{secrets.token_hex(12)}"
     with ExitStack() as stack:
-        scratch_name, scratch_fd = stack.enter_context(
-            _scratch_subdir(parent, ".insomnia-extract-")
-        )
-        extract_dir = args.cache_directory / scratch_name
         cache_commit: Callable[[], Path] | None = None
-        install_commit: Callable[[], Path] | None = None
-        extracted: Path | None = None
 
         def _extract_and_verify(stream: BinaryIO) -> None:
-            nonlocal cache_commit, extracted, install_commit
-            extracted = extract_single_binary_from_stream(
-                stream, extract_dir, destination_dir_fd=scratch_fd
-            )
-            source = stack.enter_context(
-                regular_file(Path(_INSO_BINARY_NAME), dir_fd=scratch_fd)
-            )
+            nonlocal cache_commit
             cache_commit = stack.enter_context(
-                staged_verified_binary_file(
-                    source,
-                    binary_digest,
+                staged_single_binary_from_stream(
+                    stream,
                     args.cache_directory,
-                    parent_fd=parent,
+                    expected_digest=binary_digest,
+                    destination_dir_fd=parent,
                 )
             )
-            if args.install_dir is not None:
-                source.seek(0)
-                install_commit = stack.enter_context(
-                    staged_verified_binary_file(source, binary_digest, args.install_dir)
-                )
 
         try:
-            download_archive(
+            _download_archive(
                 location,
                 temp_archive,
                 token=os.environ.get("INSOMNIA_RUN_DOWNLOAD_TOKEN", ""),
@@ -335,13 +268,9 @@ def _download_and_stage_binary(
                 dir_fd=parent,
                 on_verified_stream=_extract_and_verify,
             )
-            require_directory_identity(args.cache_directory, parent)
-            if extracted is None or cache_commit is None:
+            if cache_commit is None:
                 raise ValueError(BINARY_SHA_ERROR)
-            cache_commit()
-            if install_commit is not None:
-                install_commit()
-            _unlink_legacy_archive(parent)
+            _commit_verified_binary(parent, args, cache_commit, binary_digest)
         finally:
             try:
                 os.unlink(temp_archive.name, dir_fd=parent)
@@ -352,6 +281,9 @@ def _download_and_stage_binary(
 def _try_install_legacy_archive(
     parent: int, args: argparse.Namespace, digest: str, binary_digest: str
 ) -> bool:
+    import tarfile
+    import zipfile
+
     archive = Path(_ARCHIVE_CACHE_NAME)
     try:
         os.stat(archive, dir_fd=parent, follow_symlinks=False)
@@ -363,42 +295,21 @@ def _try_install_legacy_archive(
             snapshot_verified_stream(archive, digest, archive_dir_fd=parent) as stream,
             ExitStack() as stack,
         ):
-            scratch_name, scratch_fd = stack.enter_context(
-                _scratch_subdir(parent, ".insomnia-extract-")
-            )
-            extract_single_binary_from_stream(
-                stream,
-                args.cache_directory / scratch_name,
-                destination_dir_fd=scratch_fd,
-            )
-            source = stack.enter_context(
-                regular_file(Path(_INSO_BINARY_NAME), dir_fd=scratch_fd)
-            )
             committing = True
             try:
                 cache_commit = stack.enter_context(
-                    staged_verified_binary_file(
-                        source,
-                        binary_digest,
+                    staged_single_binary_from_stream(
+                        stream,
                         args.cache_directory,
-                        parent_fd=parent,
+                        expected_digest=binary_digest,
+                        destination_dir_fd=parent,
                     )
                 )
             except ValueError as error:
                 if not args.offline_install and str(error) == BINARY_SHA_ERROR:
                     return False
                 raise
-            install_commit: Callable[[], Path] | None = None
-            if args.install_dir is not None:
-                source.seek(0)
-                install_commit = stack.enter_context(
-                    staged_verified_binary_file(source, binary_digest, args.install_dir)
-                )
-            require_directory_identity(args.cache_directory, parent)
-            cache_commit()
-            if install_commit is not None:
-                install_commit()
-            _unlink_legacy_archive(parent)
+            _commit_verified_binary(parent, args, cache_commit, binary_digest)
         return True
     except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile):
         if committing or args.offline_install:
@@ -415,7 +326,9 @@ def _install_cached_release(
 ) -> None:
     with open_directory(args.cache_directory, create=True) as parent:
         if binary_digest:
-            cache_exists = _try_install_binary_from_cache(parent, args, binary_digest)
+            cache_exists = _try_cache_hit(
+                parent, args, _INSO_BINARY_NAME, binary_digest, is_binary=True
+            )
             if cache_exists is None:
                 return
             if _try_install_legacy_archive(parent, args, digest, binary_digest):
@@ -424,7 +337,9 @@ def _install_cached_release(
                 raise ValueError(BINARY_SHA_ERROR)
             _download_and_stage_binary(parent, args, location, digest, binary_digest)
             return
-        cache_exists = _try_install_from_cache(parent, args, digest)
+        cache_exists = _try_cache_hit(
+            parent, args, _ARCHIVE_CACHE_NAME, digest, is_binary=False
+        )
         if cache_exists is None:
             return
         if cache_exists and args.offline_install:
@@ -442,7 +357,7 @@ def _install_cached_release(
                     )
 
                 callback = _extract_callback
-            download_archive(
+            _download_archive(
                 location,
                 args.cache_directory / _ARCHIVE_CACHE_NAME,
                 token=os.environ.get("INSOMNIA_RUN_DOWNLOAD_TOKEN", ""),
@@ -468,53 +383,91 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--install-dir", type=Path)
     parser.add_argument("--download-token-origin", default="")
     parser.add_argument("--download-origin", action="append", default=[])
-    parser.add_argument("--offline-install", action="store_true")
-    parser.add_argument("--cache-key", action="store_true")
+    parser.add_argument("--offline-install", action=_STORE_TRUE)
+    parser.add_argument("--cache-key", action=_STORE_TRUE)
+    parser.add_argument("--emit-output", action=_STORE_TRUE)
+    parser.add_argument("--verify-file", type=Path)
     return parser
+
+
+def _run_verify_file(
+    args: argparse.Namespace, parser: argparse.ArgumentParser, version: str
+) -> None:
+    _check_runner_paths(args.cache_directory, args.verify_file.parent)
+    expected_digest(args.asset, MANIFEST, args.inso_sha256)
+    binary_digest = expected_binary_digest(
+        args.asset, MANIFEST, inso_archive=args.inso_archive
+    )
+    if not binary_digest:
+        parser.exit(1, "")
+    entry_name = args.verify_file.name
+    with open_directory(args.verify_file.parent) as parent_fd:
+        entry_stat = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISREG(entry_stat.st_mode) or (entry_stat.st_mode & 0o022):
+            parser.exit(1, "")
+        if sha256_file(Path(entry_name), dir_fd=parent_fd) != binary_digest:
+            parser.exit(1, "")
+    print(version)
+
+
+def _run_main(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    match = re.fullmatch(
+        r"inso-(linux-x64|macos)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.(?:tar\.xz|zip)",
+        args.asset,
+    )
+    if not match:
+        raise ValueError("Invalid Inso release asset name")
+    version, platform_name = match[2], match[1]
+    if args.verify_file is not None:
+        _run_verify_file(args, parser, version)
+        return
+    _check_runner_paths(args.cache_directory, args.install_dir)
+    digest = expected_digest(args.asset, MANIFEST, args.inso_sha256)
+    binary_digest = expected_binary_digest(
+        args.asset, MANIFEST, inso_archive=args.inso_archive
+    )
+    if args.inso_archive and not args.inso_sha256:
+        raise ValueError("A custom inso-archive requires explicit inso-sha256")
+    if args.cache_key:
+        print(
+            cache_identity(
+                version,
+                platform_name,
+                digest,
+                args.inso_archive,
+                binary_digest=binary_digest,
+            )
+        )
+        return
+    location = (
+        args.inso_archive
+        or f"https://github.com/Kong/insomnia/releases/download/core%40{version}/{args.asset}"
+    )
+    _install_cached_release(args, location, digest, binary_digest=binary_digest)
+    if args.emit_output:
+        lines = (
+            ["verified-binary=true", f"version={version}"]
+            if binary_digest
+            else ["verified-binary=false"]
+        )
+        print("\n".join(lines))
 
 
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
     try:
-        match = re.fullmatch(
-            r"inso-(linux-x64|macos)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.(?:tar\.xz|zip)",
-            args.asset,
-        )
-        if not match:
-            raise ValueError("Invalid Inso release asset name")
-        _check_runner_paths(args.cache_directory, args.install_dir)
-        digest = expected_digest(args.asset, MANIFEST, args.inso_sha256)
-        binary_digest = expected_binary_digest(
-            args.asset, MANIFEST, inso_archive=args.inso_archive
-        )
-        if args.inso_archive and not args.inso_sha256:
-            raise ValueError("A custom inso-archive requires explicit inso-sha256")
-        if args.cache_key:
-            print(
-                cache_identity(
-                    match[2],
-                    match[1],
-                    digest,
-                    args.inso_archive,
-                    binary_digest=binary_digest,
-                )
-            )
-            return
-        location = (
-            args.inso_archive
-            or f"https://github.com/Kong/insomnia/releases/download/core%40{match[2]}/{args.asset}"
-        )
-        _install_cached_release(args, location, digest, binary_digest=binary_digest)
-    except (
-        OSError,
-        ValueError,
-        RuntimeError,
-        tarfile.TarError,
-        zipfile.BadZipFile,
-    ) as error:
+        _run_main(args, parser)
+    except (OSError, ValueError, RuntimeError) as error:
         reason = str(error) if isinstance(error, ValueError) else type(error).__name__
         parser.exit(1, f"Inso installation failed: {reason}\n")
+    except Exception as error:
+        import tarfile
+        import zipfile
+
+        if isinstance(error, (tarfile.TarError, zipfile.BadZipFile)):
+            parser.exit(1, f"Inso installation failed: {type(error).__name__}\n")
+        raise
 
 
 if __name__ == "__main__":

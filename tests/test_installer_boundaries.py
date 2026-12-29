@@ -937,7 +937,16 @@ def test_download_archive_callback_uses_sealed_memory_stream_despite_disk_rewrit
 
     def on_stream(stream):
         observed["writable"] = stream.writable()
-        observed["data"] = stream.read()
+        with stream as entered:
+            assert entered is stream
+            observed["data"] = entered.read()
+        stream.seek(0)
+        assert not hasattr(iter(stream), "write")
+        assert list(stream) == [payload]
+        assert not hasattr(stream, "name")
+        for blocked in ("getbuffer", "fileno", "detach", "raw"):
+            with pytest.raises(io.UnsupportedOperation):
+                getattr(stream, blocked)
         with pytest.raises(io.UnsupportedOperation):
             stream.write(b"x")
         with pytest.raises(io.UnsupportedOperation):
@@ -972,7 +981,16 @@ def test_download_archive_overflow_callback_receives_read_only_stream(
 
     def on_stream(stream):
         observed["writable"] = stream.writable()
-        observed["data"] = stream.read()
+        with stream as entered:
+            assert entered is stream
+            observed["data"] = entered.read()
+        stream.seek(0)
+        assert not hasattr(iter(stream), "write")
+        assert list(stream) == [payload]
+        assert not hasattr(stream, "name")
+        for blocked in ("getbuffer", "fileno", "detach", "raw"):
+            with pytest.raises(io.UnsupportedOperation):
+                getattr(stream, blocked)
         with pytest.raises(io.UnsupportedOperation):
             stream.write(b"x")
         with pytest.raises(io.UnsupportedOperation):
@@ -980,7 +998,14 @@ def test_download_archive_overflow_callback_receives_read_only_stream(
         with pytest.raises(io.UnsupportedOperation):
             stream.truncate(0)
 
+    orig_snapshot = install_runtime.snapshot_verified_fileobj
+
+    def spill_snapshot(*args, **kwargs):
+        kwargs["memory_limit"] = 4
+        return orig_snapshot(*args, **kwargs)
+
     monkeypatch.setattr(install_runtime, "SNAPSHOT_MEMORY_LIMIT", 4)
+    monkeypatch.setattr(install_runtime, "snapshot_verified_fileobj", spill_snapshot)
     install_runtime.download_archive(
         str(source),
         dest,
@@ -989,6 +1014,23 @@ def test_download_archive_overflow_callback_receives_read_only_stream(
     )
     assert observed == {"writable": False, "data": payload}
     assert dest.read_bytes() == payload
+
+
+def test_snapshot_verified_fileobj_spill_yields_read_only_descriptor(tmp_path):
+    import errno
+    import os
+
+    payload = b"spilled-verified-archive"
+    digest = hashlib.sha256(payload).hexdigest()
+    with runtime_bundle.snapshot_verified_fileobj(
+        io.BytesIO(payload), digest, scratch_dir=tmp_path, memory_limit=4
+    ) as stream:
+        assert stream.writable() is False
+        fd = stream.fileno()
+        with pytest.raises(OSError) as excinfo:
+            os.pwrite(fd, b"x", 0)
+        assert excinfo.value.errno == errno.EBADF
+        assert stream.read() == payload
 
 
 def test_download_archive_overflow_callback_rejects_in_place_staging_rewrite(
@@ -1278,25 +1320,21 @@ def test_download_and_stage_binary_parent_swap_preserves_outside_scratch(
     binary_digest = hashlib.sha256(binary).hexdigest()
     source = tmp_path / "source.tar.xz"
     source.write_bytes(raw)
-    original_extract = verify_inso_release.extract_single_binary_from_stream
-    outside_sentinel: Path | None = None
+    original_stage = verify_inso_release.staged_single_binary_from_stream
+    outside_sentinel = outside / "sentinel"
+    outside_sentinel.write_bytes(b"keep")
 
-    def extract_then_swap(stream, extract_dir, **kwargs):
-        nonlocal outside_sentinel
-        result = original_extract(stream, extract_dir, **kwargs)
-        mirrored = outside / extract_dir.name
-        mirrored.mkdir()
-        outside_sentinel = mirrored / "sentinel"
-        outside_sentinel.write_bytes(b"keep")
+    def stage_then_swap(stream, dest, **kwargs):
+        ctx = original_stage(stream, dest, **kwargs)
         cache_dir.rename(runner / "previous")
         cache_dir.symlink_to(outside, target_is_directory=True)
-        return result
+        return ctx
 
     monkeypatch.setenv("RUNNER_TEMP", str(runner))
     monkeypatch.setattr(
         verify_inso_release,
-        "extract_single_binary_from_stream",
-        extract_then_swap,
+        "staged_single_binary_from_stream",
+        stage_then_swap,
     )
     args = argparse.Namespace(
         cache_directory=cache_dir,
@@ -1309,8 +1347,8 @@ def test_download_and_stage_binary_parent_swap_preserves_outside_scratch(
         verify_inso_release._install_cached_release(
             args, str(source), archive_digest, binary_digest=binary_digest
         )
-    assert outside_sentinel is not None
     assert outside_sentinel.read_bytes() == b"keep"
+    assert sorted(p.name for p in outside.iterdir()) == ["sentinel"]
     assert not (runner / "bin" / "inso").exists()
     assert not capsys.readouterr().out
 
@@ -1514,30 +1552,55 @@ def test_legacy_archive_wrong_binary_digest_falls_back_online(tmp_path, monkeypa
     assert called == [True]
 
 
-def test_cleanup_scratch_subdir_closes_safely_and_removes_dir(
-    tmp_path, monkeypatch, capsys
-):
+def test_staged_verified_binary_isolates_cache_inode_from_in_place_rewrite(tmp_path):
+    cache_dir = tmp_path / "cache"
+    install_dir = tmp_path / "bin"
+    cache_dir.mkdir()
+    payload = b"verified-isolated-binary"
+    digest = hashlib.sha256(payload).hexdigest()
+    cached = cache_dir / "inso"
+    cached.write_bytes(payload)
+    cached.chmod(0o700)
+
+    with (
+        runtime_bundle.open_directory(cache_dir) as src_fd,
+        runtime_bundle.regular_file(Path("inso"), dir_fd=src_fd) as src,
+        runtime_bundle.staged_verified_binary_file(src, digest, install_dir) as commit,
+    ):
+        with cached.open("r+b") as writer:
+            writer.write(b"mutated-after-stage!!")
+            writer.flush()
+        target = commit()
+
+    assert target.read_bytes() == payload
+    assert target.stat().st_ino != cached.stat().st_ino
+    assert (target.stat().st_mode & 0o777) == 0o700
+
+
+def test_verify_inso_cache_key_skips_heavy_imports(tmp_path):
     import os
+    import subprocess
 
-    runner = tmp_path / "runner"
-    runner.mkdir()
-    monkeypatch.setenv("RUNNER_TEMP", str(runner))
-    parent = os.open(runner, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        name = ".closefail-test"
-        os.mkdir(name, mode=0o700, dir_fd=parent)
-        scratch_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)
-        real_close = os.close
-
-        def fail_once(fd):
-            if fd == scratch_fd:
-                real_close(fd)
-                raise OSError(5, "EIO on close")
-            return real_close(fd)
-
-        monkeypatch.setattr(os, "close", fail_once)
-        verify_inso_release._cleanup_scratch_subdir(parent, name, scratch_fd)
-    finally:
-        os.close(parent)
-    assert not (runner / ".closefail-test").exists()
-    assert "EIO on close" in capsys.readouterr().err
+    cache_dir = tmp_path / "ir-ck-test"
+    script = (
+        "import runpy, sys;"
+        "sys.path.insert(0, 'scripts');"
+        "sys.argv=['verify_inso_release.py','--asset','inso-linux-x64-13.3.1.tar.xz',"
+        f"'--cache-directory',{str(cache_dir)!r},'--cache-key'];"
+        "runpy.run_path('scripts/verify_inso_release.py', run_name='__main__');"
+    )
+    probe = (
+        script
+        + "bad=[m for m in ('install_runtime','tarfile','zipfile','subprocess','urllib.request') if m in sys.modules];"
+        + "assert not bad, f'unexpected imports: {bad}'"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "RUNNER_TEMP": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip().startswith("insomnia-run-inso-bin-v1-")

@@ -294,16 +294,138 @@ def test_preinstalled_inso_must_match_the_requested_version(tmp_path, installed,
 def test_verify_inso_step_is_skipped_when_detect_matched_and_run_reads_both():
     action = load_action()
     verify = step_by_name(action, "Verify Inso CLI")
-    assert verify["if"] == "steps.detect-inso.outputs.found != 'true'"
+    assert (
+        verify["if"]
+        == "steps.detect-inso.outputs.found != 'true' && steps.install-inso.outputs.verified-binary != 'true'"
+    )
     run_cli = step_by_name(action, "Run Insomnia")
     assert (
         run_cli["env"]["INSOMNIA_RUN_INSO_VERSION"]
-        == "${{ steps.detect-inso.outputs.version || steps.verify-inso.outputs.version }}"
+        == "${{ steps.detect-inso.outputs.version || steps.install-inso.outputs.version || steps.verify-inso.outputs.version }}"
     )
     assert (
         run_cli["env"]["USE_INSTALLED_INSO"]
-        == "${{ steps.detect-inso.outputs.found != 'true' }}"
+        == "${{ steps.detect-inso.outputs.found != 'true' || steps.detect-inso.outputs.use-installed == 'true' }}"
     )
+
+
+def test_detect_inso_reuses_verified_prior_installed_binary(tmp_path):
+    import hashlib
+    import json
+
+    runner_temp = tmp_path / "runner"
+    bin_dir = runner_temp / "insomnia-run-inso" / "bin"
+    bin_dir.mkdir(parents=True)
+    binary = b"verified-reused-inso"
+    binary_digest = hashlib.sha256(binary).hexdigest()
+    inso_path = bin_dir / "inso"
+    inso_path.write_bytes(binary)
+    inso_path.chmod(0o700)
+    action_path = tmp_path / "action"
+    (action_path / "scripts").mkdir(parents=True)
+    for script_name in ("verify_inso_release.py", "runtime_bundle.py"):
+        (action_path / "scripts" / script_name).write_bytes(
+            (ROOT / "scripts" / script_name).read_bytes()
+        )
+    (action_path / "inso-checksums.json").write_text(
+        json.dumps(
+            {
+                "inso-linux-x64-13.3.1.tar.xz": "a" * 64,
+                "inso-linux-x64-13.3.1.bin": binary_digest,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Use a minimal PATH without any preinstalled inso.
+    empty_path = tmp_path / "empty_bin"
+    empty_path.mkdir()
+    result = run_step(
+        step_by_name(load_action(), "Detect Inso CLI"),
+        tmp_path,
+        PATH=f"{empty_path}:/usr/bin:/bin",
+        RUNNER_TEMP=str(runner_temp),
+        RUNNER_OS="Linux",
+        RUNNER_ARCH="X64",
+        INSO_VERSION="13.3.1",
+        INSO_ARCHIVE="",
+        INSO_SHA256="",
+        PYTHON_BIN=sys.executable,
+        ACTION_PATH=str(action_path),
+    )
+    assert result.returncode == 0, result.stderr
+    outputs = dict(
+        line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines()
+    )
+    assert outputs == {
+        "found": "true",
+        "version": "13.3.1",
+        "use-installed": "true",
+    }
+
+    # Tampered binary in RUNNER_TEMP must not be reused.
+    inso_path.write_bytes(b"tampered")
+    (tmp_path / "output").unlink()
+    result_bad = run_step(
+        step_by_name(load_action(), "Detect Inso CLI"),
+        tmp_path,
+        PATH=f"{empty_path}:/usr/bin:/bin",
+        RUNNER_TEMP=str(runner_temp),
+        RUNNER_OS="Linux",
+        RUNNER_ARCH="X64",
+        INSO_VERSION="13.3.1",
+        INSO_ARCHIVE="",
+        INSO_SHA256="",
+        PYTHON_BIN=sys.executable,
+        ACTION_PATH=str(action_path),
+    )
+    assert result_bad.returncode == 0, result_bad.stderr
+    assert (tmp_path / "output").read_text().strip() == "found=false"
+
+    # Conflicting INSO_SHA256 must not reuse the prior binary even when bytes match.
+    inso_path.write_bytes(binary)
+    inso_path.chmod(0o700)
+    (tmp_path / "output").unlink()
+    result_conflict = run_step(
+        step_by_name(load_action(), "Detect Inso CLI"),
+        tmp_path,
+        PATH=f"{empty_path}:/usr/bin:/bin",
+        RUNNER_TEMP=str(runner_temp),
+        RUNNER_OS="Linux",
+        RUNNER_ARCH="X64",
+        INSO_VERSION="13.3.1",
+        INSO_ARCHIVE="",
+        INSO_SHA256="b" * 64,
+        PYTHON_BIN=sys.executable,
+        ACTION_PATH=str(action_path),
+    )
+    assert result_conflict.returncode == 0, result_conflict.stderr
+    assert (tmp_path / "output").read_text().strip() == "found=false"
+
+    # Symlinked insomnia-run-inso/bin escaping RUNNER_TEMP must not be reused.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_inso = outside / "inso"
+    outside_inso.write_bytes(binary)
+    outside_inso.chmod(0o700)
+    inso_path.unlink()
+    bin_dir.rmdir()
+    bin_dir.symlink_to(outside, target_is_directory=True)
+    (tmp_path / "output").unlink()
+    result_symlink = run_step(
+        step_by_name(load_action(), "Detect Inso CLI"),
+        tmp_path,
+        PATH=f"{empty_path}:/usr/bin:/bin",
+        RUNNER_TEMP=str(runner_temp),
+        RUNNER_OS="Linux",
+        RUNNER_ARCH="X64",
+        INSO_VERSION="13.3.1",
+        INSO_ARCHIVE="",
+        INSO_SHA256="",
+        PYTHON_BIN=sys.executable,
+        ACTION_PATH=str(action_path),
+    )
+    assert result_symlink.returncode == 0, result_symlink.stderr
+    assert (tmp_path / "output").read_text().strip() == "found=false"
 
 
 def test_explicit_archive_is_verified_even_when_inso_is_preinstalled(tmp_path):

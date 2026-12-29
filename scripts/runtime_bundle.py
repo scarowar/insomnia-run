@@ -1,32 +1,28 @@
 """Verify runtime identities and extract only bounded regular archive files."""
 
+from __future__ import annotations
+
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
-import gzip
 import io
 import json
 from itertools import chain
 import os
 from pathlib import Path, PurePosixPath
 import re
-import secrets
-import shutil
 import stat
-import subprocess  # nosec B404 # bundle builds invoke the selected uv executable
 import sys
-import sysconfig
-import tarfile
 import tempfile
-from typing import IO, BinaryIO, Callable, Iterator
-import zipfile
-from urllib.parse import unquote, urlsplit
+from typing import TYPE_CHECKING, Any, IO, BinaryIO, Callable, Iterator
+
+if TYPE_CHECKING:
+    import tarfile
 
 
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 10_000
 SNAPSHOT_MEMORY_LIMIT = 128 * 1024 * 1024
-_SNAPSHOT_MEMORY_LIMIT = SNAPSHOT_MEMORY_LIMIT
 _O_NOFOLLOW_ATTR = "O_NOFOLLOW"
 _RUNNER_TEMP_ENV = "RUNNER_TEMP"
 ARCHIVE_SIZE_ERROR = "Archive size limit exceeded"
@@ -177,24 +173,21 @@ def _member_path(name: str) -> PurePosixPath:
     return path
 
 
-def _write_stream_to_fd(stream: IO[bytes], output: IO[bytes], size: int) -> None:
+def _copy_bounded_stream(
+    stream: IO[bytes],
+    size: int,
+    output: IO[bytes] | None = None,
+    digest: Any = None,
+) -> None:
     remaining = size
     while remaining:
         block = stream.read(min(remaining, 1024 * 1024))
         if not block:
             raise ValueError("Archive member is shorter than its declared size")
-        output.write(block)
-        remaining -= len(block)
-    if stream.read(1):
-        raise ValueError("Archive member exceeds its declared size")
-
-
-def _drain_stream(stream: IO[bytes], size: int) -> None:
-    remaining = size
-    while remaining:
-        block = stream.read(min(remaining, 1024 * 1024))
-        if not block:
-            raise ValueError("Archive member is shorter than its declared size")
+        if digest is not None:
+            digest.update(block)
+        if output is not None:
+            output.write(block)
         remaining -= len(block)
     if stream.read(1):
         raise ValueError("Archive member exceeds its declared size")
@@ -204,7 +197,7 @@ def _write_member(stream: IO[bytes], destination: Path, size: int) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with destination.open("xb") as output:
         os.chmod(destination, 0o600)
-        _write_stream_to_fd(stream, output, size)
+        _copy_bounded_stream(stream, size, output=output)
 
 
 def _walk_zip_stream(
@@ -214,6 +207,8 @@ def _walk_zip_stream(
     on_file: Callable[[PurePosixPath, IO[bytes], int], None],
     max_members: int,
 ) -> None:
+    import zipfile
+
     with zipfile.ZipFile(stream) as source:
         for count, member in enumerate(source.infolist(), 1):
             if count > max_members:
@@ -250,6 +245,8 @@ def _walk_tar_stream(
     on_file: Callable[[PurePosixPath, IO[bytes], int], None],
     max_members: int,
 ) -> None:
+    import tarfile
+
     with tarfile.open(fileobj=stream, mode="r|*", bufsize=1024 * 1024) as source:
         for count, member in enumerate(source, 1):
             if count > max_members:
@@ -296,6 +293,8 @@ def _walk_archive_stream(
             raise ValueError("Archive size or member limit exceeded")
         return path
 
+    import zipfile
+
     stream.seek(0)
     is_zip = zipfile.is_zipfile(stream)
     stream.seek(0)
@@ -303,23 +302,6 @@ def _walk_archive_stream(
         _walk_zip_stream(stream, register, on_dir, on_file, max_members)
     else:
         _walk_tar_stream(stream, register, on_dir, on_file, max_members)
-
-
-def _extract(archive: Path, root: Path, max_bytes: int, max_members: int) -> None:
-    def on_dir(path: PurePosixPath) -> None:
-        root.joinpath(*path.parts).mkdir(parents=True, exist_ok=True, mode=0o700)
-
-    def on_file(path: PurePosixPath, member_stream: IO[bytes], size: int) -> None:
-        _write_member(member_stream, root.joinpath(*path.parts), size)
-
-    with regular_file(archive) as stream:
-        _walk_archive_stream(
-            stream,
-            max_bytes=max_bytes,
-            max_members=max_members,
-            on_dir=on_dir,
-            on_file=on_file,
-        )
 
 
 def _check_existing_binary(parent: int, binary_name: str) -> None:
@@ -332,7 +314,11 @@ def _check_existing_binary(parent: int, binary_name: str) -> None:
 
 
 def _stage_binary_file(
-    parent: int, staged: str, member_stream: IO[bytes], size: int
+    parent: int,
+    staged: str,
+    member_stream: IO[bytes],
+    size: int,
+    expected_digest: str = "",
 ) -> int:
     descriptor = os.open(
         staged,
@@ -340,11 +326,14 @@ def _stage_binary_file(
         0o600,
         dir_fd=parent,
     )
+    digest = hashlib.sha256() if expected_digest else None
     try:
         with os.fdopen(descriptor, "wb", closefd=False) as output:
             os.fchmod(descriptor, 0o600)
-            _write_stream_to_fd(member_stream, output, size)
+            _copy_bounded_stream(member_stream, size, output=output, digest=digest)
             output.flush()
+        if digest is not None and digest.hexdigest() != expected_digest:
+            raise ValueError(BINARY_SHA_ERROR)
     except BaseException:
         os.close(descriptor)
         raise
@@ -369,24 +358,12 @@ def _finalize_staged_binary(staged_fd: int) -> None:
 
 
 @contextmanager
-def staged_verified_binary_file(
-    source: BinaryIO,
-    expected_digest: str,
-    destination: Path,
-    *,
-    binary_name: str = "inso",
-    max_bytes: int = MAX_ARCHIVE_BYTES,
-    parent_fd: int | None = None,
-) -> Iterator[Callable[[], Path]]:
-    """Stream a binary, verify its SHA-256, and yield an atomic commit callable.
+def _atomic_binary_staging(
+    destination: Path, binary_name: str, parent_fd: int | None
+) -> Iterator[tuple[int, str, Callable[[], Path]]]:
+    import secrets
 
-    When parent_fd is supplied, the caller retains descriptor ownership and must
-    already have opened and validated it with O_DIRECTORY | O_NOFOLLOW; entry
-    symlink/open checks are skipped, and destination must still match parent_fd
-    when the yielded commit callable runs.
-    """
     _validate_binary_name(binary_name)
-    expected = require_digest(expected_digest)
     if parent_fd is None and destination.is_symlink():
         raise ValueError("Inso destination must not be a symlink")
     staged = f".{binary_name}-{secrets.token_hex(12)}"
@@ -397,6 +374,60 @@ def staged_verified_binary_file(
     )
     with parent_cm as parent:
         _check_existing_binary(parent, binary_name)
+
+        def commit() -> Path:
+            if parent_fd is None:
+                require_directory_identity(destination, parent)
+            os.replace(staged, binary_name, src_dir_fd=parent, dst_dir_fd=parent)
+            return destination / binary_name
+
+        try:
+            yield parent, staged, commit
+        finally:
+            try:
+                os.unlink(staged, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+
+
+def _hash_or_copy(
+    source: BinaryIO,
+    expected: str,
+    max_bytes: int,
+    output: IO[bytes] | None = None,
+) -> None:
+    digest = hashlib.sha256()
+    total = 0
+    for block in iter(lambda: source.read(1024 * 1024), b""):
+        total += len(block)
+        if total > max_bytes:
+            raise ValueError(ARCHIVE_SIZE_ERROR)
+        digest.update(block)
+        if output is not None:
+            output.write(block)
+    if output is not None:
+        output.flush()
+    if digest.hexdigest() != expected:
+        raise ValueError(BINARY_SHA_ERROR)
+
+
+@contextmanager
+def staged_verified_binary_file(
+    source: BinaryIO,
+    expected_digest: str,
+    destination: Path,
+    *,
+    binary_name: str = "inso",
+    max_bytes: int = MAX_ARCHIVE_BYTES,
+    parent_fd: int | None = None,
+) -> Iterator[Callable[[], Path]]:
+    """Copy a binary into a private staged inode, verify SHA-256, and yield commit."""
+    expected = require_digest(expected_digest)
+    with _atomic_binary_staging(destination, binary_name, parent_fd) as (
+        parent,
+        staged,
+        commit,
+    ):
         fd = os.open(
             staged,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0),
@@ -405,36 +436,16 @@ def staged_verified_binary_file(
         )
         staged_fd: int | None = fd
         try:
-            digest = hashlib.sha256()
-            total = 0
             with os.fdopen(fd, "wb", closefd=False) as output:
                 os.fchmod(fd, 0o600)
-                for block in iter(lambda: source.read(1024 * 1024), b""):
-                    total += len(block)
-                    if total > max_bytes:
-                        raise ValueError(ARCHIVE_SIZE_ERROR)
-                    digest.update(block)
-                    output.write(block)
-                output.flush()
-            if digest.hexdigest() != expected:
-                raise ValueError(BINARY_SHA_ERROR)
+                _hash_or_copy(source, expected, max_bytes, output=output)
             _finalize_staged_binary(fd)
             staged_fd = None
             os.close(fd)
-
-            def commit() -> Path:
-                require_directory_identity(destination, parent)
-                os.replace(staged, binary_name, src_dir_fd=parent, dst_dir_fd=parent)
-                return destination / binary_name
-
             yield commit
         finally:
             if staged_fd is not None:
                 os.close(staged_fd)
-            try:
-                os.unlink(staged, dir_fd=parent)
-            except FileNotFoundError:
-                pass
 
 
 @contextmanager
@@ -443,39 +454,32 @@ def staged_single_binary_from_stream(
     destination: Path,
     *,
     binary_name: str = "inso",
+    expected_digest: str = "",
     max_bytes: int = MAX_ARCHIVE_BYTES,
     max_members: int = MAX_ARCHIVE_MEMBERS,
     destination_dir_fd: int | None = None,
 ) -> Iterator[Callable[[], Path]]:
     """Validate an archive stream, stage one binary, and yield a commit callable."""
-    _validate_binary_name(binary_name)
-    if destination_dir_fd is None and destination.is_symlink():
-        raise ValueError("Inso destination must not be a symlink")
-    staged = f".{binary_name}-{secrets.token_hex(12)}"
-    with (
-        open_directory(destination, create=True)
-        if destination_dir_fd is None
-        else nullcontext(destination_dir_fd)
-    ) as parent:
-        _check_existing_binary(parent, binary_name)
+    expected = require_digest(expected_digest) if expected_digest else ""
+    with _atomic_binary_staging(destination, binary_name, destination_dir_fd) as (
+        parent,
+        staged,
+        commit,
+    ):
         staged_fd: int | None = None
 
         def on_file(path: PurePosixPath, member_stream: IO[bytes], size: int) -> None:
             nonlocal staged_fd
             if path.name != binary_name:
-                _drain_stream(member_stream, size)
+                _copy_bounded_stream(member_stream, size)
                 return
             if staged_fd is not None:
                 raise ValueError(
                     "Verified archive must contain exactly one inso binary"
                 )
-            staged_fd = _stage_binary_file(parent, staged, member_stream, size)
-
-        def commit() -> Path:
-            if destination_dir_fd is None:
-                require_directory_identity(destination, parent)
-            os.replace(staged, binary_name, src_dir_fd=parent, dst_dir_fd=parent)
-            return destination / binary_name
+            staged_fd = _stage_binary_file(
+                parent, staged, member_stream, size, expected_digest=expected
+            )
 
         try:
             _walk_archive_stream(
@@ -497,10 +501,6 @@ def staged_single_binary_from_stream(
         finally:
             if staged_fd is not None:
                 os.close(staged_fd)
-            try:
-                os.unlink(staged, dir_fd=parent)
-            except FileNotFoundError:
-                pass
 
 
 def extract_single_binary_from_stream(
@@ -508,6 +508,7 @@ def extract_single_binary_from_stream(
     destination: Path,
     *,
     binary_name: str = "inso",
+    expected_digest: str = "",
     max_bytes: int = MAX_ARCHIVE_BYTES,
     max_members: int = MAX_ARCHIVE_MEMBERS,
     destination_dir_fd: int | None = None,
@@ -517,6 +518,7 @@ def extract_single_binary_from_stream(
         stream,
         destination,
         binary_name=binary_name,
+        expected_digest=expected_digest,
         max_bytes=max_bytes,
         max_members=max_members,
         destination_dir_fd=destination_dir_fd,
@@ -554,7 +556,7 @@ def snapshot_verified_fileobj(
     *,
     scratch_dir: Path | None = None,
     max_bytes: int = MAX_ARCHIVE_BYTES,
-    memory_limit: int = _SNAPSHOT_MEMORY_LIMIT,
+    memory_limit: int = SNAPSHOT_MEMORY_LIMIT,
 ) -> Iterator[BinaryIO]:
     """Buffer or spill an open archive stream, verify SHA-256, and yield at offset 0."""
     expected = require_digest(checksum)
@@ -584,6 +586,14 @@ def snapshot_verified_fileobj(
         if digest.hexdigest() != expected:
             raise ValueError("Archive failed SHA-256 verification")
         output.flush()
+        if scratch is not None:
+            rw_stat = os.fstat(output.fileno())
+            output.close()
+            with regular_file(Path(scratch.name) / "archive") as ro_output:
+                if not os.path.samestat(rw_stat, os.fstat(ro_output.fileno())):
+                    raise ValueError("Archive snapshot changed before reading")
+                yield ro_output
+            return
         output.seek(0)
         yield output
     finally:
@@ -600,7 +610,7 @@ def snapshot_verified_stream(
     scratch_dir: Path | None = None,
     max_bytes: int = MAX_ARCHIVE_BYTES,
     archive_dir_fd: int | None = None,
-    memory_limit: int = _SNAPSHOT_MEMORY_LIMIT,
+    memory_limit: int = SNAPSHOT_MEMORY_LIMIT,
 ) -> Iterator[BinaryIO]:
     """Buffer or spill a regular archive, verify SHA-256, and yield at offset 0."""
     require_digest(checksum)
@@ -634,26 +644,30 @@ def extract_verified(
     with tempfile.TemporaryDirectory(
         prefix=".insomnia-verify-", dir=destination.parent
     ) as scratch:
-        private = Path(scratch)
-        snapshot = private / "archive"
-        digest = hashlib.sha256()
-        size = 0
-        with (
-            regular_file(archive, dir_fd=archive_dir_fd) as source,
-            snapshot.open("xb") as output,
-        ):
-            os.chmod(snapshot, 0o600)
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                size += len(block)
-                if size > max_bytes:
-                    raise ValueError(ARCHIVE_SIZE_ERROR)
-                digest.update(block)
-                output.write(block)
-        if digest.hexdigest() != checksum:
-            raise ValueError("Archive failed SHA-256 verification")
-        extracted = private / "contents"
+        extracted = Path(scratch) / "contents"
         extracted.mkdir(mode=0o700)
-        _extract(snapshot, extracted, max_bytes, max_members)
+
+        def on_dir(path: PurePosixPath) -> None:
+            extracted.joinpath(*path.parts).mkdir(
+                parents=True, exist_ok=True, mode=0o700
+            )
+
+        with snapshot_verified_stream(
+            archive,
+            checksum,
+            scratch_dir=Path(scratch),
+            max_bytes=max_bytes,
+            archive_dir_fd=archive_dir_fd,
+        ) as stream:
+            _walk_archive_stream(
+                stream,
+                max_bytes=max_bytes,
+                max_members=max_members,
+                on_dir=on_dir,
+                on_file=lambda p, s, n: _write_member(
+                    s, extracted.joinpath(*p.parts), n
+                ),
+            )
         if destination.exists() or destination.is_symlink():
             raise ValueError("Extraction destination must not exist")
         extracted.rename(destination)
@@ -819,6 +833,9 @@ def verify_bundle(
 def _verify_locked_wheels(
     project: Path, files: dict, application: str, uv: str
 ) -> None:
+    import subprocess  # nosec B404 # bundle builds invoke the selected uv executable
+    from urllib.parse import unquote, urlsplit
+
     dependencies = {
         (PurePosixPath(name).name, digest)
         for name, digest in files.items()
@@ -884,6 +901,7 @@ def tool_environment(*, offline: bool = False) -> dict[str, str]:
 
 
 def _select_locked_wheel(requirement, lock: dict, supported: dict) -> tuple[str, dict]:
+    from urllib.parse import unquote, urlsplit
     from packaging.utils import canonicalize_name, parse_wheel_filename
 
     if requirement.url or requirement.extras or len(requirement.specifier) != 1:
@@ -950,6 +968,9 @@ def _download_dependency_wheels(selection: str, lock: dict, wheels: Path) -> Non
 def _build_application_wheel(
     project: Path, wheels: Path, uv: str, environment: dict[str, str]
 ) -> Path:
+    import shutil
+    import subprocess  # nosec B404 # bundle builds invoke the selected uv executable
+
     build_dir = wheels.parent / "application"
     subprocess.run(  # nosec B603 # first-party build with fixed uv options
         [
@@ -979,6 +1000,7 @@ def _build_application_wheel(
 def _write_bundle_metadata(
     root: Path, application: Path, source_hash: str, lock_hash: str
 ) -> dict:
+    import sysconfig
     from packaging.utils import parse_wheel_filename
 
     wheels = sorted((root / "wheels").iterdir())
@@ -1007,6 +1029,10 @@ def _write_bundle_metadata(
 
 
 def _archive_bundle(root: Path, files: dict, output: Path) -> Path:
+    import gzip
+    import sysconfig
+    import tarfile
+
     output.mkdir(parents=True, exist_ok=True)
     filename = f"insomnia-run-runtime-{sys.implementation.cache_tag}-{sysconfig.get_platform()}.tar.gz"
     destination = output / filename
@@ -1027,6 +1053,8 @@ def _archive_bundle(root: Path, files: dict, output: Path) -> Path:
 
 def build_bundle(project: Path, output: Path, *, uv: str = "uv") -> Path:
     """Build a native wheelhouse from the frozen runtime dependency selection."""
+    import subprocess  # nosec B404 # bundle builds invoke the selected uv executable
+    import sysconfig
     import tomllib
 
     project = project.resolve(strict=True)
