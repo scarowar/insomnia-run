@@ -1,5 +1,6 @@
 import os
 import signal
+import stat
 from collections.abc import Callable, Mapping
 from pathlib import Path
 import re
@@ -21,10 +22,20 @@ from .models import (
 )
 from .native import parse_native_report, validate_capture_headers
 from .parser import TapParser
-from .privacy import Redactor
+from .privacy import (
+    PROXY_ENV_VARS,
+    Redactor,
+    extract_env_var_secrets,
+    proxy_credentials,
+)
 
 _MAX_CAPTURE_BYTES = 32 * 1024 * 1024
+_MAX_NATIVE_REPORT_BYTES = 32 * 1024 * 1024
 _PROTOCOL_ERROR: Final = "protocol"
+_UTF8: Final = "utf-8"
+_REPLACE_ERRORS: Final = "replace"
+_HTTP_PROXY_ATTR: Final = "http_proxy"
+_HTTPS_PROXY_ATTR: Final = "https_proxy"
 _MIN_CAPABILITY_PROBE_TIMEOUT = 1
 _MAX_CAPABILITY_PROBE_TIMEOUT = 3600
 _RUNTIME_ENVIRONMENT = frozenset(
@@ -55,8 +66,8 @@ _RUNTIME_ENVIRONMENT = frozenset(
         "HTTPS_PROXY",
         "ALL_PROXY",
         "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
+        _HTTP_PROXY_ATTR,
+        _HTTPS_PROXY_ATTR,
         "all_proxy",
         "no_proxy",
         "SSL_CERT_FILE",
@@ -140,8 +151,8 @@ def _read_captures(streams: tuple[IO[bytes], IO[bytes]]) -> tuple[str, str]:
     stdout.seek(0)
     stderr.seek(0)
     return (
-        stdout.read(_MAX_CAPTURE_BYTES).decode("utf-8", errors="replace"),
-        stderr.read(_MAX_CAPTURE_BYTES).decode("utf-8", errors="replace"),
+        stdout.read(_MAX_CAPTURE_BYTES).decode(_UTF8, errors=_REPLACE_ERRORS),
+        stderr.read(_MAX_CAPTURE_BYTES).decode(_UTF8, errors=_REPLACE_ERRORS),
     )
 
 
@@ -186,8 +197,8 @@ def _wait_for_inso(
                 error.output, error.stderr = b"", b""
             else:
                 error.output, error.stderr = (
-                    stdout.encode("utf-8"),
-                    stderr.encode("utf-8"),
+                    stdout.encode(_UTF8),
+                    stderr.encode(_UTF8),
                 )
         raise
     else:
@@ -201,6 +212,23 @@ def _wait_for_inso(
     return _read_captures(streams)
 
 
+def _append_flag_value(cmd: list[str], flag: str, value: str) -> None:
+    if flag.startswith("--") and value.startswith("-"):
+        cmd.append(f"{flag}={value}")
+    else:
+        cmd.extend((flag, value))
+
+
+def _path_present(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _flag_truthy(cmd: list[str], flag: str, value: object) -> None:
     if value:
         cmd.append(flag)
@@ -208,26 +236,26 @@ def _flag_truthy(cmd: list[str], flag: str, value: object) -> None:
 
 def _flag_if_truthy(cmd: list[str], flag: str, value: object) -> None:
     if value:
-        cmd.extend((flag, str(value)))
+        _append_flag_value(cmd, flag, str(value))
 
 
 def _flag_if_not_none(cmd: list[str], flag: str, value: object) -> None:
     if value is not None:
-        cmd.extend((flag, str(value)))
+        _append_flag_value(cmd, flag, str(value))
 
 
 def _flag_each(cmd: list[str], flag: str, value: object) -> None:
     if isinstance(value, list):
         for entry in value:
-            cmd.extend((flag, entry))
+            _append_flag_value(cmd, flag, entry)
 
 
 _COMMON_CLI_SPECS = (
     ("environment", "--env", _flag_if_truthy),
     ("request_timeout", "--requestTimeout", _flag_if_not_none),
     ("disable_cert_validation", "--disableCertValidation", _flag_truthy),
-    ("https_proxy", "--httpsProxy", _flag_if_truthy),
-    ("http_proxy", "--httpProxy", _flag_if_truthy),
+    (_HTTPS_PROXY_ATTR, "--httpsProxy", _flag_if_truthy),
+    (_HTTP_PROXY_ATTR, "--httpProxy", _flag_if_truthy),
     ("no_proxy", "--noProxy", _flag_if_truthy),
     ("data_folders", "--dataFolders", _flag_each),
     ("verbose", "--verbose", _flag_truthy),
@@ -271,6 +299,7 @@ class InsoRunner:
         redactor: Redactor | None = None,
         capability_probe_timeout: int = 15,
         capture_raw: bool = True,
+        environ: Mapping[str, str] | None = None,
     ):
         if type(capability_probe_timeout) is not int or not (
             _MIN_CAPABILITY_PROBE_TIMEOUT
@@ -285,10 +314,16 @@ class InsoRunner:
         self._redactor = redactor or Redactor()
         self._capability_probe_timeout = capability_probe_timeout
         self._capture_raw = capture_raw
+        self._environ = dict(environ) if environ is not None else None
         self._last_fresh_report: InsoRunReport | None = None
 
     @staticmethod
-    def _run_command(cmd: list[str], timeout: int):
+    def _run_command(
+        cmd: list[str],
+        timeout: int,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ):
         if os.name != "posix":
             raise NotImplementedError(
                 "InsoRunner requires POSIX process groups (Linux/macOS); Windows is unsupported."
@@ -301,12 +336,12 @@ class InsoRunner:
                 cmd,
                 stdout=stdout_capture,
                 stderr=stderr_capture,
-                encoding="utf-8",
-                errors="replace",
+                encoding=_UTF8,
+                errors=_REPLACE_ERRORS,
                 start_new_session=True,
                 shell=False,
                 umask=0o077,
-                env=_inso_environment(os.environ),
+                env=_inso_environment(os.environ if environ is None else environ),
             ) as process,
         ):
             stdout, stderr = _wait_for_inso(
@@ -314,12 +349,23 @@ class InsoRunner:
             )
             return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
 
+    def _invoke_command(
+        self, cmd: list[str], timeout: int
+    ) -> subprocess.CompletedProcess[str]:
+        runner_fn = self._run_command
+        if (
+            self._environ is None
+            or getattr(runner_fn, "__func__", runner_fn) is not _DEFAULT_RUN_COMMAND
+        ):
+            return runner_fn(cmd, timeout)
+        return runner_fn(cmd, timeout, environ=self._environ)
+
     def _supports_native_report(self) -> bool:
         if self._verified_version in {"12.2.0", "12.6.0", "13.1.0", "13.3.1"}:
             return True
         try:
             # Capability discovery never runs a collection or interprets script logs.
-            result = self._run_command(
+            result = self._invoke_command(
                 ["inso", "run", "collection", "--help"], self._capability_probe_timeout
             )
         except _OutputLimitError as error:
@@ -340,16 +386,13 @@ class InsoRunner:
 
     @staticmethod
     def _base_cmd(run_type: RunType, working_dir: str):
-        return [
-            "inso",
-            "run",
-            run_type.value,
-            "-w",
-            working_dir,
-            "--reporter",
-            "tap",
-            "--ci",
-        ]
+        cmd = ["inso", "run", run_type.value]
+        if working_dir.startswith("-"):
+            cmd.append(f"--workingDir={working_dir}")
+        else:
+            cmd.extend(("-w", working_dir))
+        cmd.extend(("--reporter", "tap", "--ci"))
+        return cmd
 
     @staticmethod
     def _apply_common_options(
@@ -367,7 +410,7 @@ class InsoRunner:
                 else options.env_var
             )
             for value in env_vars:
-                cmd.extend(["--env-var", value])
+                _append_flag_value(cmd, "--env-var", value)
         _extend_cli_flags(cmd, options, _COLLECTION_CLI_SUFFIX_SPECS)
 
     @staticmethod
@@ -377,7 +420,7 @@ class InsoRunner:
     @staticmethod
     def _text(value: str | bytes | None) -> str:
         return (
-            value.decode("utf-8", errors="replace")
+            value.decode(_UTF8, errors=_REPLACE_ERRORS)
             if isinstance(value, bytes)
             else value or ""
         )
@@ -385,10 +428,30 @@ class InsoRunner:
     @staticmethod
     def _native_report(path: Path, options: InsoCollectionOptions) -> InsoRunReport:
         try:
-            if path.stat().st_size > 32 * 1024 * 1024:
-                raise ValueError("Native report is too large.")
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            fd = os.open(path, flags)
+            try:
+                stream = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream:
+                file_stat = os.fstat(stream.fileno())
+                if not stat.S_ISREG(file_stat.st_mode):
+                    raise ValueError("Native report must be a regular file.")
+                if hasattr(os, "getuid") and file_stat.st_uid != os.getuid():
+                    raise ValueError("Native report owner mismatch.")
+                if file_stat.st_size > _MAX_NATIVE_REPORT_BYTES:
+                    raise ValueError("Native report is too large.")
+                raw = stream.read(_MAX_NATIVE_REPORT_BYTES + 1)
+                if len(raw) > _MAX_NATIVE_REPORT_BYTES:
+                    raise ValueError("Native report is too large.")
             return parse_native_report(
-                path.read_text(encoding="utf-8"),
+                raw.decode(_UTF8),
                 capture_headers=options.capture_response_headers,
             )
         except (ValueError, OSError):
@@ -421,7 +484,7 @@ class InsoRunner:
         native_path: Path | None,
     ) -> InsoRunReport:
         owns_report = True
-        if native_path is not None and native_path.exists():
+        if native_path is not None and _path_present(native_path):
             report, owns_report = self._read_native_report(native_path, options)
         else:
             report = (
@@ -449,8 +512,23 @@ class InsoRunner:
     def _execution_error_message(
         self, result: subprocess.CompletedProcess[str], options
     ) -> str:
-        redactor = Redactor(
-            self._redactor.values, env_vars=getattr(options, "env_var", None)
+        source_env = self._environ if self._environ is not None else os.environ
+        extra_proxies = proxy_credentials(
+            (
+                getattr(options, _HTTP_PROXY_ATTR, None),
+                getattr(options, _HTTPS_PROXY_ATTR, None),
+                *(source_env.get(name) for name in PROXY_ENV_VARS),
+            )
+        )
+        env_secrets = extract_env_var_secrets(getattr(options, "env_var", None))
+        existing = set(self._redactor.values)
+        missing = [
+            value
+            for value in dict.fromkeys((*extra_proxies, *env_secrets))
+            if value not in existing
+        ]
+        redactor = (
+            Redactor((*self._redactor.values, *missing)) if missing else self._redactor
         )
         lines = [
             line.strip()
@@ -458,9 +536,7 @@ class InsoRunner:
             if line.strip()
         ]
         diagnostic = (
-            "\n".join(lines[-6:])
-            .encode("utf-8")[-2048:]
-            .decode("utf-8", errors="ignore")
+            "\n".join(lines[-6:]).encode(_UTF8)[-2048:].decode(_UTF8, errors="ignore")
         )
         message = f"Inso CLI exited with code {result.returncode}."
         return message + ("\n" + diagnostic if diagnostic else "")
@@ -493,7 +569,7 @@ class InsoRunner:
     ) -> InsoRunReport:
         stdout, stderr = self._text(error.output), self._text(error.stderr)
         owns_report = True
-        if native_path is not None and native_path.exists():
+        if native_path is not None and _path_present(native_path):
             report, owns_report = self._read_native_report(native_path, options)
             if (
                 report.run_error
@@ -529,15 +605,15 @@ class InsoRunner:
         self._last_fresh_report = None
         started = time.monotonic()
         try:
-            result = self._run_command(cmd, options.execution_timeout)
+            result = self._invoke_command(cmd, options.execution_timeout)
         except _OutputLimitError as error:
-            report = (
-                self._native_report(native_path, options)
-                if native_path is not None and native_path.exists()
-                else InsoRunReport(plan_end=0)
-            )
+            if native_path is not None and _path_present(native_path):
+                report, owns_report = self._read_native_report(native_path, options)
+            else:
+                report, owns_report = InsoRunReport(plan_end=0), True
             report.complete = False
             report.run_error = RunError(kind="execution", message=str(error))
+            self._last_fresh_report = report if owns_report else None
         except subprocess.TimeoutExpired as error:
             report = self._timeout_report(error, options, native_path)
         else:
@@ -586,3 +662,4 @@ class InsoRunner:
 
 
 _DEFAULT_NATIVE_REPORT = InsoRunner._native_report
+_DEFAULT_RUN_COMMAND = InsoRunner._run_command

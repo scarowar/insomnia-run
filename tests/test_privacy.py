@@ -572,3 +572,187 @@ def test_ascii_prefilter_redacts_all_header_names(header, case):
     assert "alpha123" not in redacted
     assert "beta456" not in redacted
     assert "[REDACTED]" in redacted
+
+
+def test_url_env_var_does_not_over_redact_short_query_values():
+    redactor = Redactor(env_vars=["CALLBACK_URL=https://example.com/cb?a=1&sig=e"])
+    assert redactor.redact("Tests passed") == "Tests passed"
+    assert "::add-mask::e" not in mask_commands(redactor.values)
+    assert "https://example.com/cb?a=1&sig=e" not in redactor.redact(
+        "url=https://example.com/cb?a=1&sig=e"
+    )
+    assert "sig=[REDACTED]" in Redactor().redact("GET https://example.com/cb?a=1&sig=e")
+    first_param = Redactor(env_vars=["API_URL=https://x.com?token=FIRST_SECRET&a=1"])
+    assert first_param.redact("FIRST_SECRET") == "[REDACTED]"
+    dict_param = Redactor(env_vars={"API_URL": "https://x.com?token=DICT_SECRET&a=1"})
+    assert dict_param.redact("DICT_SECRET") == "[REDACTED]"
+
+
+@pytest.mark.parametrize(
+    ("text", "hidden"),
+    [
+        (
+            r"{\"authorization\": \"Bearer supersecret123\","
+            r" \"password\": \"hunter2\"}",
+            ("supersecret123", "hunter2"),
+        ),
+        (
+            json.dumps(json.dumps({"token": "abc\\", "x": "PUBLIC"})),
+            ("abc\\\\",),
+        ),
+        (
+            'token=Bearer "quotedVal123"\nauthorization=Bearer\xa0nbspVal456',
+            ("quotedVal123", "nbspVal456"),
+        ),
+        (
+            "prefix_https://user:prefixedPass123@api.example.com/v1",
+            ("user", "prefixedPass123"),
+        ),
+        (
+            r"{\"token\":\"sample-jwt-val\",\"api_key\":\"sample-api-val\"}",
+            ("sample-jwt-val", "sample-api-val"),
+        ),
+        (
+            "https://alice@corp.com:MySecretPass123@api.example.com/v1",
+            ("alice", "corp.com", "MySecretPass123"),
+        ),
+        (
+            "https://user:" + "a" * 1200 + "@api.example.com/v1",
+            ("user", "a" * 100),
+        ),
+        (
+            "X-Auth-Token: Bearer supersecret123\nApi-Key: CustomScheme supersecret456",
+            ("supersecret123", "supersecret456"),
+        ),
+        (
+            "prefix X-Auth-Token: Bearer inlineSecret789",
+            ("inlineSecret789",),
+        ),
+        (
+            "https://example.com/cb?auth%5Ftoken=supersecret123&my%5Fsecret=topsecret456",
+            ("supersecret123", "topsecret456"),
+        ),
+    ],
+)
+def test_pattern_redaction_closes_bypass_vectors(text, hidden):
+    redacted = Redactor().redact(text)
+    for secret in hidden:
+        assert secret not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_unpadded_base64url_secrets_match_bidirectionally():
+    plain = "mysecret12"
+    unpadded = (
+        base64.urlsafe_b64encode(plain.encode("utf-8")).decode("ascii").rstrip("=")
+    )
+    assert Redactor(values=[plain]).redact(f"val {unpadded}") == "val [REDACTED]"
+    assert Redactor(values=[unpadded]).redact(f"val {plain}") == "val [REDACTED]"
+    assert Redactor(values=["c2VjcmV0===="]).redact("secret") == "secret"
+
+
+def test_lone_surrogates_in_secrets_and_masks_do_not_crash():
+    redactor = Redactor(values=["abc\udc80def"])
+    assert redactor.redact("abc\udc80def") == "[REDACTED]"
+    commands = mask_commands(["abc\udc80def", "abc\ud801def"])
+    assert commands == ["::add-mask::abc\ufffddef"]
+
+
+def test_engine_pre_truncates_large_raw_output_and_redacts_tail_secret():
+    from insomnia_run import engine
+
+    tail_marker = "TAIL_MARKER_VALUE_9876"
+    boundary_value = "boundary_marker_value"
+    raw = (
+        "A" * (1024 * 1024)
+        + boundary_value
+        + "Z" * (64 * 1024)
+        + "Authorization: Bearer "
+        + "B" * 70_000
+        + tail_marker
+    )
+    report = InsoRunReport(plan_end=1, raw_output=raw)
+    redacted = engine._redact_report(
+        report, Redactor(values=[tail_marker, boundary_value]), in_place=False
+    )
+    assert tail_marker not in (redacted.raw_output or "")
+    assert "boundary_marker_value" not in (redacted.raw_output or "")
+    assert "[REDACTED]" in (redacted.raw_output or "")
+    assert len((redacted.raw_output or "").encode("utf-8")) <= 1024 * 1024
+    assert report.raw_output == raw
+
+
+def test_auth_scheme_quoted_values_stay_bounded():
+    redactor = Redactor()
+    escaped = r"authorization=Bearer \"secret\", \"msg\":\"hello world\""
+    out = redactor.redact(escaped)
+    assert "secret" not in out
+    assert "hello world" in out
+    unclosed = 'authorization=Bearer "unclosed secret&public=ok'
+    assert "unclosed secret" not in redactor.redact(unclosed)
+
+
+def test_noop_redactor_does_not_mutate_report_when_truncating():
+    from insomnia_run import engine
+
+    class _NoOp:
+        def redact_report(self, target, *, in_place=False):
+            del in_place
+            return target
+
+    raw = "abc\ud800def"
+    report = InsoRunReport(plan_end=0, raw_output=raw)
+    out = engine._redact_report(report, _NoOp(), in_place=False)
+    assert out is not report
+    assert out.raw_output == "abc\ufffddef"
+    assert report.raw_output == raw
+
+
+def test_malformed_url_env_var_does_not_raise_and_still_redacts_query():
+    first_url = "http://alice:pwval@exam\uff0fple.test/?token=tokval123"
+    second_url = "http://alice:pwval@[invalid/?token=tokval456"
+    redactor = Redactor(
+        env_vars=[
+            f"CALLBACK_URL={first_url}",
+            f"ALT_URL={second_url}",
+        ]
+    )
+    assert "tokval123" not in redactor.redact("tokval123")
+    assert "tokval456" not in redactor.redact("tokval456")
+    assert first_url not in redactor.redact(first_url)
+    assert second_url not in redactor.redact(second_url)
+    commands = mask_commands(redactor.values)
+    assert "::add-mask::tokval123" in commands
+    assert "::add-mask::tokval456" in commands
+
+
+def test_overlapping_secret_chain_scales_linearly():
+    import time
+
+    redactor = Redactor(["abc", "bcde", "efab"])
+    text = "abcdef" * 2400
+    started = time.monotonic()
+    out = redactor.redact(text)
+    elapsed = time.monotonic() - started
+    assert out == "[REDACTED]f"
+    assert elapsed < 1.0
+
+    long_env = Redactor(["abc", "bcde"], env_vars={"PAYLOAD": "x" * 12000})
+    started_long = time.monotonic()
+    out_long = long_env.redact("abcde" * 2400)
+    elapsed_long = time.monotonic() - started_long
+    assert out_long == "[REDACTED]"
+    assert elapsed_long < 1.0
+
+
+def test_escaped_single_quoted_assignment_redacts_full_value():
+    redactor = Redactor()
+    assert redactor.redact(r"password=\'two words\'") == r"password=\'[REDACTED]\'"
+    assert (
+        redactor.redact(r"{\'password\':\'two words\'}")
+        == r"{\'password\':\'[REDACTED]\'}"
+    )
+    assert (
+        redactor.redact(r"authorization=Bearer \'two words\' public=ok")
+        == r"authorization=[REDACTED] public=ok"
+    )

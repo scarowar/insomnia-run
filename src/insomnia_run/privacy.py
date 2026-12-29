@@ -67,13 +67,31 @@ _HEADER = re.compile(
     r"\s*:\s*)([^\r\n]+)"
 )
 _ASSIGNMENT = re.compile(
-    rf"(?i)([\"']?(?<![A-Za-z0-9])(?:[A-Za-z0-9]{{1,32}}[_-]){{0,4}}"
-    rf"{_CREDENTIAL_NAME}[\"']?\s*[:=]\s*)"
+    rf"(?i)((?:\\?[\"'])?(?<![A-Za-z0-9])(?:[A-Za-z0-9]{{1,32}}[_-]){{0,4}}"
+    rf"{_CREDENTIAL_NAME}(?:\\?[\"'])?\s*[:=]\s*)"
 )
 _ASSIGNMENT_VALUE = re.compile(r"""[^\s&,;<>"']{1,16384}""")
-_URL_USERINFO = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{0,31}://)[^\s/@<>\"']{1,1024}@")
+_AUTH_SCHEME_WS = re.compile(r"[^\S\r\n]+")
+_AUTH_SCHEME_VALUE = re.compile(r"""[^\s&,;<>"']{1,16384}""")
+_AUTH_SCHEMES = frozenset(
+    {
+        "bearer",
+        "basic",
+        "digest",
+        "token",
+        "apikey",
+        "oauth",
+        "hawk",
+        "aws4-hmac-sha256",
+    }
+)
+_LINE_HEADER = re.compile(
+    rf"(?im)^[ \t]*((?:[A-Za-z0-9]{{1,32}}[_-]){{0,4}}"
+    rf"{_CREDENTIAL_NAME}[ \t]*:[ \t]*)([^\r\n]+)"
+)
+_URL_SCHEME = re.compile(r"(?i)[a-z][a-z0-9+.-]{0,31}://")
+_AUTHORITY_END = re.compile(r"[\s/?#<>\"']")
 _QUERY_VALUE = re.compile(r"([?&])([^\s?&#=<>\"']+)=([^\s&#<>\"']*)")
-_QUERY_CREDENTIAL = re.compile(rf"(?i)^{_CREDENTIAL_NAME}$")
 _ENV_CREDENTIAL = re.compile(
     rf"(?i)^(?:[A-Za-z0-9]{{1,32}}[_-]){{0,4}}{_CREDENTIAL_NAME}$"
 )
@@ -101,35 +119,112 @@ def _quoted_assignment_end(text: str, start: int) -> int:
     return len(text)
 
 
+def _escaped_quoted_assignment_end(text: str, start: int, quote: str = '"') -> int:
+    end = text.find(quote, start + 2)
+    while end != -1:
+        preceding = end - 1
+        while preceding > start + 1 and text[preceding] == "\\":
+            preceding -= 1
+        backslashes = end - preceding - 1
+        if backslashes >= 1 and backslashes % 4 == 1:
+            return end - 1
+        end = text.find(quote, end + 1)
+    return len(text)
+
+
+def _scan_auth_scheme_arg(text: str, end: int) -> int:
+    space = _AUTH_SCHEME_WS.match(text, end)
+    if space is None:
+        return end
+    arg_start = space.end()
+    for delim in ('"', "'"):
+        if text.startswith("\\" + delim, arg_start):
+            close = _escaped_quoted_assignment_end(text, arg_start, delim)
+            return min(len(text), close + 2)
+    if arg_start < len(text) and text[arg_start] in ('"', "'"):
+        close = _quoted_assignment_end(text, arg_start)
+        return min(len(text), close + 1)
+    token = _AUTH_SCHEME_VALUE.match(text, arg_start)
+    if token is None:
+        return end
+    end = token.end()
+    while match := _ASSIGNMENT_VALUE.match(text, end):
+        end = match.end()
+    return end
+
+
 def _assignment_value_span(text: str, start: int) -> tuple[int, int] | None:
+    for delim in ('"', "'"):
+        if text.startswith("\\" + delim, start):
+            return start + 2, _escaped_quoted_assignment_end(text, start, delim)
     if start < len(text) and text[start] in ('"', "'"):
         return start + 1, _quoted_assignment_end(text, start)
     end = start
     while match := _ASSIGNMENT_VALUE.match(text, end):
         end = match.end()
-    return (start, end) if end > start else None
+    if end == start:
+        return None
+    if text[start:end].lower() in _AUTH_SCHEMES:
+        end = _scan_auth_scheme_arg(text, end)
+    return start, end
+
+
+def _sanitize_surrogates(value: str) -> str:
+    return value if value.isascii() else _SURROGATES.sub("\ufffd", value)
+
+
+def _url_userinfo_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for scheme in _URL_SCHEME.finditer(text):
+        auth_start = scheme.end()
+        boundary = _AUTHORITY_END.search(text, auth_start)
+        auth_end = boundary.start() if boundary is not None else len(text)
+        at = text.rfind("@", auth_start, auth_end)
+        if at > auth_start:
+            spans.append((auth_start, at))
+    return spans
+
+
+def _decoded_base64_value(value: str) -> str | None:
+    if len(value) < 8 or len(value) % 4 == 1:
+        return None
+    if "=" in value:
+        if len(value) % 4 != 0 or value.endswith("==="):
+            return None
+        padded = value
+    else:
+        padded = value + "=" * (-len(value) % 4)
+    try:
+        raw = base64.b64decode(padded, altchars=b"-_", validate=True)
+        plain = raw.decode(_UTF8)
+    except ValueError:
+        return None
+    return plain if plain.isprintable() else None
 
 
 def _variants(value: str) -> set[str]:
-    decoded = {value, unquote(value), unquote_plus(value)}
-    try:
-        raw = base64.b64decode(value, altchars=b"-_", validate=True)
-        plain = raw.decode(_UTF8)
-        if len(value) >= 8 and plain.isprintable():
-            decoded.add(plain)
-    except ValueError:
-        pass
+    safe_value = _sanitize_surrogates(value)
+    decoded = {value, safe_value, unquote(safe_value), unquote_plus(safe_value)}
+    decoded_b64 = _decoded_base64_value(safe_value)
+    if decoded_b64 is not None:
+        decoded.add(decoded_b64)
     variants = set(decoded)
     for plain in decoded:
+        safe_plain = _sanitize_surrogates(plain)
+        encoded_bytes = safe_plain.encode(_UTF8)
+        b64 = base64.b64encode(encoded_bytes).decode("ascii")
+        b64_url = base64.urlsafe_b64encode(encoded_bytes).decode("ascii")
         variants.update(
             {
-                quote(plain, safe=""),
-                quote(plain),
-                quote_plus(plain, safe=""),
-                json.dumps(plain)[1:-1],
-                html.escape(plain),
-                base64.b64encode(plain.encode()).decode(),
-                base64.urlsafe_b64encode(plain.encode()).decode(),
+                quote(safe_plain, safe=""),
+                quote(safe_plain),
+                quote_plus(safe_plain, safe=""),
+                json.dumps(safe_plain)[1:-1],
+                html.escape(safe_plain),
+                b64,
+                b64.rstrip("="),
+                b64_url,
+                b64_url.rstrip("="),
             }
         )
     variants.update(
@@ -139,34 +234,65 @@ def _variants(value: str) -> set[str]:
     return variants - {""}
 
 
+def _append_url_query_pairs(pairs: list[tuple[str, str]], value: str) -> None:
+    if "://" not in value or "?" not in value:
+        return
+    try:
+        query = urlsplit(value).query
+    except ValueError:
+        query = value.partition("?")[2].partition("#")[0]
+    if not query:
+        return
+    for q_key, q_value in parse_qsl(query, keep_blank_values=True):
+        if (credential_name(q_key) and len(q_value) >= 4) or len(q_value) >= 8:
+            pairs.append((q_key, q_value))
+
+
+def _env_var_pairs(
+    env_vars: Iterable[str] | Mapping[str, str] | None,
+) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    if isinstance(env_vars, Mapping):
+        for key, value in env_vars.items():
+            pairs.append((key, value))
+            _append_url_query_pairs(pairs, value)
+        return pairs
+    if env_vars is None:
+        return pairs
+    for item in env_vars:
+        key, separator, value = item.partition("=")
+        if separator:
+            pairs.append((key, value))
+        if "://" in value and "?" in value:
+            _append_url_query_pairs(pairs, value)
+        else:
+            pairs.extend(parse_qsl(item, keep_blank_values=True))
+    return pairs
+
+
+def extract_env_var_secrets(
+    env_vars: Iterable[str] | Mapping[str, str] | None,
+) -> list[str]:
+    return [
+        value
+        for key, value in _env_var_pairs(env_vars)
+        if value and (credential_name(key) or len(value) >= 8)
+    ]
+
+
 class Redactor:
     def __init__(
         self,
         values: Iterable[str] = (),
         env_vars: Iterable[str] | Mapping[str, str] | None = None,
     ) -> None:
-        secrets = list(values)
-        pairs: Iterable[tuple[str, str]]
-        if isinstance(env_vars, Mapping):
-            pairs = env_vars.items()
-        elif env_vars is not None:
-            pairs = []
-            for item in env_vars:
-                pairs.extend(parse_qsl(item, keep_blank_values=True))
-                key, separator, value = item.partition("=")
-                if separator:
-                    pairs.append((key, value))
-        else:
-            pairs = []
-        secrets.extend(
-            value for key, value in pairs if credential_name(key) or len(value) >= 8
-        )
+        secrets = [*values, *extract_env_var_secrets(env_vars)]
         self.values = tuple(dict.fromkeys(value for value in secrets if value))
         variants = {variant for value in self.values for variant in _variants(value)}
         ordered = sorted(variants, key=len, reverse=True)
         alternation = "|".join(re.escape(value) for value in ordered) if ordered else ""
         self._known_fast = re.compile(alternation) if alternation else None
-        self._known = re.compile(f"(?=({alternation}))") if alternation else None
+        self._max_variant_len = len(ordered[0]) if ordered else 0
 
     @staticmethod
     def _assignment_spans(text: str) -> list[tuple[int, int]]:
@@ -181,22 +307,10 @@ class Redactor:
                 assignment_end = span[1]
         return spans
 
-    def _pattern_spans(self, text: str) -> list[tuple[int, int]]:
+    @staticmethod
+    def _header_and_assignment_spans(text: str) -> list[tuple[int, int]]:
         spans: list[tuple[int, int]] = []
-        if "@" in text and "://" in text:
-            spans.extend(
-                (match.end(1), match.end() - 1)
-                for match in _URL_USERINFO.finditer(text)
-            )
-        if "=" in text and ("?" in text or "&" in text):
-            spans.extend(
-                match.span(3)
-                for match in _QUERY_VALUE.finditer(text)
-                if _QUERY_CREDENTIAL.fullmatch(unquote_plus(match[2]))
-            )
         has_colon = ":" in text
-        if not (has_colon or "=" in text):
-            return spans
         lower = text.lower() if text.isascii() else ""
         check_header = has_colon and (
             not lower or any(n in lower for n in _HEADER_NEEDLES)
@@ -204,13 +318,28 @@ class Redactor:
         check_assignment = not lower or any(n in lower for n in _CREDENTIAL_NEEDLES)
         if check_header:
             spans.extend(match.span(2) for match in _HEADER.finditer(text))
+        if has_colon and check_assignment:
+            spans.extend(match.span(2) for match in _LINE_HEADER.finditer(text))
         if check_assignment:
-            spans.extend(self._assignment_spans(text))
+            spans.extend(Redactor._assignment_spans(text))
+        return spans
+
+    def _pattern_spans(self, text: str) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        if "@" in text and "://" in text:
+            spans.extend(_url_userinfo_spans(text))
+        if "=" in text and ("?" in text or "&" in text):
+            spans.extend(
+                match.span(3)
+                for match in _QUERY_VALUE.finditer(text)
+                if credential_name(unquote_plus(match[2]))
+            )
+        if ":" in text or "=" in text:
+            spans.extend(self._header_and_assignment_spans(text))
         return spans
 
     def redact(self, text: str) -> str:
-        if not text.isascii():
-            text = _SURROGATES.sub("\ufffd", text)
+        text = _sanitize_surrogates(text)
         spans = self._known_spans(text)
         spans.extend(self._pattern_spans(text))
         return _replace_spans(text, spans)
@@ -232,27 +361,79 @@ class Redactor:
             end = markers[last][1]
         return start, end
 
+    def _extend_known_tail(
+        self,
+        text: str,
+        raw_start: int,
+        raw_end: int,
+        checked_to: int,
+        spans: list[tuple[int, int]],
+        markers: list[tuple[int, int]],
+        starts: list[int],
+    ) -> tuple[int, int]:
+        if self._known_fast is None:
+            return raw_end, checked_to
+        search_from = max(
+            checked_to, raw_start + 1, raw_end - self._max_variant_len + 1
+        )
+        while search_from < raw_end:
+            extra = self._known_fast.search(text, search_from)
+            if extra is None or extra.start() >= raw_end:
+                checked_to = max(checked_to, raw_end)
+                break
+            search_from = extra.start() + 1
+            checked_to = max(checked_to, search_from)
+            if extra.end() > raw_end:
+                raw_end = extra.end()
+                self._append_clamped(extra.start(), extra.end(), spans, markers, starts)
+                search_from = max(checked_to, raw_end - self._max_variant_len + 1)
+            elif starts:
+                self._append_clamped(extra.start(), extra.end(), spans, markers, starts)
+        return raw_end, max(checked_to, search_from)
+
+    def _append_clamped(
+        self,
+        start: int,
+        end: int,
+        spans: list[tuple[int, int]],
+        markers: list[tuple[int, int]],
+        starts: list[int],
+    ) -> None:
+        if not starts:
+            spans.append((start, end))
+            return
+        clamped = self._clamp_known_span(start, end, markers, starts)
+        if clamped is not None:
+            spans.append(clamped)
+
     def _known_spans(self, text: str) -> list[tuple[int, int]]:
-        if self._known_fast is None or self._known is None:
-            return []
-        first = self._known_fast.search(text)
-        if first is None:
+        if self._known_fast is None:
             return []
         markers = (
-            [match.span() for match in _REDACTED_RE.finditer(text)]
-            if _REDACTED in text
-            else []
+            [m.span() for m in _REDACTED_RE.finditer(text)] if _REDACTED in text else []
         )
         starts = [start for start, _ in markers]
         spans: list[tuple[int, int]] = []
-        for match in self._known.finditer(text, first.start()):
-            start, end = match.span(1)
-            if not starts:
-                spans.append((start, end))
+        raw_start = -1
+        raw_end = -1
+        checked_to = 0
+        for match in self._known_fast.finditer(text):
+            m_start, m_end = match.span()
+            if raw_end != -1 and m_start > raw_end:
+                raw_end, checked_to = self._extend_known_tail(
+                    text, raw_start, raw_end, checked_to, spans, markers, starts
+                )
+            if raw_end == -1 or m_start > raw_end:
+                raw_start, raw_end = m_start, m_end
+            elif m_end <= raw_end and not starts:
                 continue
-            clamped = self._clamp_known_span(start, end, markers, starts)
-            if clamped is not None:
-                spans.append(clamped)
+            else:
+                raw_end = max(raw_end, m_end)
+            self._append_clamped(m_start, m_end, spans, markers, starts)
+        if raw_end != -1:
+            self._extend_known_tail(
+                text, raw_start, raw_end, checked_to, spans, markers, starts
+            )
         return spans
 
     def redact_report(self, report: _Model, *, in_place: bool = False) -> _Model:
@@ -416,8 +597,5 @@ def proxy_credentials(proxies: Iterable[str | None]) -> list[str]:
 
 
 def mask_commands(values: Iterable[str]) -> list[str]:
-    return [
-        "::add-mask::" + escape_workflow_command(value)
-        for value in dict.fromkeys(values)
-        if value
-    ]
+    sanitized = dict.fromkeys(_sanitize_surrogates(value) for value in values if value)
+    return ["::add-mask::" + escape_workflow_command(value) for value in sanitized]

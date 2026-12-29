@@ -2014,3 +2014,68 @@ def test_oversized_graphql_metadata_fallback_fails_closed(context, scope):
     assert "comments(" in graphql_queries[0]
     assert "comments(" not in graphql_queries[1]
     assert rest_calls == []
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "",
+        "tok en",
+        "tok\x85en",
+        "tok\x9ben",
+        "tok\u200ben",
+        "tok\ufeffen",
+        "tok\u00e9en",
+    ],
+)
+def test_publish_rejects_empty_whitespace_and_c1_tokens(context, scope, bad_token):
+    generation = CommentGeneration(2, 1)
+    direct_transport = FakeTransport(context)
+    with pytest.raises(ValueError, match="Invalid publication token"):
+        publication._publish(
+            context,
+            scope,
+            generation,
+            "new report",
+            bad_token,
+            direct_transport,
+            None,
+        )
+    transport = FakeTransport(context)
+    result = publish_pr_comment(
+        context=context,
+        scope=scope,
+        generation=generation,
+        redacted_body="new report",
+        token=bad_token,
+        transport=transport,
+    )
+    assert result.status == ("skipped" if not bad_token else "warning")
+    assert transport.calls == []
+
+
+def test_pooled_transport_close_drains_all_connections_on_error():
+    closed: list[str] = []
+
+    class _Conn:
+        def __init__(self, name, *, fail=False):
+            self._name = name
+            self._fail = fail
+
+        def close(self):
+            closed.append(self._name)
+            if self._fail:
+                raise RuntimeError("boom")
+
+    transport = publication._PooledHttpsTransport()
+    transport._conns = {
+        "a": _Conn("a"),
+        "b": _Conn("b", fail=True),
+        "c": _Conn("c"),
+    }
+
+    with pytest.raises(RuntimeError, match="boom"):
+        transport.close()
+
+    assert set(closed) == {"a", "b", "c"}
+    assert transport._conns == {}
