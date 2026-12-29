@@ -119,8 +119,8 @@ def _quoted_assignment_end(text: str, start: int) -> int:
     return len(text)
 
 
-def _escaped_quoted_assignment_end(text: str, start: int) -> int:
-    end = text.find('"', start + 2)
+def _escaped_quoted_assignment_end(text: str, start: int, quote: str = '"') -> int:
+    end = text.find(quote, start + 2)
     while end != -1:
         preceding = end - 1
         while preceding > start + 1 and text[preceding] == "\\":
@@ -128,7 +128,7 @@ def _escaped_quoted_assignment_end(text: str, start: int) -> int:
         backslashes = end - preceding - 1
         if backslashes >= 1 and backslashes % 4 == 1:
             return end - 1
-        end = text.find('"', end + 1)
+        end = text.find(quote, end + 1)
     return len(text)
 
 
@@ -137,9 +137,10 @@ def _scan_auth_scheme_arg(text: str, end: int) -> int:
     if space is None:
         return end
     arg_start = space.end()
-    if text.startswith('\\"', arg_start):
-        close = _escaped_quoted_assignment_end(text, arg_start)
-        return min(len(text), close + 2)
+    for delim in ('"', "'"):
+        if text.startswith("\\" + delim, arg_start):
+            close = _escaped_quoted_assignment_end(text, arg_start, delim)
+            return min(len(text), close + 2)
     if arg_start < len(text) and text[arg_start] in ('"', "'"):
         close = _quoted_assignment_end(text, arg_start)
         return min(len(text), close + 1)
@@ -153,8 +154,9 @@ def _scan_auth_scheme_arg(text: str, end: int) -> int:
 
 
 def _assignment_value_span(text: str, start: int) -> tuple[int, int] | None:
-    if text.startswith('\\"', start):
-        return start + 2, _escaped_quoted_assignment_end(text, start)
+    for delim in ('"', "'"):
+        if text.startswith("\\" + delim, start):
+            return start + 2, _escaped_quoted_assignment_end(text, start, delim)
     if start < len(text) and text[start] in ('"', "'"):
         return start + 1, _quoted_assignment_end(text, start)
     end = start
@@ -364,26 +366,30 @@ class Redactor:
         text: str,
         raw_start: int,
         raw_end: int,
+        checked_to: int,
         spans: list[tuple[int, int]],
         markers: list[tuple[int, int]],
         starts: list[int],
-    ) -> int:
+    ) -> tuple[int, int]:
         if self._known_fast is None:
-            return raw_end
-        search_from = max(raw_start + 1, raw_end - self._max_variant_len + 1)
+            return raw_end, checked_to
+        search_from = max(
+            checked_to, raw_start + 1, raw_end - self._max_variant_len + 1
+        )
         while search_from < raw_end:
             extra = self._known_fast.search(text, search_from)
             if extra is None or extra.start() >= raw_end:
+                checked_to = max(checked_to, raw_end)
                 break
+            search_from = extra.start() + 1
+            checked_to = max(checked_to, search_from)
             if extra.end() > raw_end:
                 raw_end = extra.end()
                 self._append_clamped(extra.start(), extra.end(), spans, markers, starts)
-                search_from = max(
-                    extra.start() + 1, raw_end - self._max_variant_len + 1
-                )
-            else:
-                search_from = extra.start() + 1
-        return raw_end
+                search_from = max(checked_to, raw_end - self._max_variant_len + 1)
+            elif starts:
+                self._append_clamped(extra.start(), extra.end(), spans, markers, starts)
+        return raw_end, max(checked_to, search_from)
 
     def _append_clamped(
         self,
@@ -410,21 +416,24 @@ class Redactor:
         spans: list[tuple[int, int]] = []
         raw_start = -1
         raw_end = -1
+        checked_to = 0
         for match in self._known_fast.finditer(text):
             m_start, m_end = match.span()
             if raw_end != -1 and m_start > raw_end:
-                raw_end = self._extend_known_tail(
-                    text, raw_start, raw_end, spans, markers, starts
+                raw_end, checked_to = self._extend_known_tail(
+                    text, raw_start, raw_end, checked_to, spans, markers, starts
                 )
             if raw_end == -1 or m_start > raw_end:
                 raw_start, raw_end = m_start, m_end
-            elif m_end <= raw_end:
+            elif m_end <= raw_end and not starts:
                 continue
             else:
-                raw_end = m_end
+                raw_end = max(raw_end, m_end)
             self._append_clamped(m_start, m_end, spans, markers, starts)
         if raw_end != -1:
-            self._extend_known_tail(text, raw_start, raw_end, spans, markers, starts)
+            self._extend_known_tail(
+                text, raw_start, raw_end, checked_to, spans, markers, starts
+            )
         return spans
 
     def redact_report(self, report: _Model, *, in_place: bool = False) -> _Model:

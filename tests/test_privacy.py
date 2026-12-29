@@ -736,3 +736,23 @@ def test_overlapping_secret_chain_scales_linearly():
     elapsed = time.monotonic() - started
     assert out == "[REDACTED]f"
     assert elapsed < 1.0
+
+    long_env = Redactor(["abc", "bcde"], env_vars={"PAYLOAD": "x" * 12000})
+    started_long = time.monotonic()
+    out_long = long_env.redact("abcde" * 2400)
+    elapsed_long = time.monotonic() - started_long
+    assert out_long == "[REDACTED]"
+    assert elapsed_long < 1.0
+
+
+def test_escaped_single_quoted_assignment_redacts_full_value():
+    redactor = Redactor()
+    assert redactor.redact(r"password=\'two words\'") == r"password=\'[REDACTED]\'"
+    assert (
+        redactor.redact(r"{\'password\':\'two words\'}")
+        == r"{\'password\':\'[REDACTED]\'}"
+    )
+    assert (
+        redactor.redact(r"authorization=Bearer \'two words\' public=ok")
+        == r"authorization=[REDACTED] public=ok"
+    )
