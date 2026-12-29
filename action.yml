@@ -451,7 +451,6 @@ runs:
         set -euo pipefail
         mkdir -p "${HOME}/.cache/pkg"
         args=(--asset "$INSO_ASSET" --cache-directory "${RUNNER_TEMP}/insomnia-run-download/${INSO_VERSION}" --inso-sha256 "$INSO_SHA256" --inso-archive "$INSO_ARCHIVE" --install-dir "${RUNNER_TEMP}/insomnia-run-inso/bin")
-        [[ -n "${GITHUB_OUTPUT:-}" ]] && args+=(--github-output "$GITHUB_OUTPUT")
         while IFS= read -r origin; do
           [[ -z "$origin" ]] || args+=(--download-origin "$origin")
         done <<< "${DOWNLOAD_ORIGINS:-}"
@@ -463,7 +462,11 @@ runs:
           args+=(--download-token-origin "https://github.com")
         fi
         [[ "$OFFLINE_INSTALL" == "true" ]] && args+=(--offline-install)
-        "$PYTHON_BIN" "${ACTION_PATH}/scripts/verify_inso_release.py" "${args[@]}"
+        if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+          "$PYTHON_BIN" "${ACTION_PATH}/scripts/verify_inso_release.py" "${args[@]}" --emit-output >> "$GITHUB_OUTPUT"
+        else
+          "$PYTHON_BIN" "${ACTION_PATH}/scripts/verify_inso_release.py" "${args[@]}"
+        fi
 
     - name: Verify Inso CLI
       id: verify-inso

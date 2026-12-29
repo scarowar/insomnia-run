@@ -33,6 +33,7 @@ _ARCHIVE_CACHE_NAME = "archive"
 _ARCHIVE_SHA_ERROR = "Archive failed SHA-256 verification"
 _RUNNER_TEMP_ENV = "RUNNER_TEMP"
 _DOWNLOAD_ARCHIVE_ATTR = "download_archive"
+_STORE_TRUE = "store_true"
 
 
 def __getattr__(name: str) -> Any:
@@ -373,14 +374,6 @@ def _install_cached_release(
                 commit()
 
 
-def _write_github_output(output_path: Path | None, lines: list[str]) -> None:
-    if output_path is None:
-        return
-    with output_path.open("a", encoding="utf-8") as handle:
-        for line in lines:
-            handle.write(f"{line}\n")
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--asset", required=True)
@@ -390,9 +383,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--install-dir", type=Path)
     parser.add_argument("--download-token-origin", default="")
     parser.add_argument("--download-origin", action="append", default=[])
-    parser.add_argument("--offline-install", action="store_true")
-    parser.add_argument("--cache-key", action="store_true")
-    parser.add_argument("--github-output", type=Path)
+    parser.add_argument("--offline-install", action=_STORE_TRUE)
+    parser.add_argument("--cache-key", action=_STORE_TRUE)
+    parser.add_argument("--emit-output", action=_STORE_TRUE)
     parser.add_argument("--verify-file", type=Path)
     return parser
 
@@ -451,12 +444,13 @@ def _run_main(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None
         or f"https://github.com/Kong/insomnia/releases/download/core%40{version}/{args.asset}"
     )
     _install_cached_release(args, location, digest, binary_digest=binary_digest)
-    lines = (
-        ["verified-binary=true", f"version={version}"]
-        if binary_digest
-        else ["verified-binary=false"]
-    )
-    _write_github_output(args.github_output, lines)
+    if args.emit_output:
+        lines = (
+            ["verified-binary=true", f"version={version}"]
+            if binary_digest
+            else ["verified-binary=false"]
+        )
+        print("\n".join(lines))
 
 
 def main() -> None:

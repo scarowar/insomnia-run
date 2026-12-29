@@ -937,11 +937,16 @@ def test_download_archive_callback_uses_sealed_memory_stream_despite_disk_rewrit
 
     def on_stream(stream):
         observed["writable"] = stream.writable()
-        observed["data"] = stream.read()
+        with stream as entered:
+            assert entered is stream
+            observed["data"] = entered.read()
+        stream.seek(0)
+        assert not hasattr(iter(stream), "write")
+        assert list(stream) == [payload]
         assert not hasattr(stream, "name")
         for blocked in ("getbuffer", "fileno", "detach", "raw"):
             with pytest.raises(io.UnsupportedOperation):
-                getattr(stream, blocked)()
+                getattr(stream, blocked)
         with pytest.raises(io.UnsupportedOperation):
             stream.write(b"x")
         with pytest.raises(io.UnsupportedOperation):
@@ -976,11 +981,16 @@ def test_download_archive_overflow_callback_receives_read_only_stream(
 
     def on_stream(stream):
         observed["writable"] = stream.writable()
-        observed["data"] = stream.read()
+        with stream as entered:
+            assert entered is stream
+            observed["data"] = entered.read()
+        stream.seek(0)
+        assert not hasattr(iter(stream), "write")
+        assert list(stream) == [payload]
         assert not hasattr(stream, "name")
         for blocked in ("getbuffer", "fileno", "detach", "raw"):
             with pytest.raises(io.UnsupportedOperation):
-                getattr(stream, blocked)()
+                getattr(stream, blocked)
         with pytest.raises(io.UnsupportedOperation):
             stream.write(b"x")
         with pytest.raises(io.UnsupportedOperation):
@@ -1016,8 +1026,9 @@ def test_snapshot_verified_fileobj_spill_yields_read_only_descriptor(tmp_path):
         io.BytesIO(payload), digest, scratch_dir=tmp_path, memory_limit=4
     ) as stream:
         assert stream.writable() is False
+        fd = stream.fileno()
         with pytest.raises(OSError) as excinfo:
-            os.pwrite(stream.fileno(), b"x", 0)
+            os.pwrite(fd, b"x", 0)
         assert excinfo.value.errno == errno.EBADF
         assert stream.read() == payload
 

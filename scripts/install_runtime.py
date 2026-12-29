@@ -15,7 +15,7 @@ import sysconfig
 import tempfile
 import tarfile
 import time
-from typing import Any, BinaryIO, Callable, Iterator, Protocol, cast
+from typing import Any, BinaryIO, Callable, Iterator, Literal, Protocol, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -125,6 +125,22 @@ class _ReadOnlyStream:
 
     def writelines(self, lines: Any) -> None:
         raise io.UnsupportedOperation(_NOT_WRITABLE)
+
+    def __iter__(self) -> Iterator[bytes]:
+        while line := self._stream.readline():
+            yield line
+
+    def __next__(self) -> bytes:
+        line = self._stream.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def __enter__(self) -> "_ReadOnlyStream":
+        return self
+
+    def __exit__(self, *exc_info: object) -> Literal[False]:
+        return False
 
     def truncate(self, size: int | None = None) -> int:
         raise io.UnsupportedOperation(_NOT_WRITABLE)
