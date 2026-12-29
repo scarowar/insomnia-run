@@ -380,7 +380,7 @@ runs:
           exit 0
         fi
         if [[ -z "${INSO_SHA256:-}" ]] && command -v inso &> /dev/null; then
-          if version_output="$(inso --version 2>&1)" && version_line="$(printf '%s\n' "$version_output" | awk 'NF { line=$0 } END { print line }')"; then
+          if version_output="$(inso --version 2>&1)" && version_line="$(printf '%s\n' "$version_output" | awk '{ sub(/\r$/, "") } NF { line=$0 } END { print line }')"; then
             version_line="${version_line%$'\r'}"
             version_line="${version_line#"${version_line%%[![:space:]]*}"}"
             version_line="${version_line%"${version_line##*[![:space:]]}"}"
@@ -473,7 +473,9 @@ runs:
         done <<< "${DOWNLOAD_ORIGINS:-}"
         normalized_token_origin="$(printf '%s' "${CUSTOM_DOWNLOAD_ORIGIN%$'\r'}" | tr '[:upper:]' '[:lower:]')"
         normalized_token_origin="${normalized_token_origin%/}"
-        normalized_token_origin="${normalized_token_origin%:443}"
+        if [[ "$normalized_token_origin" =~ ^(https://github\.com):(0*443)?$ ]]; then
+          normalized_token_origin="${BASH_REMATCH[1]}"
+        fi
         if [[ -n "$CUSTOM_DOWNLOAD_TOKEN" && ( -n "$INSO_ARCHIVE" || -z "${RUNTIME_BUNDLE:-}" || "$normalized_token_origin" == "https://github.com" ) ]]; then
           export INSOMNIA_RUN_DOWNLOAD_TOKEN="$CUSTOM_DOWNLOAD_TOKEN"
           args+=(--download-token-origin "$CUSTOM_DOWNLOAD_ORIGIN")
@@ -510,7 +512,7 @@ runs:
           echo "::error::Inso CLI could not start. Verify platform compatibility and runner prerequisites."
           exit 1
         fi
-        version_line="$(printf '%s\n' "$version_output" | awk 'NF { line=$0 } END { print line }')"
+        version_line="$(printf '%s\n' "$version_output" | awk '{ sub(/\r$/, "") } NF { line=$0 } END { print line }')"
         version_line="${version_line%$'\r'}"
         version_line="${version_line#"${version_line%%[![:space:]]*}"}"
         version_line="${version_line%"${version_line##*[![:space:]]}"}"

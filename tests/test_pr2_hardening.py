@@ -427,7 +427,7 @@ def test_install_runtime_retains_venv_parent_without_rmdir():
 
 @pytest.mark.parametrize(
     "version_text",
-    ["13.3.1 ", " 13.3.1", "13.3.1\r\n", "inso 13.3.1"],
+    ["13.3.1 ", " 13.3.1", "13.3.1\r\n", "13.3.1\r\n\r\n", "inso 13.3.1"],
 )
 def test_detect_and_verify_inso_trim_version_line(tmp_path, version_text):
     fake_bin = tmp_path / "fake_bin"
@@ -463,7 +463,13 @@ def test_detect_and_verify_inso_trim_version_line(tmp_path, version_text):
 
 @pytest.mark.parametrize(
     "origin",
-    ["https://github.com/", "https://GITHUB.COM", "https://github.com:443"],
+    [
+        "https://github.com/",
+        "https://GITHUB.COM",
+        "https://github.com:443",
+        "https://github.com:0443",
+        "https://github.com:",
+    ],
 )
 def test_install_inso_keeps_custom_token_for_canonical_github_origins(tmp_path, origin):
     capture = tmp_path / "captured.txt"
