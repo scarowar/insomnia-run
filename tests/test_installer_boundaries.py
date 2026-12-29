@@ -938,6 +938,7 @@ def test_download_archive_callback_uses_sealed_memory_stream_despite_disk_rewrit
     def on_stream(stream):
         observed["writable"] = stream.writable()
         observed["data"] = stream.read()
+        assert not hasattr(stream, "name")
         for blocked in ("getbuffer", "fileno", "detach", "raw"):
             with pytest.raises(io.UnsupportedOperation):
                 getattr(stream, blocked)()
@@ -976,6 +977,7 @@ def test_download_archive_overflow_callback_receives_read_only_stream(
     def on_stream(stream):
         observed["writable"] = stream.writable()
         observed["data"] = stream.read()
+        assert not hasattr(stream, "name")
         for blocked in ("getbuffer", "fileno", "detach", "raw"):
             with pytest.raises(io.UnsupportedOperation):
                 getattr(stream, blocked)()
@@ -986,7 +988,14 @@ def test_download_archive_overflow_callback_receives_read_only_stream(
         with pytest.raises(io.UnsupportedOperation):
             stream.truncate(0)
 
+    orig_snapshot = install_runtime.snapshot_verified_fileobj
+
+    def spill_snapshot(*args, **kwargs):
+        kwargs["memory_limit"] = 4
+        return orig_snapshot(*args, **kwargs)
+
     monkeypatch.setattr(install_runtime, "SNAPSHOT_MEMORY_LIMIT", 4)
+    monkeypatch.setattr(install_runtime, "snapshot_verified_fileobj", spill_snapshot)
     install_runtime.download_archive(
         str(source),
         dest,
@@ -995,6 +1004,22 @@ def test_download_archive_overflow_callback_receives_read_only_stream(
     )
     assert observed == {"writable": False, "data": payload}
     assert dest.read_bytes() == payload
+
+
+def test_snapshot_verified_fileobj_spill_yields_read_only_descriptor(tmp_path):
+    import errno
+    import os
+
+    payload = b"spilled-verified-archive"
+    digest = hashlib.sha256(payload).hexdigest()
+    with runtime_bundle.snapshot_verified_fileobj(
+        io.BytesIO(payload), digest, scratch_dir=tmp_path, memory_limit=4
+    ) as stream:
+        assert stream.writable() is False
+        with pytest.raises(OSError) as excinfo:
+            os.pwrite(stream.fileno(), b"x", 0)
+        assert excinfo.value.errno == errno.EBADF
+        assert stream.read() == payload
 
 
 def test_download_archive_overflow_callback_rejects_in_place_staging_rewrite(

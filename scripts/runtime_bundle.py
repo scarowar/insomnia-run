@@ -586,6 +586,14 @@ def snapshot_verified_fileobj(
         if digest.hexdigest() != expected:
             raise ValueError("Archive failed SHA-256 verification")
         output.flush()
+        if scratch is not None:
+            rw_stat = os.fstat(output.fileno())
+            output.close()
+            with regular_file(Path(scratch.name) / "archive") as ro_output:
+                if not os.path.samestat(rw_stat, os.fstat(ro_output.fileno())):
+                    raise ValueError("Archive snapshot changed before reading")
+                yield ro_output
+            return
         output.seek(0)
         yield output
     finally:
