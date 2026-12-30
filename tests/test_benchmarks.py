@@ -1181,17 +1181,25 @@ def test_missing_collection_fields_rejected_and_empty_lists_accepted(
 
 
 @pytest.mark.parametrize(
-    "line",
+    ("line", "expected_passed"),
     [
-        "1 deselected, 3 passed in 0.42s",
-        "2 xfailed, 5 passed in 1.10s",
-        "1 xpassed, 2 passed in 0.20s",
-        "1 warning, 4 passed in 0.30s",
+        ("1 deselected, 3 passed in 0.42s", 3),
+        ("2 xfailed, 5 passed in 1.10s", 5),
+        ("1 xpassed, 2 passed in 0.20s", 2),
+        ("1 warning, 4 passed in 0.30s", 4),
     ],
 )
-def test_pytest_summary_regex_accepts_non_result_leading_counts(line: str) -> None:
+def test_pytest_summary_regex_accepts_non_result_leading_counts(
+    line: str, expected_passed: int
+) -> None:
     assert run_bench._PYTEST_SUMMARY_RE.search(line) is not None
-    assert run_bench.parse_pytest_summary(line)["passed"] > 0
+    assert run_bench.parse_pytest_summary(line) == {
+        "passed": expected_passed,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0,
+        "durations": [],
+    }
 
 
 def test_parse_pytest_summary_skips_non_result_only_lines() -> None:
