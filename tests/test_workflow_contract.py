@@ -873,3 +873,62 @@ def test_compliance_workflow_keeps_pinned_reuse_action():
         for step in job.get("steps", [])
     ]
     assert "fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5" in uses
+
+
+def test_pre_commit_pip_audit_hook_guards_mktemp_and_cleans_up(tmp_path):
+    config = load_yaml(PRE_COMMIT_CONFIG)
+    hook = next(
+        item
+        for repo in config["repos"]
+        if repo["repo"] == "local"
+        for item in repo["hooks"]
+        if item["id"] == "pip-audit"
+    )
+    entry = shlex.split(hook["entry"])
+    assert entry[:2] == ["bash", "-c"]
+
+    bin_dir = tmp_path / "bin"
+    work_dir = tmp_path / "work"
+    bin_dir.mkdir()
+    work_dir.mkdir()
+    marker = tmp_path / "uv-called"
+
+    def write_stub(name: str, body: str) -> None:
+        script = bin_dir / name
+        script.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        script.chmod(0o755)
+
+    write_stub("mktemp", "exit 1")
+    write_stub(
+        "uv",
+        f'printf "%s\\n" "$*" >> "{marker}"\n'
+        'if [ "$1" = "export" ]; then exit 0; fi\n'
+        'exit "${STUB_AUDIT_EXIT:-0}"',
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "TMPDIR": str(work_dir),
+    }
+
+    mktemp_fail = subprocess.run(entry, env=env, capture_output=True, text=True)
+    assert mktemp_fail.returncode != 0
+    assert not marker.exists()
+    assert list(work_dir.iterdir()) == []
+
+    write_stub(
+        "mktemp",
+        'f="${TMPDIR}/pip-audit-test.req"\n: > "$f"\nprintf "%s\\n" "$f"',
+    )
+    for audit_exit in (0, 3):
+        result = subprocess.run(
+            entry,
+            env={**env, "STUB_AUDIT_EXIT": str(audit_exit)},
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == audit_exit
+        assert list(work_dir.iterdir()) == []
+
+    calls = marker.read_text(encoding="utf-8").splitlines()
+    assert any("--frozen --no-sync --no-build pip-audit --strict" in c for c in calls)
