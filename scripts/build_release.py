@@ -24,6 +24,7 @@ TAG = re.compile(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", re.ASCII)
 COMMIT_PATTERN = r"[a-f0-9]{40}"
 PROJECT_FILE = "pyproject.toml"
 SBOM_SUFFIX = ".cyclonedx.json"
+CHECKSUMS_FILE = "SHA256SUMS"
 _UTF8 = "utf-8"
 
 
@@ -240,8 +241,8 @@ def _format_checksums(paths: list[Path]) -> str:
 
 
 def write_checksums(directory: Path) -> None:
-    paths = [path for path in asset_paths(directory) if path.name != "SHA256SUMS"]
-    (directory / "SHA256SUMS").write_text(_format_checksums(paths), encoding="ascii")
+    paths = [path for path in asset_paths(directory) if path.name != CHECKSUMS_FILE]
+    (directory / CHECKSUMS_FILE).write_text(_format_checksums(paths), encoding="ascii")
 
 
 def bundle_platform(bundle: Path, project: Path, wheel: Path) -> str:
@@ -257,7 +258,9 @@ def bundle_platform(bundle: Path, project: Path, wheel: Path) -> str:
             raise ValueError(
                 "Runtime bundle manifest must be a regular file"
             ) from error
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        except (ValueError, RecursionError) as error:
+            if str(error).endswith("is too large") or "regular file" in str(error):
+                raise
             raise ValueError("Runtime bundle manifest is not valid JSON") from error
         platform = manifest.get("platform")
         if not isinstance(platform, str) or not platform:
@@ -287,7 +290,7 @@ def validate_asset_set(directory: Path, tag: str, project: Path | None = None) -
         if path.name != source and path.name.endswith((".tar.gz", ".zip"))
     ]
     expected = (
-        {wheel, source, "SHA256SUMS"}
+        {wheel, source, CHECKSUMS_FILE}
         | {path.name for path in bundles}
         | {path.name + SBOM_SUFFIX for path in bundles}
     )
@@ -296,9 +299,9 @@ def validate_asset_set(directory: Path, tag: str, project: Path | None = None) -
             "Release assets are not complete: distributions, three native bundles, SBOMs, and checksums are required"
         )
     actual_sums = _format_checksums(
-        [path for path in paths if path.name != "SHA256SUMS"]
+        [path for path in paths if path.name != CHECKSUMS_FILE]
     )
-    if (directory / "SHA256SUMS").read_text(encoding="ascii") != actual_sums:
+    if (directory / CHECKSUMS_FILE).read_text(encoding="ascii") != actual_sums:
         raise ValueError("Release asset checksums differ")
     if project is None:
         raise ValueError("Release bundle verification requires the source project")

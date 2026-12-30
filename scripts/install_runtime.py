@@ -1,4 +1,4 @@
-"""Install the frozen source runtime or an explicitly verified wheel bundle."""
+"""Install the zero-dependency source runtime or an explicitly verified wheel bundle."""
 
 import argparse
 from contextlib import closing, contextmanager, nullcontext

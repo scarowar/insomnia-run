@@ -25,6 +25,7 @@ MAX_ARCHIVE_MEMBERS = 10_000
 SNAPSHOT_MEMORY_LIMIT = 128 * 1024 * 1024
 _O_NOFOLLOW_ATTR = "O_NOFOLLOW"
 _RUNNER_TEMP_ENV = "RUNNER_TEMP"
+_UTF8 = "utf-8"
 ARCHIVE_SIZE_ERROR = "Archive size limit exceeded"
 BINARY_SHA_ERROR = "Inso binary failed SHA-256 verification"
 MANIFEST_NAME = "manifest.json"
@@ -176,6 +177,7 @@ def read_json_object(
     max_bytes: int = 64 * 1024,
     label: str = "manifest",
     unique_keys: bool = False,
+    utf8_strict: bool = True,
 ) -> dict[str, Any]:
     with regular_file(path) as stream:
         raw = stream.read(max_bytes + 1)
@@ -184,7 +186,8 @@ def read_json_object(
     kwargs: dict[str, Any] = (
         {"object_pairs_hook": _unique_object} if unique_keys else {}
     )
-    parsed = json.loads(raw.decode("utf-8"), **kwargs)
+    payload: str | bytes = raw.decode(_UTF8) if utf8_strict else raw
+    parsed = json.loads(payload, **kwargs)
     if not isinstance(parsed, dict):
         raise ValueError(f"Invalid {label}")
     return parsed
@@ -345,7 +348,7 @@ def _check_existing_binary(parent: int, binary_name: str) -> None:
         raise ValueError("Inso destination must be a regular file, not a symlink")
 
 
-def _open_staged_writer(parent: int, staged: str | Path) -> int:
+def _open_staged_writer(parent: int, staged: str) -> int:
     return os.open(
         staged,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0),
@@ -762,8 +765,7 @@ def _load_manifest(root: Path) -> dict:
         "files",
     }
     if (
-        not isinstance(manifest, dict)
-        or set(manifest) != expected
+        set(manifest) != expected
         or type(manifest["schema_version"]) is not int
         or manifest["schema_version"] != 1
     ):
@@ -814,7 +816,7 @@ def _wheel_hashes(files: dict) -> dict[tuple[str, str], str]:
 
 def _requirement_hashes(requirements: Path) -> dict[tuple[str, str], str]:
     entries = {}
-    for line in requirements.read_text(encoding="utf-8").splitlines():
+    for line in requirements.read_text(encoding=_UTF8).splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         match = re.fullmatch(
@@ -1039,7 +1041,7 @@ def _write_bundle_metadata(
     for wheel in wheels:
         name, version, _, _ = parse_wheel_filename(wheel.name)
         requirements.append(f"{name}=={version} --hash=sha256:{sha256_file(wheel)}\n")
-    (root / REQUIREMENTS_NAME).write_text("".join(requirements), encoding="utf-8")
+    (root / REQUIREMENTS_NAME).write_text("".join(requirements), encoding=_UTF8)
     files = {
         path.relative_to(root).as_posix(): sha256_file(path)
         for path in [root / REQUIREMENTS_NAME, *wheels]
@@ -1054,7 +1056,7 @@ def _write_bundle_metadata(
         "files": files,
     }
     (root / MANIFEST_NAME).write_text(
-        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding=_UTF8
     )
     return files
 
@@ -1091,7 +1093,7 @@ def build_bundle(project: Path, output: Path, *, uv: str = "uv") -> Path:
     project = project.resolve(strict=True)
     source_hash = source_digest(project)
     lock_hash = sha256_file(project / LOCK_NAME)
-    lock = tomllib.loads((project / LOCK_NAME).read_text(encoding="utf-8"))
+    lock = tomllib.loads((project / LOCK_NAME).read_text(encoding=_UTF8))
     environment = tool_environment()
     selection = subprocess.run(  # nosec B603 # frozen export from the selected project
         [

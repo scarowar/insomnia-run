@@ -529,3 +529,18 @@ def test_build_release_bundle_platform_rejects_malformed_manifest(
     monkeypatch.setattr(runtime_bundle, "extract_verified", _fake_extract)
     with pytest.raises(ValueError, match="missing platform"):
         build_release.bundle_platform(bundle, ROOT, bundle)
+
+
+def test_build_release_bundle_platform_rejects_huge_integer_manifest(
+    tmp_path, monkeypatch
+):
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"stub")
+
+    def _fake_extract(_bundle, _sha, destination):
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / "manifest.json").write_bytes(b'{"a": ' + b"9" * 5000 + b"}")
+
+    monkeypatch.setattr(runtime_bundle, "extract_verified", _fake_extract)
+    with pytest.raises(ValueError, match="Runtime bundle manifest is not valid JSON"):
+        build_release.bundle_platform(bundle, ROOT, bundle)

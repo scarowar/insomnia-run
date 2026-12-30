@@ -60,7 +60,9 @@ def binary_asset_key(asset: str) -> str:
 
 
 def _load_manifest(manifest: Path) -> dict[str, object]:
-    return read_json_object(manifest, label="bundled SHA-256 manifest")
+    return read_json_object(
+        manifest, label="Bundled SHA-256 manifest", utf8_strict=False
+    )
 
 
 def expected_digest(asset: str, manifest: Path, supplied: str = "") -> str:

@@ -342,9 +342,7 @@ def test_https_redirect_rejects_downgrade_before_second_request(tmp_path, monkey
     assert not (tmp_path / "archive").exists()
 
 
-def test_source_install_defaults_to_frozen_sync_and_offline_denies_uv_network(
-    tmp_path, monkeypatch
-):
+def test_source_install_skips_sync_and_offline_denies_uv_network(tmp_path, monkeypatch):
     commands = []
     token = "test-" + "download-credential"
     monkeypatch.setenv("INSOMNIA_RUN_DOWNLOAD_TOKEN", token)
