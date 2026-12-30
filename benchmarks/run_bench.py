@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 from xml.parsers import expat
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +45,13 @@ _KEY_SKIPPED = "skipped"
 _KEY_PASSED = "passed"
 _KEY_FAILED = "failed"
 _KEY_UNKNOWN = "unknown"
+_VERDICT_INCONCLUSIVE: Final[Literal["inconclusive"]] = "inconclusive"
+_VERDICT_NO_DIFF: Final[Literal["no measurable difference"]] = (
+    "no measurable difference"
+)
+_VERDICT_FASTER: Final[Literal["faster"]] = "faster"
+_VERDICT_SLOWER: Final[Literal["slower"]] = "slower"
+_LABEL_SAME: Final[Literal["about the same"]] = "about the same"
 _ENV_NO_BYTECODE = "PYTHONDONTWRITEBYTECODE"
 _PYTEST_DURATION_RE = re.compile(r"^\s*\d+\.\d+s\s+(call|setup|teardown)\s+\S+")
 _PYTEST_SUMMARY_RE = re.compile(
@@ -137,9 +144,13 @@ def is_comparable(sample: dict[str, Any], suite: str) -> bool:
 def relative_label(
     delta_pct: float, *, deadzone_pct: float = NOISE_DEADZONE_PCT
 ) -> str:
-    if abs(delta_pct) < deadzone_pct:
-        return "about the same"
-    return "faster" if delta_pct < 0 else "slower"
+    if deadzone_pct < 0:
+        raise ValueError("deadzone_pct must be non-negative.")
+    if not math.isfinite(delta_pct):
+        return _VERDICT_INCONCLUSIVE
+    if delta_pct == 0.0 or abs(delta_pct) < deadzone_pct:
+        return _LABEL_SAME
+    return _VERDICT_FASTER if delta_pct < 0 else _VERDICT_SLOWER
 
 
 def _betacf(a: float, b: float, x: float) -> float:
@@ -194,18 +205,35 @@ def welch_t_pvalue(samples_a: list[float], samples_b: list[float]) -> float | No
     na, nb = len(samples_a), len(samples_b)
     if na < 2 or nb < 2:
         return None
-    mean_a = sum(samples_a) / na
-    mean_b = sum(samples_b) / nb
-    var_a = sum((x - mean_a) ** 2 for x in samples_a) / (na - 1)
-    var_b = sum((x - mean_b) ** 2 for x in samples_b) / (nb - 1)
+    if not all(math.isfinite(x) for x in samples_a) or not all(
+        math.isfinite(x) for x in samples_b
+    ):
+        return None
+    scale = max(
+        max(abs(x) for x in samples_a),
+        max(abs(x) for x in samples_b),
+    )
+    if scale == 0.0:
+        return 1.0
+    sa = [x / scale for x in samples_a]
+    sb = [x / scale for x in samples_b]
+    mean_a = sum(sa) / na
+    mean_b = sum(sb) / nb
+    var_a = sum((x - mean_a) ** 2 for x in sa) / (na - 1)
+    var_b = sum((x - mean_b) ** 2 for x in sb) / (nb - 1)
     se2 = var_a / na + var_b / nb
-    if se2 == 0.0:
-        return 1.0 if mean_a == mean_b else 0.0
+    if se2 <= 1e-28:
+        return (
+            1.0 if math.isclose(mean_a, mean_b, rel_tol=1e-12, abs_tol=1e-12) else 0.0
+        )
     t_stat = (mean_a - mean_b) / math.sqrt(se2)
     denom = ((var_a / na) ** 2) / (na - 1) + ((var_b / nb) ** 2) / (nb - 1)
     df = (se2 * se2) / denom if denom > 0.0 else float(na + nb - 2)
     x = df / (df + t_stat * t_stat)
-    return round(min(1.0, max(0.0, _regularized_beta(0.5 * df, 0.5, x))), 6)
+    p_val = _regularized_beta(0.5 * df, 0.5, x)
+    if not math.isfinite(p_val):
+        return None
+    return round(min(1.0, max(0.0, p_val)), 6)
 
 
 def compare_ab(
@@ -218,9 +246,9 @@ def compare_ab(
     min_delta_pct: float = 1.0,
 ) -> ComparisonResult:
     if errors_a > 0 or errors_b > 0 or base.n < min_runs or candidate.n < min_runs:
-        return ComparisonResult(delta_pct=0.0, verdict="inconclusive")
+        return ComparisonResult(delta_pct=0.0, verdict=_VERDICT_INCONCLUSIVE)
     if base.median == 0:
-        return ComparisonResult(delta_pct=0.0, verdict="inconclusive")
+        return ComparisonResult(delta_pct=0.0, verdict=_VERDICT_INCONCLUSIVE)
     base_dec = Decimal(str(base.median))
     cand_dec = Decimal(str(candidate.median))
     raw_delta_pct = ((candidate.median - base.median) / base.median) * 100.0
@@ -230,8 +258,10 @@ def compare_ab(
     if abs(candidate.median - base.median) <= noise_floor or (
         exact_abs_delta_pct < Decimal(str(min_delta_pct))
     ):
-        return ComparisonResult(delta_pct=delta_pct, verdict="no measurable difference")
-    verdict: Verdict = "faster" if candidate.median < base.median else "slower"
+        return ComparisonResult(delta_pct=delta_pct, verdict=_VERDICT_NO_DIFF)
+    verdict: Verdict = (
+        _VERDICT_FASTER if candidate.median < base.median else _VERDICT_SLOWER
+    )
     return ComparisonResult(delta_pct=delta_pct, verdict=verdict)
 
 
@@ -1020,18 +1050,26 @@ def _run_ab_a1(
         rows.append(
             TableRow(name, sa, sb, errs_a[name], errs_b[name], comp, "importtime")
         )
+        raw_delta_pct = (
+            ((sb.median - sa.median) / sa.median) * 100.0 if sa.median != 0 else 0.0
+        )
+        if comp.verdict == _VERDICT_INCONCLUSIVE:
+            welch_p: float | None = None
+            band: str = _VERDICT_INCONCLUSIVE
+        elif comp.verdict == _VERDICT_NO_DIFF:
+            welch_p = welch_t_pvalue(samples_a[name], samples_b[name])
+            band = _LABEL_SAME
+        else:
+            welch_p = welch_t_pvalue(samples_a[name], samples_b[name])
+            band = relative_label(raw_delta_pct)
         details[name] = {
             "side_a": asdict(sa),
             "side_b": asdict(sb),
             "errors_a": errs_a[name],
             "errors_b": errs_b[name],
             "comparison": asdict(comp),
-            "welch_p": welch_t_pvalue(samples_a[name], samples_b[name]),
-            "relative_band": (
-                "inconclusive"
-                if comp.verdict == "inconclusive"
-                else relative_label(comp.delta_pct)
-            ),
+            "welch_p": welch_p,
+            "relative_band": band,
         }
     return rows, details
 

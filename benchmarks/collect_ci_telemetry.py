@@ -35,7 +35,11 @@ _KEY_STARTED_TS = "_started_ts"
 _KEY_COMPLETED_TS = "_completed_ts"
 _KEY_START_TS = "_start_ts"
 _KEY_END_TS = "_end_ts"
+_KEY_STEPS = "steps"
+_KEY_RUNNER = "runner"
+_UTF8 = "utf-8"
 _REPOS_PREFIX = "/repos/"
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def _has_control_or_space(value: str) -> bool:
@@ -147,7 +151,7 @@ def compute_job_metrics(
     raw_sha = run_meta.get("head_sha")
     head_sha = raw_sha[:7] if isinstance(raw_sha, str) else ""
     steps: list[dict[str, Any]] = []
-    for step in job.get("steps") or []:
+    for step in job.get(_KEY_STEPS) or []:
         s_start = step.get(_KEY_STARTED_AT)
         s_end = step.get(_KEY_COMPLETED_AT)
         if s_start and s_end:
@@ -167,14 +171,14 @@ def compute_job_metrics(
         "run_number": run_meta.get("run_number"),
         "head_sha": head_sha,
         "job": job.get("name", ""),
-        "runner": job.get("runner_name") or "",
+        _KEY_RUNNER: job.get("runner_name") or "",
         "labels": labels,
         _KEY_QUEUE_S: round(queue_s, 2),
         _KEY_EXEC_S: round(exec_s, 2),
         "raw_runner_min": round(exec_s / 60.0, 4),
         "billed_min_1x": billed_1x,
         _KEY_BILLED_MIN_NORM: billed_1x * multiplier,
-        "steps": steps,
+        _KEY_STEPS: steps,
         _KEY_CREATED_TS: created_ts,
         _KEY_STARTED_TS: started_ts,
         _KEY_COMPLETED_TS: completed_ts,
@@ -264,7 +268,7 @@ def api_get_json(
         if len(raw) > _MAX_RESPONSE_BYTES:
             raise RuntimeError("GitHub API response exceeded size limit.")
         try:
-            decoded = json.loads(raw.decode("utf-8"))
+            decoded = json.loads(raw.decode(_UTF8))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise RuntimeError("GitHub API returned invalid JSON.") from error
         if not isinstance(decoded, dict):
@@ -460,28 +464,75 @@ def collect_workflow(
 
 def _strip_internal_fields(data: dict[str, Any]) -> dict[str, Any]:
     cleaned_jobs = []
-    for job in data.get("jobs", []):
+    for job in data.get("jobs") or []:
         item = {k: v for k, v in job.items() if not k.startswith("_")}
-        item["steps"] = [
+        item[_KEY_STEPS] = [
             {k: v for k, v in step.items() if not k.startswith("_")}
-            for step in job.get("steps", [])
+            for step in job.get(_KEY_STEPS) or []
         ]
         cleaned_jobs.append(item)
     return {**data, "jobs": cleaned_jobs}
 
 
-def _opt_float(record: dict[str, Any], key: str, fallback: float) -> float:
+def _finite_float(record: dict[str, Any], key: str) -> float | None:
     raw = record.get(key)
-    return fallback if raw is None else float(raw)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _opt_float(record: dict[str, Any], key: str, fallback: float) -> float:
+    value = _finite_float(record, key)
+    return fallback if value is None else value
+
+
+def _safe_int(value: Any, default: int = 1) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _escape_xml_text(value: str) -> str:
+    return html.escape(_XML_CTRL_RE.sub("", value), quote=True)
 
 
 def _job_span_origin(job_records: list[dict[str, Any]]) -> float:
-    starts = [
-        _opt_float(rec, _KEY_CREATED_TS, _opt_float(rec, _KEY_STARTED_TS, 0.0))
-        for rec in job_records
-        if rec.get(_KEY_CREATED_TS) is not None or rec.get(_KEY_STARTED_TS) is not None
-    ]
+    starts: list[float] = []
+    for rec in job_records:
+        for key in (_KEY_CREATED_TS, _KEY_STARTED_TS):
+            ts = _finite_float(rec, key)
+            if ts is not None:
+                starts.append(ts)
+        for step in rec.get(_KEY_STEPS) or []:
+            s_ts = _finite_float(step, _KEY_START_TS)
+            if s_ts is not None:
+                starts.append(s_ts)
     return min(starts) if starts else 0.0
+
+
+def _job_times(rec: dict[str, Any], origin: float) -> tuple[float, float, float]:
+    raw_created = _finite_float(rec, _KEY_CREATED_TS)
+    raw_started = _finite_float(rec, _KEY_STARTED_TS)
+    if raw_created is None and raw_started is None:
+        return origin, origin, origin + max(0.0, _opt_float(rec, _KEY_EXEC_S, 0.0))
+    created = raw_created if raw_created is not None else raw_started
+    assert created is not None
+    started = (
+        raw_started
+        if raw_started is not None
+        else created + max(0.0, _opt_float(rec, _KEY_QUEUE_S, 0.0))
+    )
+    completed = _opt_float(
+        rec, _KEY_COMPLETED_TS, started + max(0.0, _opt_float(rec, _KEY_EXEC_S, 0.0))
+    )
+    return created, started, max(started, completed)
 
 
 def export_perfetto_trace(job_records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -489,7 +540,7 @@ def export_perfetto_trace(job_records: list[dict[str, Any]]) -> dict[str, Any]:
     origin = _job_span_origin(job_records)
     events: list[dict[str, Any]] = []
     for tid, rec in enumerate(job_records, start=1):
-        pid = int(rec.get("run_id") or 1)
+        pid = _safe_int(rec.get("run_id"), 1)
         job_name = str(rec.get("job", f"job-{tid}"))
         events.append(
             {
@@ -500,11 +551,7 @@ def export_perfetto_trace(job_records: list[dict[str, Any]]) -> dict[str, Any]:
                 "args": {"name": job_name},
             }
         )
-        created = _opt_float(rec, _KEY_CREATED_TS, origin)
-        started = _opt_float(rec, _KEY_STARTED_TS, created)
-        completed = _opt_float(
-            rec, _KEY_COMPLETED_TS, started + _opt_float(rec, _KEY_EXEC_S, 0.0)
-        )
+        created, started, completed = _job_times(rec, origin)
         if started > created:
             events.append(
                 {
@@ -513,7 +560,7 @@ def export_perfetto_trace(job_records: list[dict[str, Any]]) -> dict[str, Any]:
                     "ph": "X",
                     "pid": pid,
                     "tid": tid,
-                    "ts": round((created - origin) * 1_000_000),
+                    "ts": max(0, round((created - origin) * 1_000_000)),
                     "dur": round((started - created) * 1_000_000),
                 }
             )
@@ -524,19 +571,24 @@ def export_perfetto_trace(job_records: list[dict[str, Any]]) -> dict[str, Any]:
                 "ph": "X",
                 "pid": pid,
                 "tid": tid,
-                "ts": round((started - origin) * 1_000_000),
+                "ts": max(0, round((started - origin) * 1_000_000)),
                 "dur": max(0, round((completed - started) * 1_000_000)),
                 "args": {
-                    "runner": rec.get("runner", ""),
+                    _KEY_RUNNER: rec.get(_KEY_RUNNER, ""),
                     _KEY_BILLED_MIN_NORM: rec.get(_KEY_BILLED_MIN_NORM, 0),
                 },
             }
         )
         cursor = started
-        for step in rec.get("steps", []):
-            s_start = _opt_float(step, _KEY_START_TS, cursor)
-            s_end = _opt_float(
-                step, _KEY_END_TS, s_start + _opt_float(step, _KEY_EXEC_S, 0.0)
+        for step in rec.get(_KEY_STEPS) or []:
+            s_start = max(origin, _opt_float(step, _KEY_START_TS, cursor))
+            s_end = max(
+                s_start,
+                _opt_float(
+                    step,
+                    _KEY_END_TS,
+                    s_start + max(0.0, _opt_float(step, _KEY_EXEC_S, 0.0)),
+                ),
             )
             cursor = max(cursor, s_end)
             events.append(
@@ -546,7 +598,7 @@ def export_perfetto_trace(job_records: list[dict[str, Any]]) -> dict[str, Any]:
                     "ph": "X",
                     "pid": pid,
                     "tid": tid,
-                    "ts": round((s_start - origin) * 1_000_000),
+                    "ts": max(0, round((s_start - origin) * 1_000_000)),
                     "dur": max(0, round((s_end - s_start) * 1_000_000)),
                     "args": {_KEY_CONCLUSION: step.get(_KEY_CONCLUSION, "")},
                 }
@@ -556,46 +608,34 @@ def export_perfetto_trace(job_records: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _waterfall_svg_rows(job_records: list[dict[str, Any]]) -> tuple[int, str]:
     origin = _job_span_origin(job_records)
+    timings = [_job_times(rec, origin) for rec in job_records]
     max_span = max(
-        (
-            max(
-                0.0,
-                _opt_float(
-                    r,
-                    _KEY_COMPLETED_TS,
-                    origin
-                    + _opt_float(r, _KEY_QUEUE_S, 0.0)
-                    + _opt_float(r, _KEY_EXEC_S, 0.0),
-                )
-                - origin,
-            )
-            for r in job_records
-        ),
+        (max(0.0, completed - origin) for _, _, completed in timings),
         default=1.0,
     )
     span = max(max_span, 1.0)
     label_w, bar_w, row_h = 260, 620, 26
+    right_edge = label_w + bar_w
     total_h = 36 + len(job_records) * row_h
     parts = [
         f'<line x1="{label_w}" y1="20" x2="{label_w}" y2="{total_h - 8}" stroke="#d0d7de" />',
         f'<text x="{label_w}" y="14" font-size="11" fill="#57606a">0s</text>',
-        f'<text x="{label_w + bar_w - 42}" y="14" font-size="11" fill="#57606a">{span:.1f}s</text>',
+        f'<text x="{right_edge - 42}" y="14" font-size="11" fill="#57606a">{span:.1f}s</text>',
     ]
-    for idx, rec in enumerate(job_records):
+    for idx, (rec, (created, started, completed)) in enumerate(
+        zip(job_records, timings)
+    ):
         y = 28 + idx * row_h
-        created = _opt_float(rec, _KEY_CREATED_TS, origin)
-        started = _opt_float(
-            rec, _KEY_STARTED_TS, created + _opt_float(rec, _KEY_QUEUE_S, 0.0)
+        qx = min(right_edge, label_w + max(0.0, (created - origin) / span) * bar_w)
+        qw = min(right_edge - qx, max(0.0, (started - created) / span) * bar_w)
+        ex = min(
+            right_edge - 1.0, label_w + max(0.0, (started - origin) / span) * bar_w
         )
-        completed = _opt_float(
-            rec, _KEY_COMPLETED_TS, started + _opt_float(rec, _KEY_EXEC_S, 0.0)
+        ew = min(
+            right_edge - ex, max(1.0, max(0.0, completed - started) / span * bar_w)
         )
-        qx = label_w + max(0.0, (created - origin) / span) * bar_w
-        qw = max(0.0, (started - created) / span) * bar_w
-        ex = label_w + max(0.0, (started - origin) / span) * bar_w
-        ew = max(1.0, max(0.0, completed - started) / span * bar_w)
-        job_label = html.escape(str(rec.get("job", ""))[:36])
-        tip = html.escape(
+        job_label = _escape_xml_text(str(rec.get("job", ""))[:36])
+        tip = _escape_xml_text(
             f"{rec.get('job', '')}: queue {rec.get(_KEY_QUEUE_S, 0)}s, "
             f"exec {rec.get(_KEY_EXEC_S, 0)}s, billed {rec.get(_KEY_BILLED_MIN_NORM, 0)}m"
         )
@@ -617,8 +657,8 @@ def render_waterfall_html(data: dict[str, Any]) -> str:
     summary = data.get("summary") or {}
     jobs = list(data.get("jobs") or [])
     total_h, body = _waterfall_svg_rows(jobs)
-    title = html.escape(f"{data.get('repo', '')} · {data.get('workflow', '')}")
-    meta = html.escape(
+    title = _escape_xml_text(f"{data.get('repo', '')} · {data.get('workflow', '')}")
+    meta = _escape_xml_text(
         f"Branch: {data.get('branch', '')} | Runs: {data.get('runs_inspected', 0)} | "
         f"Total job time: {summary.get('total_job_seconds', 0)}s "
         f"({summary.get('total_runner_min', 0)} min)"
@@ -644,15 +684,17 @@ def render_waterfall_html(data: dict[str, Any]) -> str:
 def _emit_json(data: dict[str, Any], output: Path | None) -> None:
     encoded = json.dumps(data, indent=2) + "\n"
     if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(encoded, encoding="utf-8")
+        _emit_text(encoded, output)
     else:
         sys.stdout.write(encoded)
 
 
 def _emit_text(content: str, output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(content, encoding="utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(output), flags, 0o644)
+    with os.fdopen(fd, "w", encoding=_UTF8) as handle:
+        handle.write(content)
 
 
 def build_parser() -> argparse.ArgumentParser:

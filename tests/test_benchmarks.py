@@ -1383,17 +1383,213 @@ def test_benchmark_version_comparability_and_relative_label() -> None:
 def test_welch_t_pvalue_edge_cases_and_separation() -> None:
     assert run_bench.welch_t_pvalue([1.0], [2.0, 3.0]) is None
     assert run_bench.welch_t_pvalue([10.0, 10.0], [10.0, 10.0]) == 1.0
+    assert run_bench.welch_t_pvalue([0.0, 0.0], [0.0, 0.0]) == 1.0
     assert run_bench.welch_t_pvalue([10.0, 10.0], [20.0, 20.0]) == 0.0
+    assert run_bench.welch_t_pvalue([0.1 + 0.2, 0.1 + 0.2], [0.3, 0.3]) == 1.0
+    assert run_bench.welch_t_pvalue([0.1] * 9, [0.1] * 3) == 1.0
+    assert run_bench.welch_t_pvalue([float("nan"), 1.0], [1.0, 2.0]) is None
+    assert run_bench.welch_t_pvalue([float("inf"), 1.0], [1.0, 2.0]) is None
+    huge = run_bench.welch_t_pvalue([1e155, 2e155], [1e155, 3e155])
+    assert huge is not None
+    assert 0.0 <= huge <= 1.0
+    exact = run_bench.welch_t_pvalue(
+        [1.0, 2.0, 3.0, 4.0, 5.0],
+        [2.5, 3.5, 4.5, 5.5, 6.5],
+    )
+    assert exact == pytest.approx(0.172003, abs=1e-6)
+    unequal_ab = run_bench.welch_t_pvalue([10.0, 11.0, 9.0, 10.5], [12.0, 15.0, 8.0])
+    unequal_ba = run_bench.welch_t_pvalue([12.0, 15.0, 8.0], [10.0, 11.0, 9.0, 10.5])
+    assert unequal_ab is not None
+    assert unequal_ab == unequal_ba
     sig = run_bench.welch_t_pvalue(
         [100.0, 101.0, 99.0, 100.5, 99.5],
         [70.0, 71.0, 69.0, 70.5, 69.5],
     )
-    assert sig is not None and sig < 0.01
+    assert sig is not None
+    assert sig < 0.01
     nonsig = run_bench.welch_t_pvalue(
         [100.0, 102.0, 98.0, 101.0, 99.0],
         [100.2, 101.8, 98.2, 101.1, 98.9],
     )
-    assert nonsig is not None and nonsig > 0.05
+    assert nonsig is not None
+    assert nonsig > 0.05
+
+
+def test_relative_label_non_finite_and_deadzone_edges() -> None:
+    assert run_bench.relative_label(float("nan")) == "inconclusive"
+    assert run_bench.relative_label(float("inf")) == "inconclusive"
+    assert run_bench.relative_label(0.0, deadzone_pct=0.0) == "about the same"
+    with pytest.raises(ValueError, match="non-negative"):
+        run_bench.relative_label(0.0, deadzone_pct=-1.0)
+
+
+def test_export_perfetto_and_waterfall_edge_cases() -> None:
+    import xml.etree.ElementTree as ET
+
+    empty_trace = collect_ci_telemetry.export_perfetto_trace([])
+    assert empty_trace == {"displayTimeUnit": "ms", "traceEvents": []}
+
+    skew_jobs = [
+        {
+            "run_id": "not-an-int",
+            "job": "Skew\x00\x07",
+            "queue_s": 0.0,
+            "exec_s": 0.0,
+            "billed_min_norm": 0,
+            "_created_ts": 105.0,
+            "_started_ts": 100.0,
+            "_completed_ts": 99.0,
+            "steps": None,
+        },
+        {
+            "run_id": 7,
+            "job": "MissingEnd",
+            "queue_s": 5.0,
+            "exec_s": 10.0,
+            "billed_min_norm": 1,
+            "_created_ts": 150.0,
+            "_started_ts": 155.0,
+            "steps": [
+                {
+                    "name": "Early",
+                    "conclusion": "success",
+                    "_start_ts": 95.0,
+                    "_end_ts": 98.0,
+                }
+            ],
+        },
+        {
+            "run_id": 8,
+            "job": "EpochOnly",
+            "queue_s": 0.0,
+            "exec_s": 2.0,
+            "billed_min_norm": 1,
+            "_completed_ts": 1_766_311_200.0,
+        },
+        {
+            "run_id": 9,
+            "job": "NonFinite",
+            "queue_s": 0.0,
+            "exec_s": 1.0,
+            "billed_min_norm": 1,
+            "_created_ts": float("nan"),
+            "_started_ts": float("inf"),
+            "_completed_ts": float("nan"),
+        },
+    ]
+    trace = collect_ci_telemetry.export_perfetto_trace(skew_jobs)
+    span_events = [e for e in trace["traceEvents"] if e["ph"] == "X"]
+    assert all(e["ts"] >= 0 and e["dur"] >= 0 for e in span_events)
+    tids = {e["tid"] for e in trace["traceEvents"] if e["ph"] == "M"}
+    assert tids == {1, 2, 3, 4}
+
+    html_out = collect_ci_telemetry.render_waterfall_html(
+        {
+            "repo": "o/<b>r</b>",
+            "workflow": "<wf>",
+            "branch": "<br>",
+            "runs_inspected": 1,
+            "summary": {"total_job_seconds": 10.0, "total_runner_min": 0.2},
+            "jobs": skew_jobs,
+        }
+    )
+    assert "&lt;b&gt;r&lt;/b&gt;" in html_out
+    assert "&lt;wf&gt;" in html_out
+    assert "&lt;br&gt;" in html_out
+    svg_start = html_out.index("<svg ")
+    svg_end = html_out.index("</svg>") + len("</svg>")
+    root = ET.fromstring(html_out[svg_start:svg_end])
+    for elem in root.iter():
+        if elem.tag.endswith("rect"):
+            x = float(elem.attrib["x"])
+            w = float(elem.attrib["width"])
+            assert x + w <= 880.1
+
+    empty_html = collect_ci_telemetry.render_waterfall_html(
+        {"repo": "o/r", "workflow": "ci.yml", "jobs": []}
+    )
+    assert "<rect " not in empty_html
+
+    zero_q_html = collect_ci_telemetry.render_waterfall_html(
+        {
+            "jobs": [
+                {
+                    "job": "ZeroQ",
+                    "queue_s": 0.0,
+                    "exec_s": 5.0,
+                    "_created_ts": 10.0,
+                    "_started_ts": 10.0,
+                    "_completed_ts": 15.0,
+                }
+            ]
+        }
+    )
+    assert zero_q_html.count("<rect ") == 1
+
+    orig = {"jobs": None}
+    assert collect_ci_telemetry._strip_internal_fields(orig) == {"jobs": []}
+    raw_dict = {"jobs": [{"job": "A", "_secret": 1, "steps": None}]}
+    stripped = collect_ci_telemetry._strip_internal_fields(raw_dict)
+    assert "_secret" in raw_dict["jobs"][0]
+    assert stripped == {"jobs": [{"job": "A", "steps": []}]}
+
+
+def test_emit_text_and_json_refuse_symlinks(tmp_path: Path) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep", encoding="utf-8")
+    link = tmp_path / "link.txt"
+    link.symlink_to(victim)
+    with pytest.raises(OSError):
+        collect_ci_telemetry._emit_text("overwrite", link)
+    with pytest.raises(OSError):
+        collect_ci_telemetry._emit_json({"a": 1}, link)
+    assert victim.read_text(encoding="utf-8") == "keep"
+
+
+def test_collect_telemetry_cli_stdout_stays_clean_json(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    sample_data = {
+        "repo": "scarowar/insomnia-run",
+        "workflow": "ci.yml",
+        "branch": "main",
+        "runs_inspected": 1,
+        "summary": {"total_job_seconds": 5.0, "total_runner_min": 0.08},
+        "jobs": [
+            {
+                "run_id": 1,
+                "job": "Lint",
+                "queue_s": 0.0,
+                "exec_s": 5.0,
+                "billed_min_norm": 1,
+                "_created_ts": 10.0,
+                "_started_ts": 10.0,
+                "_completed_ts": 15.0,
+                "steps": None,
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        collect_ci_telemetry, "collect_workflow", lambda **_kw: sample_data
+    )
+    rc = collect_ci_telemetry.main(
+        [
+            "--repo",
+            "scarowar/insomnia-run",
+            "--workflow",
+            "ci.yml",
+            "--perfetto-out",
+            str(tmp_path / "trace.json"),
+            "--waterfall-out",
+            str(tmp_path / "waterfall.html"),
+        ]
+    )
+    assert rc == 0
+    stdout_data = json.loads(capsys.readouterr().out)
+    assert all(not k.startswith("_") for k in stdout_data["jobs"][0])
+    assert stdout_data["jobs"][0]["steps"] == []
 
 
 def test_run_ab_a1_alternates_order_and_reports_welch_and_band(
@@ -1433,7 +1629,8 @@ def test_run_ab_a1_alternates_order_and_reports_welch_and_band(
         "repo_b",
     ]
     probe = details["probe"]
-    assert probe["welch_p"] is not None and probe["welch_p"] < 0.01
+    assert probe["welch_p"] is not None
+    assert probe["welch_p"] < 0.01
     assert probe["relative_band"] == "faster"
 
     _rows_short, details_short = run_bench._run_ab_a1(
@@ -1445,6 +1642,59 @@ def test_run_ab_a1_alternates_order_and_reports_welch_and_band(
     )
     assert details_short["probe"]["comparison"]["verdict"] == "inconclusive"
     assert details_short["probe"]["relative_band"] == "inconclusive"
+    assert details_short["probe"]["welch_p"] is None
+
+
+def test_run_ab_a1_consistency_for_noisy_round_error_and_slower(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fake_commands(_py: str, repo: Path) -> list[tuple[str, list[str], bool]]:
+        return [("probe", [repo.name], False)]
+
+    def run_seq(
+        seq_a: list[float],
+        seq_b: list[float],
+        ok_b: list[bool] | None = None,
+    ) -> dict[str, Any]:
+        ia = ib = 0
+
+        def fake_time(cmd: list[str], **_kw: Any) -> dict[str, Any]:
+            nonlocal ia, ib
+            if cmd[0] == "repo_a":
+                val = seq_a[ia]
+                ia += 1
+                return {"elapsed_ms": val, "ok": True, "returncode": 0}
+            val = seq_b[ib]
+            ok = True if ok_b is None else ok_b[ib]
+            ib += 1
+            return {"elapsed_ms": val, "ok": ok, "returncode": 0 if ok else 1}
+
+        monkeypatch.setattr(run_bench, "_a1_commands", fake_commands)
+        monkeypatch.setattr(run_bench, "_time_subprocess", fake_time)
+        _rows, details = run_bench._run_ab_a1(
+            python_a=sys.executable,
+            repo_a=tmp_path / "repo_a",
+            python_b=sys.executable,
+            repo_b=tmp_path / "repo_b",
+            runs=len(seq_a),
+        )
+        return details["probe"]
+
+    noisy = run_seq([80, 90, 100, 110, 120], [72, 82, 92, 102, 112])
+    assert noisy["comparison"]["verdict"] == "no measurable difference"
+    assert noisy["relative_band"] == "about the same"
+
+    rounded = run_seq([10000.0] * 5, [9500.4] * 5)
+    assert rounded["relative_band"] == "about the same"
+
+    errored = run_seq([100.0] * 5, [80.0] * 5, [True, True, True, True, False])
+    assert errored["comparison"]["verdict"] == "inconclusive"
+    assert errored["relative_band"] == "inconclusive"
+    assert errored["welch_p"] is None
+
+    slower = run_seq([80.0] * 5, [100.0] * 5)
+    assert slower["comparison"]["verdict"] == "slower"
+    assert slower["relative_band"] == "slower"
 
 
 def test_main_payload_includes_benchmark_version_and_comparable_from(
