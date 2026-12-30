@@ -4,15 +4,23 @@ from dataclasses import dataclass, field
 from .models import InsoResult, InsoRunReport, InsoStatus, RunError
 
 
-_VERSION_RE = re.compile(r"^TAP version (\d+)$")
-_PLAN_RE = re.compile(r"^(\d+)\.\.(\d+)(?:\s+#.*)?$")
-_TEST_LINE_PREFIX_RE = re.compile(r"^(ok|not ok)\s+(\d+)")
+_VERSION_RE = re.compile(r"^TAP version (\d+)$", re.ASCII)
+_PLAN_RE = re.compile(r"^(\d+)\.\.(\d+)(?:\s+#.*)?$", re.ASCII)
+_TEST_LINE_PREFIX_RE = re.compile(r"^(ok|not ok)\s+(\d+)", re.ASCII)
 _SKIP_DIRECTIVE_RE = re.compile(r"#\s*SKIP(?:\s|$)", re.IGNORECASE)
 _BAILOUT_RE = re.compile(r"^Bail out!", re.IGNORECASE)
 _DIAG_START_RE = re.compile(r"([ \t]+)---")
+_MAX_TAP_INT_DIGITS = 18
 
 
-def _parse_test_line(line: str) -> tuple[str, int, str] | None:
+def _parse_tap_int(text: str) -> int | None:
+    stripped = text.lstrip("0") or "0"
+    if len(stripped) > _MAX_TAP_INT_DIGITS:
+        return None
+    return int(stripped)
+
+
+def _parse_test_line(line: str) -> tuple[str, int | None, str] | None:
     match = _TEST_LINE_PREFIX_RE.match(line)
     if match is None:
         return None
@@ -27,7 +35,7 @@ def _parse_test_line(line: str) -> tuple[str, int, str] | None:
             description = stripped
     else:
         return None
-    return match.group(1), int(match.group(2)), description
+    return match.group(1), _parse_tap_int(match.group(2)), description
 
 
 @dataclass(slots=True)
@@ -66,10 +74,10 @@ class _TapState:
         if self.block_count:
             self.finish_block()
 
-    def add_result(self, source_id: int, result: InsoResult) -> None:
+    def add_result(self, source_id: int | None, result: InsoResult) -> None:
         self.block_active = True
         self.block_count += 1
-        if source_id != self.block_count:
+        if source_id is None or source_id != self.block_count:
             self.invalid_tap = True
         self.report.results.append(result)
 
@@ -95,27 +103,34 @@ class _TapDiagnostics:
     lines: list[str] | None = None
     indent: str = ""
 
-    def flush(self) -> None:
+    def flush(self, *, strip_trailing_empty: bool = False) -> None:
         if self.previous is not None and self.lines is not None:
+            if strip_trailing_empty:
+                while self.lines and not self.lines[-1].strip(" \t"):
+                    self.lines.pop()
             self.previous.message = "\n".join(self.lines)
         self.lines = None
         self.previous = None
 
     def consume(self, raw_line: str) -> bool:
+        trimmed = raw_line.rstrip(" \t")
         if self.lines is not None:
-            if raw_line == self.indent + "...":
-                self.flush()
+            if trimmed == self.indent + "...":
+                self.flush(strip_trailing_empty=False)
                 return True
             if raw_line.startswith(self.indent):
                 self.lines.append(raw_line[len(self.indent) :])
                 return True
-            self.flush()
+            if not trimmed:
+                self.lines.append("")
+                return True
+            self.flush(strip_trailing_empty=True)
         if (
             self.previous is not None
             and self.previous.status == InsoStatus.FAIL
-            and raw_line.endswith("---")
+            and trimmed.endswith("---")
         ):
-            start = _DIAG_START_RE.fullmatch(raw_line)
+            start = _DIAG_START_RE.fullmatch(trimmed)
             if start is not None:
                 self.indent, self.lines = start[1], []
                 return True
@@ -131,13 +146,35 @@ class TapParser:
     BAILOUT = _BAILOUT_RE.pattern
 
     def _result(self, directive: str, description: str, result_id: int) -> InsoResult:
-        if "#" in description and _SKIP_DIRECTIVE_RE.search(description):
-            status = InsoStatus.SKIP
-        elif directive == "ok":
-            status = InsoStatus.PASS
+        if directive == "ok":
+            if "#" in description and _SKIP_DIRECTIVE_RE.search(description):
+                status = InsoStatus.SKIP
+            else:
+                status = InsoStatus.PASS
         else:
             status = InsoStatus.FAIL
         return InsoResult(id=result_id, status=status, description=description)
+
+    def _handle_version(self, line: str, state: _TapState) -> None:
+        match = _VERSION_RE.search(line)
+        if not match:
+            return
+        version = _parse_tap_int(match.group(1))
+        if version is None:
+            state.invalid_tap = True
+        else:
+            state.start_version(version)
+
+    def _handle_plan(self, line: str, state: _TapState) -> None:
+        match = _PLAN_RE.search(line)
+        if not match:
+            return
+        start = _parse_tap_int(match.group(1))
+        end = _parse_tap_int(match.group(2))
+        if start is None or end is None:
+            state.invalid_tap = True
+        else:
+            state.add_plan(start, end)
 
     def _parse_protocol_line(
         self, line: str, state: _TapState, diagnostics: _TapDiagnostics
@@ -146,14 +183,10 @@ class TapParser:
         if first in ("B", "b") and _BAILOUT_RE.search(line):
             return True
         if first == "T":
-            match = _VERSION_RE.search(line)
-            if match:
-                state.start_version(int(match.group(1)))
+            self._handle_version(line, state)
             return False
         if first.isdigit():
-            match = _PLAN_RE.search(line)
-            if match:
-                state.add_plan(int(match.group(1)), int(match.group(2)))
+            self._handle_plan(line, state)
             return False
         if first in ("o", "n"):
             parsed = _parse_test_line(line)
@@ -180,5 +213,5 @@ class TapParser:
                 bailed_out = True
                 break
 
-        diagnostics.flush()
+        diagnostics.flush(strip_trailing_empty=True)
         return state.finish(require_tap=require_tap, bailed_out=bailed_out)

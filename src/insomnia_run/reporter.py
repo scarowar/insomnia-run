@@ -285,23 +285,24 @@ def _disclosure(label: str, body: str) -> str:
 def _result_groups(
     report: InsoRunReport,
 ) -> list[tuple[RequestExecution | None, list[InsoResult]]]:
-    grouped: dict[int, list[InsoResult]] = {
-        execution.id: [] for execution in report.executions
-    }
+    grouped: list[list[InsoResult]] = [[] for _ in report.executions]
+    first_index: dict[int, int] = {}
+    for index, execution in enumerate(report.executions):
+        first_index.setdefault(execution.id, index)
     unattributed = []
     for result in report.results:
-        matches = (
-            grouped.get(result.execution_id)
+        target = (
+            first_index.get(result.execution_id)
             if result.execution_id is not None
             else None
         )
-        if matches is None:
+        if target is None:
             unattributed.append(result)
         else:
-            matches.append(result)
-    groups: list[tuple[RequestExecution | None, list[InsoResult]]] = [
-        (execution, grouped[execution.id]) for execution in report.executions
-    ]
+            grouped[target].append(result)
+    groups: list[tuple[RequestExecution | None, list[InsoResult]]] = list(
+        zip(report.executions, grouped, strict=True)
+    )
     if unattributed:
         groups.append((None, unattributed))
     return sorted(
@@ -901,7 +902,9 @@ class Reporter:
             suite_attrs += f' time="{_xml_escape_attr(suite_time)}"'
 
         parts: list[str] = []
-        executions = {execution.id: execution for execution in report.executions}
+        executions: dict[int, RequestExecution] = {}
+        for item in report.executions:
+            executions.setdefault(item.id, item)
         for result in report.results:
             execution = (
                 executions.get(result.execution_id)

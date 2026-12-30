@@ -20,6 +20,8 @@ from typing import (
     get_type_hints,
 )
 
+from .cli_options import MAX_EXECUTION_TIMEOUT
+
 _T = TypeVar("_T", bound="DataModel")
 _MISSING = object()
 _ASCII_INT_RE = re.compile(r"\A[+-]?\d+\Z", re.ASCII)
@@ -43,8 +45,10 @@ _KEY_REF = "$ref"
 _MSG_STR = "Input should be a valid string"
 _MSG_INT = "Input should be a valid integer"
 _MSG_NONNEG_NUM = "Input should be a finite number greater than or equal to 0"
+_MSG_NESTING_LIMIT = "Payload nesting exceeds limit"
 _ERR_STR = "string_type"
 _ERR_GTE = "greater_than_equal"
+_ERR_RECURSION = "recursion_error"
 _KIND_PROTOCOL: Final = "protocol"
 _RUN_ERROR_KINDS = frozenset({"execution", "timeout", _KIND_PROTOCOL})
 _SOURCE_NATIVE: Final = "native"
@@ -196,18 +200,16 @@ def _nonneg_strict_int(
     return parsed
 
 
-def _coerce_option_int(
+def _parse_option_int_value(
     value: Any,
     loc: tuple[str | int, ...],
     errors: list[dict[str, Any]],
-    *,
-    minimum: int,
 ) -> Optional[int]:
     if isinstance(value, int) and not isinstance(value, bool):
-        parsed = value
-    elif isinstance(value, str) and _ASCII_INT_RE.fullmatch(value) is not None:
+        return value
+    if isinstance(value, str) and _ASCII_INT_RE.fullmatch(value) is not None:
         try:
-            parsed = int(value)
+            return int(value)
         except ValueError:
             errors.append(
                 _make_error(
@@ -217,8 +219,20 @@ def _coerce_option_int(
                 )
             )
             return None
-    else:
-        errors.append(_make_error(loc, _MSG_INT, "int_parsing"))
+    errors.append(_make_error(loc, _MSG_INT, "int_parsing"))
+    return None
+
+
+def _coerce_option_int(
+    value: Any,
+    loc: tuple[str | int, ...],
+    errors: list[dict[str, Any]],
+    *,
+    minimum: int,
+    maximum: int | None = None,
+) -> Optional[int]:
+    parsed = _parse_option_int_value(value, loc, errors)
+    if parsed is None:
         return None
     if parsed < minimum:
         err_type = "greater_than" if minimum == 1 else _ERR_GTE
@@ -228,6 +242,15 @@ def _coerce_option_int(
             else "Input should be greater than or equal to 0"
         )
         errors.append(_make_error(loc, msg, err_type))
+        return None
+    if maximum is not None and parsed > maximum:
+        errors.append(
+            _make_error(
+                loc,
+                f"Input should be less than or equal to {maximum}",
+                "less_than_equal",
+            )
+        )
         return None
     return parsed
 
@@ -241,7 +264,9 @@ def _make_option_int(minimum: int) -> _FieldValidator:
 def _req_positive_option_int(
     value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
 ) -> int:
-    result = _coerce_option_int(value, loc, errors, minimum=1)
+    result = _coerce_option_int(
+        value, loc, errors, minimum=1, maximum=MAX_EXECUTION_TIMEOUT
+    )
     return 1 if result is None else result
 
 
@@ -269,7 +294,7 @@ def _nonneg_float(
     value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
 ) -> Optional[float]:
     if type(value) is float and math.isfinite(value) and value >= 0.0:
-        return value
+        return value + 0.0
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         errors.append(_make_error(loc, _MSG_NONNEG_NUM, "float_type"))
         return None
@@ -281,7 +306,7 @@ def _nonneg_float(
     if not math.isfinite(number) or number < 0:
         errors.append(_make_error(loc, _MSG_NONNEG_NUM, _ERR_GTE))
         return None
-    return number
+    return number + 0.0
 
 
 def _try_enum_value(enum_cls: type[Enum], by_value: dict[Any, Enum], value: Any) -> Any:
@@ -652,16 +677,69 @@ class DataModel:
         update: Mapping[str, Any] | None = None,
         deep: bool = False,
     ) -> _T:
+        if update:
+            allowed = {item.name for item in _dataclass_fields(type(self))}
+            unknown = [key for key in update if key not in allowed]
+            if unknown:
+                raise ValueError(
+                    f"Unknown field(s) in model_copy update: {', '.join(map(str, unknown))}"
+                )
         cloned = deepcopy(self) if deep else shallow_copy(self)
         if update:
             for key, val in update.items():
                 object.__setattr__(cloned, key, val)
         return cloned
 
+    @staticmethod
+    def _apply_revalidated(
+        instance: Any, name: str, raw: Any, val: Any, *, in_place: bool
+    ) -> None:
+        if val is raw:
+            return
+        if in_place and type(raw) is dict and type(val) is dict:
+            raw.clear()
+            raw.update(val)
+        elif in_place and type(raw) is list and type(val) is list:
+            raw[:] = val
+        else:
+            object.__setattr__(instance, name, val)
+
+    @classmethod
+    def _revalidate_instance(cls: type[_T], data: _T) -> _T:
+        errors: list[dict[str, Any]] = []
+        pending: list[tuple[str, Any, Any]] = []
+        raw_counts: dict[int, int] = {}
+        plan, _ = _class_plan(type(data))
+        try:
+            instance = deepcopy(data)
+            for name, default, factory, validator, loc in plan:
+                raw = getattr(instance, name, _MISSING)
+                if raw is _MISSING:
+                    val = _resolve_missing(default, factory, loc, errors)
+                    if val is _MISSING:
+                        continue
+                    object.__setattr__(instance, name, val)
+                elif validator is not None:
+                    val = validator(raw, loc, errors)
+                    pending.append((name, raw, val))
+                    raw_id = id(raw)
+                    raw_counts[raw_id] = raw_counts.get(raw_id, 0) + 1
+        except RecursionError as exc:
+            raise ValidationError(
+                [_make_error((), _MSG_NESTING_LIMIT, _ERR_RECURSION)]
+            ) from exc
+        if errors:
+            raise ValidationError(errors)
+        for name, raw, val in pending:
+            cls._apply_revalidated(
+                instance, name, raw, val, in_place=raw_counts[id(raw)] == 1
+            )
+        return instance
+
     @classmethod
     def model_validate(cls: type[_T], data: Any) -> _T:
         if isinstance(data, cls):
-            return data
+            return cls._revalidate_instance(data)
         if type(data) is not dict and not isinstance(data, Mapping):
             raise ValidationError(
                 [_make_error((), "Input should be a valid dictionary", "model_type")]
@@ -685,7 +763,7 @@ class DataModel:
                 setattr_(instance, name, val)
         except RecursionError as exc:
             raise ValidationError(
-                [_make_error((), "Payload nesting exceeds limit", "recursion_error")]
+                [_make_error((), _MSG_NESTING_LIMIT, _ERR_RECURSION)]
             ) from exc
         if errors:
             raise ValidationError(errors)
@@ -705,7 +783,7 @@ class DataModel:
             return cls.model_validate(parsed)
         except RecursionError as exc:
             raise ValidationError(
-                [_make_error((), "Payload nesting exceeds limit", "recursion_error")]
+                [_make_error((), _MSG_NESTING_LIMIT, _ERR_RECURSION)]
             ) from exc
 
 

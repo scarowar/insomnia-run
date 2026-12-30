@@ -60,7 +60,7 @@ def _parse_nonneg_float(value: Any, field_name: str) -> float | None:
         number = float(value)
     except OverflowError as error:
         raise ValueError(f"{field_name} must be finite and non-negative") from error
-    if not math.isfinite(number) or number < 0:
+    if not math.isfinite(number) or number < 0 or math.copysign(1.0, number) < 0:
         raise ValueError(f"{field_name} must be finite and non-negative")
     return number
 
@@ -86,7 +86,7 @@ def _parse_response(raw: Any) -> tuple[str | None, int | None, float | None, Any
     if not isinstance(raw, dict):
         raise TypeError("response must be an object or null")
     status = _parse_optional_str(raw.get("status"), "response.status")
-    code = _parse_optional_int(raw.get("code"), "response.code")
+    code = _parse_nonneg_int(raw.get("code"), "response.code")
     response_time = _parse_nonneg_float(raw.get("responseTime"), "responseTime")
     return status, code, response_time, raw.get("headers", {})
 

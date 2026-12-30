@@ -6,10 +6,15 @@ import re
 from typing import Any, NamedTuple
 
 _ASCII_INT_RE = re.compile(r"\A[+-]?\d+\Z", re.ASCII)
+MAX_EXECUTION_TIMEOUT = 31_536_000
 
 
-def _min_int(minimum: int) -> Callable[[str], int]:
-    err_msg = f"must be an integer >= {minimum}"
+def _bounded_int(minimum: int, maximum: int | None = None) -> Callable[[str], int]:
+    err_msg = (
+        f"must be an integer between {minimum} and {maximum}"
+        if maximum is not None
+        else f"must be an integer >= {minimum}"
+    )
 
     def _parse(value: str) -> int:
         if _ASCII_INT_RE.fullmatch(value) is None:
@@ -18,7 +23,7 @@ def _min_int(minimum: int) -> Callable[[str], int]:
             parsed = int(value)
         except ValueError:
             raise argparse.ArgumentTypeError(err_msg) from None
-        if parsed < minimum:
+        if parsed < minimum or (maximum is not None and parsed > maximum):
             raise argparse.ArgumentTypeError(err_msg)
         return parsed
 
@@ -30,6 +35,7 @@ class _Option(NamedTuple):
     help: str
     default: Any = None
     minimum: int | None = None
+    maximum: int | None = None
     multiple: bool = False
     required: bool = False
 
@@ -80,6 +86,7 @@ _OPTIONS: dict[str, _Option] = {
         "Execution timeout for the entire process (seconds)",
         default=300,
         minimum=1,
+        maximum=MAX_EXECUTION_TIMEOUT,
     ),
     "workflow_url": _Option("--workflow-url", "GitHub workflow URL for report links"),
     "output_format": _Option(
@@ -228,7 +235,7 @@ def add_run_options(
             parser.add_argument(
                 *flags,
                 dest=name,
-                type=_min_int(opt.minimum),
+                type=_bounded_int(opt.minimum, opt.maximum),
                 default=opt.default,
                 required=opt.required,
                 help=help_text,

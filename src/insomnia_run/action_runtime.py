@@ -8,6 +8,7 @@ import shutil
 import stat
 import tempfile
 
+from .cli_options import MAX_EXECUTION_TIMEOUT
 from .engine import ReportOptions, RunOutcome, execute_run
 from .models import (
     InsoCollectionOptions,
@@ -421,7 +422,9 @@ def _write_job_summary(
 def _configuration_diagnostics(error: ValidationError) -> str:
     requirements = {
         "request_timeout": "an integer in milliseconds (minimum 0)",
-        "execution_timeout": "an integer in seconds (minimum 1)",
+        "execution_timeout": (
+            f"an integer in seconds (minimum 1, maximum {MAX_EXECUTION_TIMEOUT})"
+        ),
         "delay_request": "an integer in milliseconds (minimum 0)",
         "iteration_count": "an integer in iterations (minimum 1)",
     }

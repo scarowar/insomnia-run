@@ -153,6 +153,15 @@ def _build_parser() -> _SafeArgumentParser:
     return parser
 
 
+def _split_capture_headers(raw_headers: str | None) -> list[str]:
+    if not raw_headers or not raw_headers.strip():
+        return []
+    parts = raw_headers.split(",")
+    if len(parts) > 1 and not parts[-1].strip():
+        parts.pop()
+    return parts
+
+
 def _execute_command(parsed: argparse.Namespace) -> int:
     from .engine import ReportOptions, execute_run
     from .models import InsoCollectionOptions, InsoTestOptions
@@ -174,7 +183,7 @@ def _execute_command(parsed: argparse.Namespace) -> int:
         raw_headers = arguments.pop("capture_response_headers")
         try:
             arguments["capture_response_headers"] = validate_capture_headers(
-                raw_headers.split(",") if raw_headers and raw_headers.strip() else []
+                _split_capture_headers(raw_headers)
             )
         except ValueError:
             raise InsoConfigurationError(
@@ -193,6 +202,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     parsed = parser.parse_args(_normalize_dash_values(raw_argv))
     if not parsed.command:
+        parser.print_help()
         return 0
     from .runner import InsoConfigurationError
 
