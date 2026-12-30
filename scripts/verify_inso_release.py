@@ -16,11 +16,13 @@ from runtime_bundle import (
     BINARY_SHA_ERROR,
     extract_single_binary_from_stream,
     open_directory,
+    read_json_object,
     regular_file,
     require_digest,
     require_directory_identity,
     runner_path,
     sha256_file,
+    sha256_stream,
     snapshot_verified_fileobj,
     snapshot_verified_stream,
     staged_single_binary_from_stream,
@@ -58,14 +60,7 @@ def binary_asset_key(asset: str) -> str:
 
 
 def _load_manifest(manifest: Path) -> dict[str, object]:
-    with regular_file(manifest) as stream:
-        contents = stream.read(64 * 1024 + 1)
-    if len(contents) > 64 * 1024:
-        raise ValueError("Bundled SHA-256 manifest is too large")
-    checksums = json.loads(contents)
-    if not isinstance(checksums, dict):
-        raise ValueError("Invalid bundled SHA-256 manifest")
-    return checksums
+    return read_json_object(manifest, label="bundled SHA-256 manifest")
 
 
 def expected_digest(asset: str, manifest: Path, supplied: str = "") -> str:
@@ -407,8 +402,6 @@ def _build_parser() -> argparse.ArgumentParser:
 def _run_verify_file(
     args: argparse.Namespace, parser: argparse.ArgumentParser, version: str
 ) -> None:
-    import hashlib
-
     _check_runner_paths(args.cache_directory, args.verify_file.parent)
     expected_digest(args.asset, MANIFEST, args.inso_sha256)
     binary_digest = expected_binary_digest(
@@ -421,17 +414,13 @@ def _run_verify_file(
         parent_fd = stack.enter_context(open_directory(args.verify_file.parent))
         source = stack.enter_context(regular_file(Path(entry_name), dir_fd=parent_fd))
         entry_stat = os.fstat(source.fileno())
-        if (
-            not stat.S_ISREG(entry_stat.st_mode)
-            or (entry_stat.st_mode & 0o022)
-            or (hasattr(os, "getuid") and entry_stat.st_uid not in (0, os.getuid()))
+        if (entry_stat.st_mode & 0o022) or (
+            hasattr(os, "getuid") and entry_stat.st_uid not in (0, os.getuid())
         ):
             parser.exit(1, "")
-        hasher = hashlib.sha256()
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            hasher.update(chunk)
+        actual = sha256_stream(source)
         require_directory_identity(args.verify_file.parent, parent_fd)
-        if hasher.hexdigest() != binary_digest:
+        if actual != binary_digest:
             parser.exit(1, "")
     print(version)
 

@@ -626,3 +626,26 @@ def test_extracted_binary_digest_mismatch_rejects_before_commit(
     assert "SHA-256" in capsys.readouterr().err
     assert not (cache_dir / "inso").exists()
     assert not (install_dir / "inso").exists()
+
+
+def test_opt_in_inso_13_5_0_checksums_resolve_while_default_stays_13_3_1():
+    assert ACTION["inputs"]["inso-version"]["default"] == "13.3.1"
+    expected_assets = {
+        "inso-linux-x64-13.5.0.tar.xz": (
+            "08d58d30b7fe046ff6a41f60bace308df71a2532e193c5a165dc4557fca5d5e2",
+            "f15f727a93c9af283aa80be17c584afe587445691456f475f3a628c94cedff8c",
+        ),
+        "inso-macos-13.5.0.zip": (
+            "01c2945eb535293db55240f1ede0ba83e6311863c514857ee5824df759ce3755",
+            "b32f0d530d17b6ffb5cdf0283caca36d5f32135060324f444b914f85c7652584",
+        ),
+    }
+    for asset, (archive_sha, bin_sha) in expected_assets.items():
+        resolved_archive = inso_installer.expected_digest(
+            asset, inso_installer.MANIFEST
+        )
+        resolved_bin = inso_installer.expected_binary_digest(
+            asset, inso_installer.MANIFEST
+        )
+        assert resolved_archive == archive_sha
+        assert resolved_bin == bin_sha

@@ -614,21 +614,6 @@ def install_runtime(
                     "--no-python-downloads",
                 ]
             )
-            run(
-                [
-                    "sync",
-                    "--frozen",
-                    "--no-dev",
-                    "--no-build",
-                    "--no-install-project",
-                    "--project",
-                    str(project),
-                    "--python",
-                    python,
-                    "--no-python-downloads",
-                ],
-                extra_environment={"UV_PROJECT_ENVIRONMENT": str(venv)},
-            )
             built = list(wheels.glob("*.whl"))
             if len(built) != 1:
                 raise ValueError(

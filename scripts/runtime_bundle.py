@@ -158,12 +158,36 @@ def regular_file(path: Path, *, dir_fd: int | None = None) -> Iterator[BinaryIO]
         yield stream
 
 
-def sha256_file(path: Path, *, dir_fd: int | None = None) -> str:
+def sha256_stream(stream: IO[bytes]) -> str:
     digest = hashlib.sha256()
-    with regular_file(path, dir_fd=dir_fd) as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
     return digest.hexdigest()
+
+
+def sha256_file(path: Path, *, dir_fd: int | None = None) -> str:
+    with regular_file(path, dir_fd=dir_fd) as stream:
+        return sha256_stream(stream)
+
+
+def read_json_object(
+    path: Path,
+    *,
+    max_bytes: int = 64 * 1024,
+    label: str = "manifest",
+    unique_keys: bool = False,
+) -> dict[str, Any]:
+    with regular_file(path) as stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"{label} is too large")
+    kwargs: dict[str, Any] = (
+        {"object_pairs_hook": _unique_object} if unique_keys else {}
+    )
+    parsed = json.loads(raw.decode("utf-8"), **kwargs)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Invalid {label}")
+    return parsed
 
 
 def _member_path(name: str) -> PurePosixPath:
@@ -321,6 +345,15 @@ def _check_existing_binary(parent: int, binary_name: str) -> None:
         raise ValueError("Inso destination must be a regular file, not a symlink")
 
 
+def _open_staged_writer(parent: int, staged: str | Path) -> int:
+    return os.open(
+        staged,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0),
+        0o600,
+        dir_fd=parent,
+    )
+
+
 def _stage_binary_file(
     parent: int,
     staged: str,
@@ -328,12 +361,7 @@ def _stage_binary_file(
     size: int,
     expected_digest: str = "",
 ) -> int:
-    descriptor = os.open(
-        staged,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0),
-        0o600,
-        dir_fd=parent,
-    )
+    descriptor = _open_staged_writer(parent, staged)
     digest = hashlib.sha256() if expected_digest else None
     try:
         with os.fdopen(descriptor, "wb", closefd=False) as output:
@@ -436,12 +464,7 @@ def staged_verified_binary_file(
         staged,
         commit,
     ):
-        fd = os.open(
-            staged,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, _O_NOFOLLOW_ATTR, 0),
-            0o600,
-            dir_fd=parent,
-        )
+        fd = _open_staged_writer(parent, staged)
         staged_fd: int | None = fd
         try:
             with os.fdopen(fd, "wb", closefd=False) as output:
@@ -723,11 +746,11 @@ class VerifiedBundle:
 
 
 def _load_manifest(root: Path) -> dict:
-    manifest_path = root / MANIFEST_NAME
-    if manifest_path.stat().st_size > 1024 * 1024:
-        raise ValueError("Runtime manifest is too large")
-    manifest = json.loads(
-        manifest_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object
+    manifest = read_json_object(
+        root / MANIFEST_NAME,
+        max_bytes=1024 * 1024,
+        label="Runtime manifest",
+        unique_keys=True,
     )
     expected = {
         "schema_version",

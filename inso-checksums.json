@@ -14,5 +14,9 @@
   "inso-linux-x64-13.3.1.tar.xz": "a8edfb6044dfa3ce2b7abb2e7f7aa717e6c9565b781be5de4979b1a623ce8d27",
   "inso-linux-x64-13.3.1.bin": "dac613a5a3a04424afcb1c397745d0bd399394c53e78bc8f6f7b2931178d7927",
   "inso-macos-13.3.1.zip": "869c934c312eeb68c7ec13ed6386e5c1a4cb5cb0c044ed8ef4774a063d296b96",
-  "inso-macos-13.3.1.bin": "36c70fda42d6ed9d7bae03b691f7acc6368ab9273f2337f8e2fada3b2ca90435"
+  "inso-macos-13.3.1.bin": "36c70fda42d6ed9d7bae03b691f7acc6368ab9273f2337f8e2fada3b2ca90435",
+  "inso-linux-x64-13.5.0.tar.xz": "08d58d30b7fe046ff6a41f60bace308df71a2532e193c5a165dc4557fca5d5e2",
+  "inso-linux-x64-13.5.0.bin": "f15f727a93c9af283aa80be17c584afe587445691456f475f3a628c94cedff8c",
+  "inso-macos-13.5.0.zip": "01c2945eb535293db55240f1ede0ba83e6311863c514857ee5824df759ce3755",
+  "inso-macos-13.5.0.bin": "b32f0d530d17b6ffb5cdf0283caca36d5f32135060324f444b914f85c7652584"
 }

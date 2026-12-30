@@ -230,40 +230,36 @@ def asset_paths(directory: Path) -> list[Path]:
 
 
 def digest(path: Path) -> str:
-    result = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            result.update(block)
-    return result.hexdigest()
+    from runtime_bundle import sha256_file
+
+    return sha256_file(path)
+
+
+def _format_checksums(paths: list[Path]) -> str:
+    return "".join(f"{digest(path)}  {path.name}\n" for path in paths)
 
 
 def write_checksums(directory: Path) -> None:
     paths = [path for path in asset_paths(directory) if path.name != "SHA256SUMS"]
-    contents = "".join(f"{digest(path)}  {path.name}\n" for path in paths)
-    (directory / "SHA256SUMS").write_text(contents, encoding="ascii")
+    (directory / "SHA256SUMS").write_text(_format_checksums(paths), encoding="ascii")
 
 
 def bundle_platform(bundle: Path, project: Path, wheel: Path) -> str:
-    from runtime_bundle import extract_verified, regular_file, verify_bundle
+    from runtime_bundle import extract_verified, read_json_object, verify_bundle
 
     with tempfile.TemporaryDirectory(prefix="insomnia-release-verify-") as scratch:
         extracted = Path(scratch) / "contents"
         extract_verified(bundle, digest(bundle), extracted)
         manifest_path = extracted / "manifest.json"
         try:
-            with regular_file(manifest_path) as stream:
-                raw_manifest = stream.read(64 * 1024 + 1)
+            manifest = read_json_object(manifest_path, label="Runtime bundle manifest")
         except OSError as error:
             raise ValueError(
                 "Runtime bundle manifest must be a regular file"
             ) from error
-        if len(raw_manifest) > 64 * 1024:
-            raise ValueError("Runtime bundle manifest is too large")
-        try:
-            manifest = json.loads(raw_manifest.decode(_UTF8))
-        except (ValueError, RecursionError) as error:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
             raise ValueError("Runtime bundle manifest is not valid JSON") from error
-        platform = manifest.get("platform") if isinstance(manifest, dict) else None
+        platform = manifest.get("platform")
         if not isinstance(platform, str) or not platform:
             raise ValueError("Runtime bundle manifest is missing platform")
         verified = verify_bundle(extracted, project, "cpython-314", platform)
@@ -299,8 +295,8 @@ def validate_asset_set(directory: Path, tag: str, project: Path | None = None) -
         raise ValueError(
             "Release assets are not complete: distributions, three native bundles, SBOMs, and checksums are required"
         )
-    actual_sums = "".join(
-        f"{digest(path)}  {path.name}\n" for path in paths if path.name != "SHA256SUMS"
+    actual_sums = _format_checksums(
+        [path for path in paths if path.name != "SHA256SUMS"]
     )
     if (directory / "SHA256SUMS").read_text(encoding="ascii") != actual_sums:
         raise ValueError("Release asset checksums differ")

@@ -359,17 +359,13 @@ def test_source_install_defaults_to_frozen_sync_and_offline_denies_uv_network(
 
     monkeypatch.setattr(subprocess, "run", run)
     install_runtime(ROOT, tmp_path / "venv", "uv", offline=True)
-    assert len(commands) == 4
+    assert len(commands) == 3
     for command, kwargs in commands:
         assert command[:2] == ["uv", "--offline"]
         assert kwargs["env"]["UV_OFFLINE"] == "1"
         assert kwargs["env"]["UV_PYTHON_DOWNLOADS"] == "never"
         assert token not in json.dumps(kwargs["env"])
-    sync = next(command for command, _ in commands if "sync" in command)
-    assert all(
-        flag in sync
-        for flag in ["--frozen", "--no-dev", "--no-build", "--no-install-project"]
-    )
+    assert not any("sync" in command for command, _ in commands)
 
 
 def test_checksum_cli_rejects_missing_unbundled_digest_without_metadata_request(
