@@ -218,6 +218,17 @@ def test_model_validate_revalidates_copies_and_preserves_subclass():
     assert nested_exec.executions[0].headers is nested_exec.executions[0].alias_headers
     assert nested_exec.executions[0].headers is not sub_exec.headers
 
+    shared_rows = [{"id": 1, "status": "PASS", "description": "ok", "name": "req"}]
+    shared_report = InsoRunReport(plan_end=1).model_copy(
+        update={"results": shared_rows, "executions": shared_rows}
+    )
+    validated_shared = InsoRunReport.model_validate(shared_report)
+    assert type(validated_shared.results[0]) is InsoResult
+    assert type(validated_shared.executions[0]) is RequestExecution
+    assert shared_rows == [
+        {"id": 1, "status": "PASS", "description": "ok", "name": "req"}
+    ]
+
 
 def test_execution_timeout_upper_bound_enforced():
     assert (

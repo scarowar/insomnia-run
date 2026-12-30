@@ -691,13 +691,15 @@ class DataModel:
         return cloned
 
     @staticmethod
-    def _apply_revalidated(instance: Any, name: str, raw: Any, val: Any) -> None:
+    def _apply_revalidated(
+        instance: Any, name: str, raw: Any, val: Any, *, in_place: bool
+    ) -> None:
         if val is raw:
             return
-        if type(raw) is dict and type(val) is dict:
+        if in_place and type(raw) is dict and type(val) is dict:
             raw.clear()
             raw.update(val)
-        elif type(raw) is list and type(val) is list:
+        elif in_place and type(raw) is list and type(val) is list:
             raw[:] = val
         else:
             object.__setattr__(instance, name, val)
@@ -705,7 +707,8 @@ class DataModel:
     @classmethod
     def _revalidate_instance(cls: type[_T], data: _T) -> _T:
         errors: list[dict[str, Any]] = []
-        setattr_ = object.__setattr__
+        pending: list[tuple[str, Any, Any]] = []
+        raw_counts: dict[int, int] = {}
         plan, _ = _class_plan(type(data))
         try:
             instance = deepcopy(data)
@@ -715,17 +718,22 @@ class DataModel:
                     val = _resolve_missing(default, factory, loc, errors)
                     if val is _MISSING:
                         continue
-                    setattr_(instance, name, val)
+                    object.__setattr__(instance, name, val)
                 elif validator is not None:
-                    cls._apply_revalidated(
-                        instance, name, raw, validator(raw, loc, errors)
-                    )
+                    val = validator(raw, loc, errors)
+                    pending.append((name, raw, val))
+                    raw_id = id(raw)
+                    raw_counts[raw_id] = raw_counts.get(raw_id, 0) + 1
         except RecursionError as exc:
             raise ValidationError(
                 [_make_error((), _MSG_NESTING_LIMIT, _ERR_RECURSION)]
             ) from exc
         if errors:
             raise ValidationError(errors)
+        for name, raw, val in pending:
+            cls._apply_revalidated(
+                instance, name, raw, val, in_place=raw_counts[id(raw)] == 1
+            )
         return instance
 
     @classmethod
