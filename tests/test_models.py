@@ -420,7 +420,7 @@ def test_integral_finite_floats_are_accepted_for_report_integers():
     assert "TOP_SECRET_JSON" not in repr(exc_info.value)
 
 
-def test_in_place_validator_mutation_invalidates_plan_cache():
+def test_in_place_validator_mutation_is_honored():
     from dataclasses import dataclass
     from typing import Any, ClassVar
     from insomnia_run.models import DataModel, _strict_int, _strict_str

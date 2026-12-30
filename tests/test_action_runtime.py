@@ -1297,7 +1297,16 @@ def test_disabled_junit_and_output_format_skip_optional_outputs(tmp_path, monkey
     assert code == 0
     assert seen_reporting[0].junit_output is None
     assert seen_reporting[0].raw_output_file is None
+    import re
+
     outputs = output_file.read_text(encoding="utf-8")
-    assert "junit-file<<" in outputs
-    assert "\n\n" in outputs
-    assert '"schema_version"' not in outputs
+    junit_match = re.search(
+        r"^junit-file<<([0-9a-f]+)\n(.*?)\n\1$", outputs, re.M | re.S
+    )
+    assert junit_match is not None
+    assert junit_match.group(2) == ""
+    json_match = re.search(
+        r"^json-output<<([0-9a-f]+)\n(.*?)\n\1$", outputs, re.M | re.S
+    )
+    assert json_match is not None
+    assert json_match.group(2) == ""

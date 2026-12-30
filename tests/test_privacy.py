@@ -152,6 +152,53 @@ def test_literal_schema_discriminators_are_not_corrupted_by_known_values():
     assert Report.model_validate_json(copy.model_dump_json()) == copy
 
 
+def test_generic_dataclass_literal_detection_ignores_builtin_names():
+    from typing import Literal
+
+    @dataclass(kw_only=True)
+    class CustomSecret(DataModel):
+        source: str
+        kind: str
+        other: str
+
+    @dataclass(kw_only=True)
+    class CustomLit(DataModel):
+        mode: Literal["token"] = "token"
+
+    redacted = Redactor(["supersecret"]).redact_report(
+        CustomSecret(
+            source="Bearer supersecret", kind="token=supersecret", other="supersecret"
+        )
+    )
+    assert redacted.source == "Bearer [REDACTED]"
+    assert redacted.kind == "token=[REDACTED]"
+    assert redacted.other == "[REDACTED]"
+
+    lit = Redactor(["token"]).redact_report(CustomLit())
+    assert lit.mode == "token"
+
+
+def test_builtin_literal_fields_match_model_annotations():
+    from dataclasses import fields
+    from typing import Literal, get_origin, get_type_hints
+    from insomnia_run import models
+    from insomnia_run.privacy import _BUILTIN_LITERAL_FIELDS
+
+    for cls in (
+        models.InsoRunReport,
+        models.RunError,
+        models.InsoResult,
+        models.RequestExecution,
+    ):
+        hints = get_type_hints(cls)
+        actual = frozenset(
+            item.name
+            for item in fields(cls)
+            if get_origin(hints.get(item.name, item.type)) is Literal
+        )
+        assert _BUILTIN_LITERAL_FIELDS[(cls.__module__, cls.__qualname__)] == actual
+
+
 def test_workflow_masks_escape_command_injection_and_ignore_empty_values():
     value = "first%\r\n::error::injected"
     assert escape_workflow_command(value) == "first%25%0D%0A::error::injected"

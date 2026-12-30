@@ -17,6 +17,8 @@ _KEY_TYPE = "type"
 _KEY_TITLE = "title"
 _KEY_DEFAULT = "default"
 _KEY_REF = "$ref"
+_KEY_ANY_OF = "anyOf"
+_KEY_PROPS = "properties"
 _TYPE_MAP = {
     int: _TYPE_INT,
     str: _TYPE_STR,
@@ -46,17 +48,16 @@ def _literal_schema(args: tuple[Any, ...]) -> dict[str, Any]:
 
 def _def_schema(tp: type[Any], defs: dict[str, Any]) -> dict[str, Any]:
     name = tp.__name__
-    if issubclass(tp, Enum):
-        if name not in defs:
+    if name not in defs:
+        if issubclass(tp, Enum):
             defs[name] = {
                 "enum": [m.value for m in tp],
                 _KEY_TITLE: name,
                 _KEY_TYPE: _TYPE_STR,
             }
-        return {_KEY_REF: f"#/$defs/{name}"}
-    if name not in defs:
-        defs[name] = {}
-        defs[name] = _object_schema(tp, defs)
+        else:
+            defs[name] = {}
+            defs[name] = _object_schema(tp, defs)
     return {_KEY_REF: f"#/$defs/{name}"}
 
 
@@ -68,7 +69,7 @@ def _union_schema(
     ]
     if type(None) in args:
         branches.append({_KEY_TYPE: _TYPE_NULL})
-    return {"anyOf": branches}
+    return {_KEY_ANY_OF: branches}
 
 
 def _schema_for_type(tp: Any, defs: dict[str, Any], field_name: str) -> dict[str, Any]:
@@ -100,7 +101,7 @@ def _schema_for_type(tp: Any, defs: dict[str, Any], field_name: str) -> dict[str
 def _is_ref_schema(spec: dict[str, Any]) -> bool:
     if _KEY_REF in spec:
         return True
-    branches = spec.get("anyOf")
+    branches = spec.get(_KEY_ANY_OF)
     return (
         isinstance(branches, list)
         and len(branches) == 2
@@ -126,7 +127,7 @@ def _object_schema(cls: type[Any], defs: dict[str, Any]) -> dict[str, Any]:
     flds = fields(cls)
     hints = get_type_hints(cls, localns={cls.__name__: cls})
     return {
-        "properties": {
+        _KEY_PROPS: {
             item.name: _schema_for_field(item, hints.get(item.name, item.type), defs)
             for item in flds
         },
@@ -174,11 +175,13 @@ def test_schema_generator_handles_forward_refs_and_nested_optionals():
 
     defs: dict[str, Any] = {}
     schema = _object_schema(TreeReport, defs)
-    assert schema["properties"]["child"]["anyOf"][0] == {"$ref": "#/$defs/TreeReport"}
-    assert schema["properties"]["scores"]["items"] == {
-        "anyOf": [{"type": "integer"}, {"type": "null"}]
+    assert schema[_KEY_PROPS]["child"][_KEY_ANY_OF][0] == {
+        _KEY_REF: "#/$defs/TreeReport"
     }
-    assert schema["properties"]["mapping"]["additionalProperties"] == {
-        "anyOf": [{"type": "number"}, {"type": "null"}]
+    assert schema[_KEY_PROPS]["scores"]["items"] == {
+        _KEY_ANY_OF: [{_KEY_TYPE: _TYPE_INT}, {_KEY_TYPE: _TYPE_NULL}]
+    }
+    assert schema[_KEY_PROPS]["mapping"]["additionalProperties"] == {
+        _KEY_ANY_OF: [{_KEY_TYPE: "number"}, {_KEY_TYPE: _TYPE_NULL}]
     }
     assert "TreeReport" in defs

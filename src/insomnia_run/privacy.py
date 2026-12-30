@@ -15,7 +15,12 @@ from typing import TypeVar
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
 
 _Model = TypeVar("_Model")
-_LITERAL_FIELDS = frozenset({"schema_version", "source", "kind"})
+_BUILTIN_LITERAL_FIELDS: dict[tuple[str, str], frozenset[str]] = {
+    ("insomnia_run.models", "InsoRunReport"): frozenset({"schema_version", "source"}),
+    ("insomnia_run.models", "RunError"): frozenset({"kind"}),
+    ("insomnia_run.models", "InsoResult"): frozenset(),
+    ("insomnia_run.models", "RequestExecution"): frozenset(),
+}
 _SURROGATES = re.compile(r"[\uD800-\uDFFF]")
 _UTF8 = "utf-8"
 _REDACTED = "[REDACTED]"
@@ -33,9 +38,30 @@ _CREDENTIAL_NEEDLES = (
 _HEADER_NEEDLES = ("auth", "cookie", "key")
 
 
+def _literal_fields(cls: type) -> frozenset[str]:
+    known = _BUILTIN_LITERAL_FIELDS.get((cls.__module__, cls.__qualname__))
+    if known is not None:
+        return known
+    from typing import Any, Literal, get_origin, get_type_hints
+
+    model_fields = fields(cls)
+    hints: dict[str, Any] = {}
+    if any(isinstance(item.type, str) for item in model_fields):
+        try:
+            hints = get_type_hints(cls)
+        except (NameError, TypeError, AttributeError):
+            hints = {}
+    return frozenset(
+        item.name
+        for item in model_fields
+        if get_origin(hints.get(item.name, item.type)) is Literal
+    )
+
+
 @cache
 def _redactable_fields(cls: type) -> tuple[str, ...]:
-    return tuple(item.name for item in fields(cls) if item.name not in _LITERAL_FIELDS)
+    literals = _literal_fields(cls)
+    return tuple(item.name for item in fields(cls) if item.name not in literals)
 
 
 _CREDENTIAL_NAME = (

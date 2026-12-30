@@ -139,14 +139,11 @@ def _coerce_option_int(
         errors.append(_make_error(loc, _MSG_INT, "int_parsing"))
         return None
     if parsed < minimum:
-        msg = (
-            "Input should be greater than 0"
-            if minimum == 1
-            else "Input should be greater than or equal to 0"
-        )
-        errors.append(
-            _make_error(loc, msg, "greater_than" if minimum == 1 else _ERR_GTE)
-        )
+        if minimum == 1:
+            msg, err_type = "Input should be greater than 0", "greater_than"
+        else:
+            msg, err_type = "Input should be greater than or equal to 0", _ERR_GTE
+        errors.append(_make_error(loc, msg, err_type))
         return None
     if maximum is not None and parsed > maximum:
         errors.append(
@@ -494,10 +491,8 @@ class DataModel:
             raise ValidationError(errors)
         return instance
 
-    @classmethod
-    def _clone_and_validate(
-        cls: type[_T], data: _T, errors: list[dict[str, Any]]
-    ) -> _T:
+    @staticmethod
+    def _clone_and_validate(data: _T, errors: list[dict[str, Any]]) -> _T:
         pending: list[tuple[str, Any, Any]] = []
         raw_counts: dict[int, int] = {}
         validators = type(data)._validators

@@ -30,6 +30,7 @@ _FAILURE_HEADER = (
 )
 _OMITTED_PREVIEW = "Failure reason omitted"
 _OMITTED_PREVIEW_BYTES = len((_OMITTED_PREVIEW + " |\n").encode(_UTF8))
+_NOUN_ASSERTION = "assertion"
 _STATUS_LABELS = {
     InsoStatus.PASS: "passed",
     InsoStatus.FAIL: "failed",
@@ -234,7 +235,7 @@ class _RequestGroup:
             )
             if missing:
                 parts.append(
-                    f"{missing} {_STATUS_LABELS[status]} {_plural(missing, 'assertion')} omitted"
+                    f"{missing} {_STATUS_LABELS[status]} {_plural(missing, _NOUN_ASSERTION)} omitted"
                 )
         reasons = sum(
             a.result.status in statuses
@@ -244,7 +245,9 @@ class _RequestGroup:
             for a in self.assertions
         )
         if reasons:
-            parts.append(f"{reasons} assertion {_plural(reasons, 'reason')} omitted")
+            parts.append(
+                f"{reasons} {_NOUN_ASSERTION} {_plural(reasons, 'reason')} omitted"
+            )
         return "; ".join(parts)
 
 
@@ -271,7 +274,9 @@ def _failure_preview(result: InsoResult, *, native: bool) -> str:
 
 
 def _section_label(status: InsoStatus, count: int) -> str:
-    return f"{_STATUS_LABELS[status].title()} {_plural(count, 'assertion')} ({count})"
+    return (
+        f"{_STATUS_LABELS[status].title()} {_plural(count, _NOUN_ASSERTION)} ({count})"
+    )
 
 
 def _overview_header(total: int) -> str:
@@ -529,7 +534,7 @@ class _MarkdownReport:
             )
             if count:
                 missing.append(
-                    f"{count} {_STATUS_LABELS[status]} {_plural(count, 'assertion')}"
+                    f"{count} {_STATUS_LABELS[status]} {_plural(count, _NOUN_ASSERTION)}"
                 )
         groups = sum(bool(group.row) and not group.row_shown for group in self.groups)
         if groups:

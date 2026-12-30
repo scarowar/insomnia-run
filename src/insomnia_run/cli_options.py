@@ -128,6 +128,7 @@ _OPTIONS: dict[str, _Option] = {
     "keep_file": _Option("--keep-file", "Keep generated test file", default=False),
 }
 
+_HEAD_OPTIONS: tuple[str, ...] = ("working_dir", "identifier", "environment")
 _TAIL_OPTIONS: tuple[str, ...] = (
     "request_timeout",
     "disable_cert_validation",
@@ -149,14 +150,12 @@ _TAIL_OPTIONS: tuple[str, ...] = (
 _FLAG_OPTIONS: tuple[str, ...] = ("progress", "annotations")
 
 COLLECTION_OPTIONS: tuple[str, ...] = (
-    "working_dir",
-    "identifier",
-    "environment",
+    *_HEAD_OPTIONS,
     "request_name_pattern",
     "item",
     "globals",
     "delay_request",
-    "request_timeout",
+    _TAIL_OPTIONS[0],
     "iteration_count",
     "iteration_data",
     "env_var",
@@ -167,9 +166,7 @@ COLLECTION_OPTIONS: tuple[str, ...] = (
 )
 
 TEST_OPTIONS: tuple[str, ...] = (
-    "working_dir",
-    "identifier",
-    "environment",
+    *_HEAD_OPTIONS,
     "test_name_pattern",
     "bail",
     "keep_file",
@@ -178,7 +175,7 @@ TEST_OPTIONS: tuple[str, ...] = (
 )
 
 TEST_HELP_OVERRIDES: dict[str, str] = {
-    "identifier": "Test suite or API spec ID",
+    _HEAD_OPTIONS[1]: "Test suite or API spec ID",
     "data_folders": "Folders Insomnia can access",
 }
 
