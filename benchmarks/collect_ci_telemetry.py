@@ -507,25 +507,27 @@ def _escape_xml_text(value: str) -> str:
     return html.escape(_XML_CTRL_RE.sub("", value), quote=True)
 
 
-def _job_span_origin(job_records: list[dict[str, Any]]) -> float:
+def _record_starts(rec: dict[str, Any]) -> list[float]:
     starts: list[float] = []
-    for rec in job_records:
-        raw_created = _finite_float(rec, _KEY_CREATED_TS)
-        raw_started = _finite_float(rec, _KEY_STARTED_TS)
-        if raw_created is not None:
-            starts.append(raw_created)
-        if raw_started is not None:
-            starts.append(raw_started)
-        if raw_created is None and raw_started is None:
-            raw_completed = _finite_float(rec, _KEY_COMPLETED_TS)
-            if raw_completed is not None:
-                starts.append(
-                    raw_completed - max(0.0, _opt_float(rec, _KEY_EXEC_S, 0.0))
-                )
-        for step in rec.get(_KEY_STEPS) or []:
-            s_ts = _finite_float(step, _KEY_START_TS)
-            if s_ts is not None:
-                starts.append(s_ts)
+    raw_created = _finite_float(rec, _KEY_CREATED_TS)
+    raw_started = _finite_float(rec, _KEY_STARTED_TS)
+    if raw_created is not None:
+        starts.append(raw_created)
+    if raw_started is not None:
+        starts.append(raw_started)
+    if raw_created is None and raw_started is None:
+        raw_completed = _finite_float(rec, _KEY_COMPLETED_TS)
+        if raw_completed is not None:
+            starts.append(raw_completed - max(0.0, _opt_float(rec, _KEY_EXEC_S, 0.0)))
+    for step in rec.get(_KEY_STEPS) or []:
+        s_ts = _finite_float(step, _KEY_START_TS)
+        if s_ts is not None:
+            starts.append(s_ts)
+    return starts
+
+
+def _job_span_origin(job_records: list[dict[str, Any]]) -> float:
+    starts = [ts for rec in job_records for ts in _record_starts(rec)]
     return min(starts) if starts else 0.0
 
 
