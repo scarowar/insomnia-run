@@ -60,12 +60,12 @@ repos:
   hooks:
   - id: pip-audit
     name: pip-audit
-    entry: bash -c 'uv export --quiet --frozen --all-groups --no-emit-project --no-editable --no-hashes --output-file /tmp/insomnia-run-pip-audit-requirements.txt && uv run pip-audit --strict -r /tmp/insomnia-run-pip-audit-requirements.txt'
+    entry: bash -c 'req="$(mktemp)"; trap '\''rm -f "$req"'\'' EXIT; uv export --quiet --frozen --all-groups --no-emit-project --no-editable --no-hashes --output-file "$req" && uv run --frozen --no-sync --no-build pip-audit --strict -r "$req"'
     language: system
     pass_filenames: false
 
   - id: zizmor
     name: zizmor
-    entry: uv run zizmor --offline .
+    entry: uv run --frozen --no-sync --no-build zizmor --offline .
     language: system
     pass_filenames: false

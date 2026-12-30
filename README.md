@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/695ab30b-7775-4452-a107-4ca1caf49744
 
 - Markdown with visible failures and a consistent request overview, plus complete JSON and JUnit reports with redacted reasons and available timings.
 - Per-job/matrix PR comment replacement, bounded annotations, optional artifacts, and separate assertion/run-error outcomes.
-- Verified Inso archive caching, explicit custom archive digests, frozen source installation, and optional verified runtime bundles.
+- Verified Inso archive caching, explicit custom archive digests, zero-dependency Python execution, and optional verified runtime bundles.
 
 Native collections retain completed request records; legacy suites use TAP. Partial runs are marked, and unknown request counts are not guessed. Redaction is best effort, not a guarantee that arbitrary collection output is secret-free.
 

@@ -36,6 +36,7 @@ def prepare(root: Path, *, dry_run: bool = False) -> None:
             "run",
             "--frozen",
             "--no-sync",
+            "--no-build",
             "semantic-release",
             "--config",
             str(config),

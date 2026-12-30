@@ -34,7 +34,14 @@ def test_preparation_only_changes_local_version_files(tmp_path, monkeypatch):
     monkeypatch.setattr(prepare.subprocess, "run", run)
     prepare.prepare(tmp_path, dry_run=True)
     command = calls[-1]
-    assert command[:5] == ["uv", "run", "--frozen", "--no-sync", "semantic-release"]
+    assert command[:6] == [
+        "uv",
+        "run",
+        "--frozen",
+        "--no-sync",
+        "--no-build",
+        "semantic-release",
+    ]
     assert "--noop" in command
     assert command.index("--noop") < command.index("version")
     for flag in (

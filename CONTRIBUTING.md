@@ -22,7 +22,8 @@ Run checks before submitting a pull request:
 uv run --frozen --no-sync --no-build pytest --cov=insomnia_run --cov=scripts --cov-fail-under=95
 uv run --frozen --no-sync --no-build pre-commit run --all-files
 uv run --frozen --no-sync --no-build pre-commit run gitleaks-ci --hook-stage manual --all-files
-uv run --frozen --no-sync --no-build mypy src/insomnia_run scripts --ignore-missing-imports
+uv run --frozen --no-sync --no-build mypy src/insomnia_run scripts benchmarks --ignore-missing-imports
+uv run --frozen --no-sync --no-build mypy --python-version 3.10 src/insomnia_run --ignore-missing-imports
 uv run --frozen --no-sync --no-build zensical build --strict
 ```
 
@@ -36,7 +37,7 @@ To test against an official Inso release, verify its archive digest and set its 
 INSOMNIA_RUN_INSO_BINARY=/path/to/inso uv run --frozen --no-sync --no-build pytest tests/test_inso_compatibility.py tests/test_native_compatibility.py
 ```
 
-These tests start a local HTTP fixture on port 8765. No external test API is required. Run them serially to avoid port conflicts. Include real-binary coverage when changing native/TAP parsing, error classification, or Inso flag mapping.
+These tests bind a local HTTP fixture to an ephemeral port (`127.0.0.1:0`) and rewrite URLs into temporary copies of the fixture files. No external test API is required. Include real-binary coverage when changing native/TAP parsing, error classification, or Inso flag mapping.
 
 ## Pull Requests
 
@@ -90,7 +91,7 @@ The helper uses pinned `python-semantic-release 10.7.0`. Without `--dry-run`, it
 
 A maintainer creates a signed annotated `vMAJOR.MINOR.PATCH` tag on the exact approved, tested commit. The manually dispatched Release workflow verifies the trusted signing identity, tag/commit/version agreement, and protected-branch checks. `publish: false` builds and validates candidates without creating a public release.
 
-The workflow builds wheel/sdist distributions, three native runtime wheelhouses for its selected Python/platforms, hash requirements, identity manifests, checksums, and CycloneDX SBOMs. Bundle builds use the same reviewed CPython 3.14.8 distribution from `python-downloads.json` as bundle consumers; matching only the Python version is insufficient because platform identities must also match. Build, assembly, and publication jobs install checksum-pinned `uv 0.13.1` without restored uv caches. OIDC provides build-provenance attestations. Run the platform and artifact checks in [RELEASE.md](RELEASE.md) before publication.
+The workflow builds wheel/sdist distributions, three platform-verified runtime bundles for its selected Python/platforms, hash requirements, identity manifests, checksums, and CycloneDX SBOMs. Bundle builds use the same reviewed CPython 3.14.8 distribution from `python-downloads.json` as bundle consumers; matching only the Python version is insufficient because platform identities must also match. Build, assembly, and publication jobs install checksum-pinned `uv 0.13.1` without restored uv caches. OIDC provides build-provenance attestations. Run the platform and artifact checks in [RELEASE.md](RELEASE.md) before publication.
 
 Publication uses the workflow's built-in `GITHUB_TOKEN` with Contents: write and read access to checks, pull requests, and commit statuses. No personal token or protected environment setup is required. Before every publishing dispatch, a maintainer must confirm that **Settings → General → Releases → Enable release immutability** is enabled. The publisher does not query that administration-only setting, so it cannot detect if someone disables it. Use `publish: false` to build and validate candidates without publishing. See [enabling immutable releases](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes).
 

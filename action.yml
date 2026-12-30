@@ -225,7 +225,7 @@ outputs:
     description: Published or existing comment ID, or empty when unavailable.
     value: ${{ steps.comment.outputs.comment-id }}
   markdown:
-    description: Bounded Markdown report used for summaries and comments.
+    description: Bounded Markdown report for PR comments; job summaries render separately.
     value: ${{ steps.run-cli.outputs.markdown }}
   json-output:
     description: Requested normalized JSON within the 64 KiB UTF-16 limit, otherwise empty.

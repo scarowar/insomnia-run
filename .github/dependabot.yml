@@ -8,14 +8,11 @@ updates:
       default-days: 7
     allow:
       - dependency-type: "all"
+    ignore:
+      - dependency-name: "uv-build"
+      - dependency-name: "uv_build"
     groups:
       python-dev-tools:
-        dependency-type: "development"
-        update-types:
-          - "minor"
-          - "patch"
-      python-runtime:
-        dependency-type: "production"
         update-types:
           - "minor"
           - "patch"

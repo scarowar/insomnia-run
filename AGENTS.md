@@ -19,9 +19,10 @@ Run these checks fresh and confirm exit code 0 before opening or updating a pull
 ```sh
 uv lock --check
 uv run --frozen --no-sync --no-build pytest -q --cov=insomnia_run --cov=scripts --cov-fail-under=95
-uv run --frozen --no-sync --no-build ruff check src/ tests/ scripts/
-uv run --frozen --no-sync --no-build ruff format --check src/ tests/ scripts/
-uv run --frozen --no-sync --no-build mypy src/insomnia_run scripts --ignore-missing-imports
+uv run --frozen --no-sync --no-build ruff check src/ tests/ scripts/ benchmarks/
+uv run --frozen --no-sync --no-build ruff format --check src/ tests/ scripts/ benchmarks/
+uv run --frozen --no-sync --no-build mypy src/insomnia_run scripts benchmarks --ignore-missing-imports
+uv run --frozen --no-sync --no-build mypy --python-version 3.10 src/insomnia_run --ignore-missing-imports
 uv run --frozen --no-sync --no-build zensical build --strict
 uv run --frozen --no-sync --no-build bandit -r src/insomnia_run scripts
 uv run --frozen --no-sync --no-build zizmor --offline .

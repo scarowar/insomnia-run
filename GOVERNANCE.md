@@ -5,7 +5,7 @@
 ## Decision Making and Release Authority
 
 - `@scarowar` reviews pull requests, sets technical direction, approves security responses, and signs release tags.
-- All changes to `main` and `develop` must arrive through pull requests passing required CI, security, license, and DCO checks under GitHub branch rulesets.
+- All changes to `main` must arrive through pull requests passing required CI, security, license, and DCO checks under GitHub branch rulesets.
 - Release tags (`vMAJOR.MINOR.PATCH`) are GPG-signed, attested with OIDC build provenance, and published as GitHub Immutable Releases once enabled in repository settings.
 
 ## Becoming a Contributor or Maintainer

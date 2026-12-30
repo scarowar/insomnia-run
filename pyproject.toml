@@ -7,7 +7,28 @@ authors = [
     { name = "scarowar", email = "skanthavar@live.com" }
 ]
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/scarowar/insomnia-run"
+Repository = "https://github.com/scarowar/insomnia-run"
+Documentation = "https://scarowar.github.io/insomnia-run/"
+Issues = "https://github.com/scarowar/insomnia-run/issues"
 
 [project.scripts]
 insomnia-run = "insomnia_run.main:main"

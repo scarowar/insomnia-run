@@ -17,7 +17,7 @@ Run Insomnia collections and legacy test suites in GitHub Actions with request-g
 
 The action writes JSON, Markdown, and default-enabled JUnit files. Use `json-file` or `report-directory` for downstream processing, rather than relying on limited step-output JSON. Optional PR comments replace a report per job/matrix/tag; callers must serialize matching writers.
 
-The default Inso version is `13.3.1`. Installation verifies downloaded/cached archives and uses frozen Python dependencies. Optional runtime bundles and local archives support provisioned runners without silently changing the default source-install path.
+The default Inso version is `13.3.1`. Installation verifies downloaded/cached archives and uses zero third-party runtime dependencies on Python 3.10+. Optional runtime bundles and local archives support provisioned runners without changing the default system-Python path.
 
 ## Results
 

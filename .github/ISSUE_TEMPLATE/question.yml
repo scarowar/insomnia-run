@@ -6,13 +6,13 @@ body:
 - type: markdown
   attributes:
     value: |
-      Have a question or need help? Please check the [Discussions](https://github.com/scarowar/insomnia-run/discussions) first. If your question isn't answered there, fill out the details below.
+      Have a question or need help? Please check [SUPPORT.md](https://github.com/scarowar/insomnia-run/blob/main/SUPPORT.md) first. If your question isn't answered there, fill out the details below.
 - type: input
   id: summary
   attributes:
     label: "Summary"
     description: "A short summary of your question or support request."
-    placeholder: "e.g., How do I use this action with private modules?"
+    placeholder: "e.g., How do I pass encoded secrets via env-var to a collection run?"
   validations:
     required: true
 - type: textarea

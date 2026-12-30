@@ -49,7 +49,7 @@ Optional `upload-artifact` supports GitHub.com and GitHub Enterprise Cloud, incl
 
 ### Installation
 
-The toolchain pins `uv 0.13.1` and `uv_build 0.13.1`. Source installation with frozen runtime dependencies remains the default. Only this action's application is built from source; runtime dependency source builds are disabled.
+The default `python-version: system` path executes `src/` directly on Python 3.10+ with zero third-party runtime dependencies (`dependencies = []`), skipping `uv`, wheel builds, and virtualenv creation. When managed Python `3.14.8` or an explicit `runtime-bundle` is selected, the toolchain pins `uv 0.13.1` and `uv_build 0.13.1` and disables runtime dependency source builds.
 
 Unbundled Inso archives require a trusted `inso-sha256`; checksum discovery no longer calls the release-metadata API. An explicit local/HTTPS `inso-archive` requires that digest and does not skip verification when a matching binary is preinstalled. Bundled digest conflicts fail. Cached archives are verified on restore.
 

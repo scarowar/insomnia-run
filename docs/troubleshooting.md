@@ -74,9 +74,9 @@ Automatic Inso installation supports Linux x64 and macOS. Apple Silicon requires
 
 ## Installation Fails on Self-Hosted Runners
 
-Provision Python 3.10+ in system mode, or select the reviewed managed `3.14.8` option. The action requires exactly `uv 0.13.1`. Check runner compatibility with the pinned dependency actions.
+Provision Python 3.10+ in system mode, or select the reviewed managed `3.14.8` option. On the default `python-version: system` path, `insomnia-run` runs `src/` directly with zero third-party runtime dependencies and does not require `uv` or dependency wheels.
 
-Default source installation builds this action's wheel with `uv_build 0.13.1` and installs locked dependency wheels. Offline source installation needs the exact cached backend and runtime artifacts. An index override does not redirect public URLs already recorded in `uv.lock`.
+`uv 0.13.1` and `uv_build 0.13.1` are required only when selecting managed Python `3.14.8` or an explicit `runtime-bundle`. Check runner compatibility with the pinned dependency actions.
 
 An explicit runtime bundle needs a trusted archive digest and matching source, lockfile, Python, and platform identities. A mismatch is fatal; the installer does not silently switch modes.
 
@@ -86,7 +86,7 @@ An explicit runtime bundle needs a trusted archive digest and matching source, l
 
 Configuration errors identify incompatible command-specific inputs or the numeric input to correct. Collection-only inputs such as `request-name-pattern` cannot be used with `command: test`; remove the input or select `command: collection`.
 
-`request-timeout` and `delay-request` are non-negative integer milliseconds. `execution-timeout` is positive integer seconds, and `iteration-count` is a positive integer number of iterations. For example, use `request-timeout: "5000"` for five seconds; do not include a unit suffix in the value. Diagnostics explain the accepted form without printing the supplied value.
+`request-timeout` and `delay-request` are non-negative integer milliseconds. `execution-timeout` is positive integer seconds (`1` to `31536000`), and `iteration-count` is a positive integer number of iterations. For example, use `request-timeout: "5000"` for five seconds; do not include a unit suffix in the value. Diagnostics explain the accepted form without printing the supplied value.
 
 ## Inso Configuration Not Applied
 
@@ -136,4 +136,4 @@ Standalone collection use can combine `--verbose` and `--include-raw-output`; `-
 
 ## Help
 
-[Open an issue](https://github.com/scarowar/insomnia-run/issues) with the action/Inso versions, platform, selected inputs without credentials, and a minimal sanitized reproduction. Follow the private reporting instructions in SECURITY.md for vulnerabilities.
+[Open an issue](https://github.com/scarowar/insomnia-run/issues) with the action/Inso versions, platform, selected inputs without credentials, and a minimal sanitized reproduction. Follow the private reporting instructions in [SECURITY.md](https://github.com/scarowar/insomnia-run/blob/main/SECURITY.md) for vulnerabilities.
