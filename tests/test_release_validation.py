@@ -227,3 +227,99 @@ def test_release_suite_uses_runner_temporary_directory(
         validator.validate(tmp_path, tmp_path / "evidence")
     assert len(scratch_paths) == 1
     assert not scratch_paths[0].exists()
+
+
+_REQUEST_TABLE_HEADER = (
+    "<table><thead><tr><th>Request</th><th>Passed</th><th>Failed</th>"
+    "<th>Skipped</th><th>Response</th></tr></thead>"
+    "<tbody><tr><td><code>GET /a</code></td></tr></tbody></table>"
+)
+
+
+def test_rendered_report_flags_unsafe_tags_nested_disclosures_and_table_assertions(
+    validator,
+):
+    parser = validator.RenderedReport()
+    parser.feed(
+        "<h1>Title</h1><details><details></details></details>"
+        "<table><thead><tr><th>Request</th><th>Assertion</th><th>Failure</th></tr></thead>"
+        "<tbody><tr><td>GET /a</td><td>check-1</td><td>boom</td></tr></tbody></table>"
+    )
+    assert parser.unsafe_tags == {"h1"}
+    assert parser.nested_disclosures is True
+    assert parser.assertions == ["check-1"]
+
+
+def test_render_gfm_invokes_gh_markdown_api(validator, monkeypatch):
+    captured = {}
+
+    class _Proc:
+        stdout = "<p>ok</p>"
+
+    def _fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["input"] = kwargs["input"]
+        return _Proc()
+
+    monkeypatch.setattr(validator.subprocess, "run", _fake_run)
+    assert validator.render_gfm("ok") == "<p>ok</p>"
+    assert captured["cmd"] == [
+        "gh",
+        "api",
+        "--method",
+        "POST",
+        "markdown",
+        "--input",
+        "-",
+    ]
+    assert '"mode": "gfm"' in captured["input"]
+
+
+def test_require_rendered_identities_rejects_mismatches(validator):
+    from insomnia_run.models import (
+        InsoResult,
+        InsoRunReport,
+        InsoStatus,
+        RequestExecution,
+    )
+
+    report = InsoRunReport(
+        source="native",
+        plan_end=1,
+        executions=[RequestExecution(id=1, name="GET /a")],
+        results=[
+            InsoResult(id=1, execution_id=1, status=InsoStatus.PASS, description="ok")
+        ],
+    )
+    with pytest.raises(ValueError, match="escaped"):
+        validator._require_rendered_identities(report, "<img src=x>")
+    with pytest.raises(ValueError, match="lost an executed request"):
+        validator._require_rendered_identities(report, "<table></table>")
+    nested_html = _REQUEST_TABLE_HEADER + "<details><details></details></details>"
+    with pytest.raises(ValueError, match="nested disclosures"):
+        validator._require_rendered_identities(report, nested_html)
+    with pytest.raises(ValueError, match="assertion identities"):
+        validator._require_rendered_identities(report, _REQUEST_TABLE_HEADER)
+
+
+def test_validate_and_main_write_validation_json(validator, tmp_path, monkeypatch):
+    output = tmp_path / "out"
+    called = []
+    monkeypatch.setattr(validator, "require_installed_wheel", lambda _root: None)
+    monkeypatch.setattr(validator, "require_unskipped_tests", lambda _p: 42)
+    monkeypatch.setattr(
+        validator, "validate_reports", lambda _o: called.append("reports")
+    )
+    monkeypatch.setattr(
+        validator.subprocess, "run", lambda *_a, **_kw: called.append("pytest")
+    )
+    monkeypatch.setattr(validator, "version", lambda _name: "0.2.1")
+    monkeypatch.setattr(
+        validator.sys, "argv", ["validate_release.py", "--output", str(output)]
+    )
+
+    validator.main()
+    assert called == ["pytest", "reports"]
+    summary = (output / "validation.json").read_text(encoding="utf-8")
+    assert '"tests": 42' in summary
+    assert '"skipped": 0' in summary

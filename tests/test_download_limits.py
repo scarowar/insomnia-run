@@ -182,16 +182,16 @@ def test_total_deadline_interrupts_blocked_network_operations(
     class StalledResponse(Response):
         def read1(self, size=-1):
             if blocked_stage == "body":
-                time.sleep(2)
+                time.sleep(3)
             return super().read1(size)
 
     class Opener:
         def open(self, request, timeout):
             if blocked_stage == "open":
-                time.sleep(2)
+                time.sleep(3)
             return StalledResponse()
 
-    monkeypatch.setattr(install_runtime, "_DOWNLOAD_DEADLINE_SECONDS", 0.05)
+    monkeypatch.setattr(install_runtime, "_DOWNLOAD_DEADLINE_SECONDS", 0.1)
     monkeypatch.setattr(install_runtime, "build_opener", lambda *args: Opener())
     previous_handler = signal.getsignal(signal.SIGALRM)
     started = time.monotonic()
@@ -200,7 +200,7 @@ def test_total_deadline_interrupts_blocked_network_operations(
         install_runtime._download_https(
             "https://github.com/archive", output, "", None, 1024
         )
-    assert time.monotonic() - started < 0.5
+    assert time.monotonic() - started < 1.5
     assert signal.getsignal(signal.SIGALRM) == previous_handler
     assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
 

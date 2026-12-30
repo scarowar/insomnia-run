@@ -44,7 +44,7 @@ _KEY_UNKNOWN = "unknown"
 _ENV_NO_BYTECODE = "PYTHONDONTWRITEBYTECODE"
 _PYTEST_DURATION_RE = re.compile(r"^\s*\d+\.\d+s\s+(call|setup|teardown)\s+\S+")
 _PYTEST_SUMMARY_RE = re.compile(
-    r"^(?:=+\s*)?(\d+\s+(?:passed|skipped|failed|errors?)(?:,\s*\d+\s+(?:passed|skipped|failed|errors?|warnings?|deselected|xfailed|xpassed))*)\s+in\s+\d+(?:\.\d+)?s"
+    r"^(?:=+\s*)?(\d+\s+(?:passed|skipped|failed|errors?|warnings?|deselected|xfailed|xpassed)(?:,\s*\d+\s+(?:passed|skipped|failed|errors?|warnings?|deselected|xfailed|xpassed))*)\s+in\s+\d+(?:\.\d+)?s"
 )
 _PYTEST_COUNT_RE = re.compile(r"(\d+)\s+(passed|skipped|failed|errors?)\b")
 
@@ -758,8 +758,11 @@ def _extract_counts_from_line(line: str) -> dict[str, int] | None:
     match = _PYTEST_SUMMARY_RE.match(line.strip())
     if not match:
         return None
+    matches = _PYTEST_COUNT_RE.findall(match.group(1))
+    if not matches:
+        return None
     counts = {_KEY_PASSED: 0, _KEY_SKIPPED: 0, _KEY_FAILED: 0, _KEY_ERRORS: 0}
-    for num, label in _PYTEST_COUNT_RE.findall(match.group(1)):
+    for num, label in matches:
         key = _KEY_ERRORS if label in ("error", "errors") else label
         counts[key] = int(num)
     return counts

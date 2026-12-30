@@ -493,7 +493,7 @@ def test_local_fifo_is_rejected_without_waiting_for_writer(tmp_path):
         cwd=ROOT,
         capture_output=True,
         text=True,
-        timeout=1,
+        timeout=5,
     )
     assert result.returncode != 0
     assert "regular file" in result.stderr

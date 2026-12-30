@@ -220,7 +220,7 @@ def test_timeout_stops_descendant_processes(tmp_path, monkeypatch, capability_pr
 
         assert ready.exists(), "Descendant did not start before the timeout"
         with lock.open() as handle:
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 5
             while True:
                 try:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

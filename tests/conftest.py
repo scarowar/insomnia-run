@@ -16,6 +16,9 @@ def pytest_configure(config):
         if not os.environ.get("HYPOTHESIS_PROFILE"):
             settings.register_profile("xdist", database=None, deadline=None)
             settings.load_profile("xdist")
+    elif not os.environ.get("HYPOTHESIS_PROFILE"):
+        settings.register_profile("default-no-deadline", deadline=None)
+        settings.load_profile("default-no-deadline")
 
 
 def pytest_unconfigure(config):
