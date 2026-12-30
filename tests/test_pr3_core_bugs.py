@@ -173,12 +173,32 @@ def test_model_validate_revalidates_copies_and_preserves_subclass():
     @dataclass(kw_only=True)
     class _SubResult(InsoResult):
         tags: list[str] = field(default_factory=list)
+        alias_tags: list[str] = field(default_factory=list)
 
-    sub = _SubResult(id=2, status=InsoStatus.PASS, description="sub", tags=["a"])
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            self.extra_state = "kept"
+
+    shared = ["a"]
+    sub = _SubResult(
+        id=2,
+        status=InsoStatus.PASS,
+        description="sub",
+        tags=shared,
+        alias_tags=shared,
+    )
     sub_validated = InsoResult.model_validate(sub)
     assert type(sub_validated) is _SubResult
     assert sub_validated.tags is not sub.tags
+    assert sub_validated.tags is sub_validated.alias_tags
     assert sub_validated.tags == ["a"]
+    assert sub_validated.extra_state == "kept"
+
+    nested = InsoRunReport(plan_end=1, results=[sub])
+    assert type(nested.results[0]) is _SubResult
+    assert nested.results[0].extra_state == "kept"
+    assert nested.results[0].tags is nested.results[0].alias_tags
+    assert nested.results[0].tags is not sub.tags
 
 
 def test_execution_timeout_upper_bound_enforced():

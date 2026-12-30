@@ -45,8 +45,10 @@ _KEY_REF = "$ref"
 _MSG_STR = "Input should be a valid string"
 _MSG_INT = "Input should be a valid integer"
 _MSG_NONNEG_NUM = "Input should be a finite number greater than or equal to 0"
+_MSG_NESTING_LIMIT = "Payload nesting exceeds limit"
 _ERR_STR = "string_type"
 _ERR_GTE = "greater_than_equal"
+_ERR_RECURSION = "recursion_error"
 _KIND_PROTOCOL: Final = "protocol"
 _RUN_ERROR_KINDS = frozenset({"execution", "timeout", _KIND_PROTOCOL})
 _SOURCE_NATIVE: Final = "native"
@@ -689,24 +691,42 @@ class DataModel:
         return cloned
 
     @classmethod
+    def _revalidate_instance(cls: type[_T], data: _T) -> _T:
+        errors: list[dict[str, Any]] = []
+        setattr_ = object.__setattr__
+        plan, _ = _class_plan(type(data))
+        try:
+            instance = deepcopy(data)
+            for name, default, factory, validator, loc in plan:
+                raw = getattr(instance, name, _MISSING)
+                if raw is _MISSING:
+                    val = _resolve_missing(default, factory, loc, errors)
+                    if val is _MISSING:
+                        continue
+                    setattr_(instance, name, val)
+                elif validator is not None:
+                    setattr_(instance, name, validator(raw, loc, errors))
+        except RecursionError as exc:
+            raise ValidationError(
+                [_make_error((), _MSG_NESTING_LIMIT, _ERR_RECURSION)]
+            ) from exc
+        if errors:
+            raise ValidationError(errors)
+        return instance
+
+    @classmethod
     def model_validate(cls: type[_T], data: Any) -> _T:
-        target: type[_T] = cls
-        from_instance = isinstance(data, cls)
-        if from_instance:
-            target = type(data)
-            data = {
-                item.name: getattr(data, item.name)
-                for item in _dataclass_fields(target)
-            }
+        if isinstance(data, cls):
+            return cls._revalidate_instance(data)
         if type(data) is not dict and not isinstance(data, Mapping):
             raise ValidationError(
                 [_make_error((), "Input should be a valid dictionary", "model_type")]
             )
         errors: list[dict[str, Any]] = []
-        instance = object.__new__(target)
+        instance = object.__new__(cls)
         setattr_ = object.__setattr__
         get_ = data.get
-        plan, _ = _class_plan(target)
+        plan, _ = _class_plan(cls)
         try:
             for name, default, factory, validator, loc in plan:
                 raw = get_(name, _MISSING)
@@ -716,14 +736,12 @@ class DataModel:
                         continue
                 elif validator is not None:
                     val = validator(raw, loc, errors)
-                elif from_instance:
-                    val = deepcopy(raw)
                 else:
                     val = raw
                 setattr_(instance, name, val)
         except RecursionError as exc:
             raise ValidationError(
-                [_make_error((), "Payload nesting exceeds limit", "recursion_error")]
+                [_make_error((), _MSG_NESTING_LIMIT, _ERR_RECURSION)]
             ) from exc
         if errors:
             raise ValidationError(errors)
@@ -743,7 +761,7 @@ class DataModel:
             return cls.model_validate(parsed)
         except RecursionError as exc:
             raise ValidationError(
-                [_make_error((), "Payload nesting exceeds limit", "recursion_error")]
+                [_make_error((), _MSG_NESTING_LIMIT, _ERR_RECURSION)]
             ) from exc
 
 
