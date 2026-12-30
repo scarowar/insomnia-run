@@ -23,7 +23,7 @@ An empty default below means the input is omitted and Inso keeps its default.
 | `command` | `collection` | `collection` or `test`. |
 | `identifier` | Empty | Collection name/workspace ID, or legacy test suite name/API spec ID. Legacy suites require a target in CI. |
 | `environment` | Empty | Insomnia environment name or ID. |
-| `execution-timeout` | `300` | Positive whole-run timeout in seconds. Stops the Inso process group on expiry. |
+| `execution-timeout` | `300` | Positive whole-run timeout in seconds (`1` to `31536000`). Stops the Inso process group on expiry. |
 | `request-timeout` | Empty | Nonnegative per-request timeout in milliseconds; `0` disables it. |
 | `bail` | `false` | Stop after the first failed assertion/test. HTTP status alone is not an assertion. |
 | `verbose` | `false` | Additional collection diagnostics; requires native reporting. Rejected for legacy `command: test`. |
@@ -87,7 +87,7 @@ Report destinations in Actions must be below the workspace or runner temporary d
 | `inso-sha256` | Empty | Trusted 64-hex-character archive digest. Required when installing an archive with no bundled digest; archive verification rejects conflicts with bundled digests. |
 | `inso-archive` | Empty | Explicit local archive path or HTTPS URL. Requires `inso-sha256`; forces archive verification even if Inso is preinstalled. |
 | `cache-inso` | `true` | Cache verified Inso releases. Bundled releases cache the extracted binary checked against its bundled digest; custom archives cache the archive. Identity includes version, platform, digest, and custom archive source. Restores are verified again. |
-| `runtime-bundle` | Empty | Explicit local path or HTTPS URL for a runtime wheelhouse bundle. Omission selects source installation. |
+| `runtime-bundle` | Empty | Explicit local path or HTTPS URL for a platform-verified runtime bundle. Omission uses direct zero-dependency execution on system Python 3.10+, while managed CPython `3.14.8` builds and installs a wheel in a virtual environment. |
 | `runtime-bundle-sha256` | Empty | Required trusted archive digest when `runtime-bundle` is set. |
 | `download-token` | Empty | Private archive credential restricted to `download-token-origin`. |
 | `download-token-origin` | Empty | Exact HTTPS origin authorized to receive `download-token`. No path or query. |
@@ -203,15 +203,15 @@ Automatic PR comments need `pull-requests: write`. Explicit issue comments need 
 
 ## Enterprise Runners
 
-System mode uses an existing Python 3.10+ interpreter. Managed mode selects the reviewed standard CPython 3.14.8 build for Linux x64, macOS Intel, or macOS ARM64; it is not a moving latest-Python selector. The toolchain pins `uv 0.13.1` and `uv_build 0.13.1`. Automatic uv/Inso installation supports Linux x64 and macOS; Apple Silicon needs Rosetta for the official x64 Inso binary. Linux ARM requires provisioned compatible tools; Windows is unsupported. Dependency actions require a compatible Actions Runner (at least 2.327.1 for the pinned Node.js 24 actions).
+System mode uses an existing Python 3.10+ interpreter and runs `src/` directly with zero third-party runtime dependencies, without `uv`, wheel builds, or a virtualenv. Managed mode selects the reviewed standard CPython 3.14.8 build for Linux x64, macOS Intel, or macOS ARM64; it is not a moving latest-Python selector. When managed Python or `runtime-bundle` is selected, the toolchain pins `uv 0.13.1`; `uv_build 0.13.1` is required only when building on managed Python `3.14.8` without `runtime-bundle`. Automatic uv/Inso installation supports Linux x64 and macOS; Apple Silicon needs Rosetta for the official x64 Inso binary. Linux ARM requires provisioned compatible tools; Windows is unsupported. Dependency actions require a compatible Actions Runner (at least 2.327.1 for the pinned Node.js 24 actions).
 
 These asset targets do not qualify every operating-system revision or Linux distribution. Validate the selected binaries against the runner's OS/runtime requirements. Managed Python uses the reviewed local download manifest and its build hashes; later installation/execution does not implicitly download a different interpreter.
 
 On self-hosted runners, use a private `RUNNER_TEMP`. Installer-managed directories must belong to the runner user or root and deny group and other write access. Only the standard `/tmp` and `/var/tmp` sticky roots receive a shared-directory exception. A custom `TMPDIR` must satisfy the ordinary ownership and permission checks.
 
-Source installation is the default: build this action's wheel with its pinned backend, install runtime dependencies from the frozen lockfile using wheels only, then install the application without dependency resolution. A bundle is an explicit alternative, not an automatic fallback. Its trusted archive hash, source/lock identity, Python/platform identity, wheel hashes, and manifest must all agree. A bundle built for a different checkout or interpreter is rejected.
+Direct execution on system Python 3.10+ is the default because `insomnia-run` declares no third-party runtime dependencies (`dependencies = []`). A `runtime-bundle` is an explicit alternative packaging the pure-Python wheel, not an automatic fallback. Its trusted archive hash, source/lock identity, Python/platform identity, wheel hashes, and manifest must all agree. A bundle built for a different checkout or interpreter is rejected.
 
-`offline-install: "true"` disables installer downloads and remote cache operations. Provision matching Inso and uv, an interpreter (or the reviewed managed build), and either the frozen dependency/backend cache or a compatible local bundle. Public artifact URLs in the lockfile are not redirected merely by setting an index mirror. GitHub must still resolve dependency actions through the installation's supported mirroring/allowlisting. Optional comments and uploads use their own network services; collection HTTP requests are not sandboxed by offline installation.
+`offline-install: "true"` disables installer downloads and remote cache operations. On the default `python-version: system` path, provision matching Inso and Python 3.10+. For managed Python `3.14.8` with `runtime-bundle`, also provision matching `uv 0.13.1`, the reviewed managed Python build, and the compatible local bundle. For managed Python `3.14.8` without `runtime-bundle`, provision matching `uv 0.13.1`, the reviewed managed Python build, and the cached `uv_build 0.13.1` backend wheel. Public artifact URLs in the lockfile are not redirected merely by setting an index mirror. GitHub must still resolve dependency actions through the installation's supported mirroring/allowlisting. Optional comments and uploads use their own network services; collection HTTP requests are not sandboxed by offline installation.
 
 For offline Inso provisioning, use an exact-version preinstalled binary or set `inso-archive` to a local archive with its trusted `inso-sha256`. Internal archive-cache filenames and keys may change; the explicit archive input is the supported provisioning interface.
 

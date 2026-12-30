@@ -126,8 +126,10 @@ Allow assertion failures while retaining fatal configuration, execution, timeout
     fail-on-error: "false"
 
 - name: Check results
+  env:
+    EXIT_CODE: ${{ steps.tests.outputs.exit-code }}
   run: |
-    if [ "${{ steps.tests.outputs.exit-code }}" != "0" ]; then
+    if [ "$EXIT_CODE" != "0" ]; then
       echo "Tests failed"
     fi
 ```
@@ -178,6 +180,9 @@ name: API Monitoring
 on:
   schedule:
     - cron: '0 */6 * * *'
+
+permissions:
+  contents: read
 
 jobs:
   monitor:

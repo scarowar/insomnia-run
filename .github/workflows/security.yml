@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, develop]
+    branches: [main]
   schedule:
     - cron: "20 2 * * 1"
   workflow_dispatch:
@@ -124,11 +124,11 @@ jobs:
           SBOM_OUTCOME: ${{ steps.sbom.outcome }}
         run: |
           failed=()
-          [ "${PIP_AUDIT_OUTCOME}" = "success" ] || failed+=("pip-audit (${PIP_AUDIT_OUTCOME})")
-          [ "${BANDIT_OUTCOME}" = "success" ] || failed+=("bandit (${BANDIT_OUTCOME})")
-          [ "${ZIZMOR_OUTCOME}" = "success" ] || failed+=("zizmor (${ZIZMOR_OUTCOME})")
-          [ "${LINTERS_OUTCOME}" = "success" ] || failed+=("linters (${LINTERS_OUTCOME})")
-          [ "${SBOM_OUTCOME}" = "success" ] || failed+=("sbom (${SBOM_OUTCOME})")
+          for entry in "pip-audit:${PIP_AUDIT_OUTCOME}" "bandit:${BANDIT_OUTCOME}" "zizmor:${ZIZMOR_OUTCOME}" "linters:${LINTERS_OUTCOME}" "sbom:${SBOM_OUTCOME}"; do
+            name="${entry%%:*}"
+            outcome="${entry#*:}"
+            [ "${outcome}" = "success" ] || failed+=("${name} (${outcome})")
+          done
           if [ "${#failed[@]}" -gt 0 ]; then
             echo "::error::Deterministic security checks failed: ${failed[*]}"
             exit 1

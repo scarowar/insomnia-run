@@ -29,7 +29,7 @@
 - Review advisories, dependency alerts, code-scanning findings, secret-scanning findings, and Sonar issues, including issues that do not fail the quality gate.
 - Resolve confirmed defects or document a specific exception with its risk and rationale.
 - Check the base branch's required checks, CODEOWNERS, review policy, and signature requirements. Do not weaken them to publish a release.
-- Verify dependency-action references are pinned and runtime dependencies still install from locked wheels without source builds.
+- Verify dependency-action references are pinned, runtime dependencies remain empty, and dev/test dependencies install from locked wheels without source builds.
 
 SonarQube Cloud uses automatic GitHub App analysis. CI enforces at least 95% coverage separately.
 

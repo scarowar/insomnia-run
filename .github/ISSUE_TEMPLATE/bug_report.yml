@@ -12,7 +12,7 @@ body:
   attributes:
     label: "Summary"
     description: "A short summary of the bug."
-    placeholder: "e.g., Action fails when branch name contains a slash."
+    placeholder: "e.g., Collection run fails to report assertion errors with --bail enabled."
   validations:
     required: true
 - type: textarea
@@ -43,8 +43,8 @@ body:
   id: version
   attributes:
     label: "insomnia-run version"
-    description: "Which version of insomnia-run are you using? (e.g., v0.2.0)"
-    placeholder: "v0.2.0"
+    description: "Which version of insomnia-run are you using? (e.g., v0.2.1)"
+    placeholder: "v0.2.1"
   validations:
     required: false
 - type: input
@@ -79,14 +79,14 @@ body:
     label: "Relevant configuration (optional)"
     description: "Paste any relevant configuration (YAML or workflow) that could help reproduce the issue."
     placeholder: |
-      Example:
-      ```yaml
       jobs:
-        deploy:
-          uses: scarowar/insomnia-run@v0.2.0
-          with:
-            ...
-      ```
+        api-tests:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: scarowar/insomnia-run@v0.2.1
+              with:
+                command: collection
+                working-directory: insomnia-export.yaml
     render: yaml
   validations:
     required: false

@@ -12,7 +12,7 @@ body:
   attributes:
     label: "Summary"
     description: "A short summary of your feature request."
-    placeholder: "e.g., Support for custom branch naming patterns."
+    placeholder: "e.g., Export an additional summary format for collection runs."
   validations:
     required: true
 - type: textarea

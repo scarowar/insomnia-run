@@ -61,7 +61,7 @@ Set a timeout for individual requests:
 ```
 
 - `request-timeout`: Timeout for each individual request (milliseconds)
-- `execution-timeout`: Max time for entire test run (seconds, default: 300)
+- `execution-timeout`: Max time for entire test run (seconds, `1` to `31536000`, default: 300)
 
 ## With Secrets
 

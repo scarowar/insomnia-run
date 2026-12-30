@@ -6,5 +6,5 @@ SPDX-PackageDownloadLocation = "https://github.com/scarowar/insomnia-run"
 [[annotations]]
 path = "**"
 precedence = "aggregate"
-SPDX-FileCopyrightText = "2025-2026 Sourab Kanthavar"
+SPDX-FileCopyrightText = "2025-2026 insomnia-run contributors"
 SPDX-License-Identifier = "MIT"

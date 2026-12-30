@@ -1,7 +1,7 @@
 header:
   schema-version: 2.2.0
-  last-updated: '2026-12-21'
-  last-reviewed: '2026-12-21'
+  last-updated: '2026-12-30'
+  last-reviewed: '2026-12-30'
   url: https://raw.githubusercontent.com/scarowar/insomnia-run/main/.github/security-insights.yml
   comment: |
     Security Insights for insomnia-run, a GitHub Action wrapping the Inso CLI.
@@ -102,7 +102,47 @@ repository:
         type: secret
         rulesets:
           - default
-        comment: History and staged secret scanning via pre-commit and security.yml.
+        comment: History and staged secret scanning via pre-commit, security.yml, and release-validation.yml (PR/manual validation, not release.yml).
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+      - name: actionlint
+        type: SAST
+        rulesets:
+          - default
+        comment: GitHub Actions workflow linter run in .github/workflows/security.yml.
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+      - name: OpenSSF Scorecard
+        type: other
+        rulesets:
+          - default
+        comment: Automated supply-chain security checks run in .github/workflows/scorecards.yml.
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+      - name: dependency-review-action
+        type: SCA
+        rulesets:
+          - default
+        comment: Pull-request dependency vulnerability gate run in .github/workflows/dependency-review.yml.
+        integration:
+          adhoc: false
+          ci: true
+          release: false
+        results: {}
+      - name: REUSE
+        type: other
+        rulesets:
+          - default
+        comment: SPDX license and copyright compliance run in .github/workflows/compliance.yml.
         integration:
           adhoc: true
           ci: true

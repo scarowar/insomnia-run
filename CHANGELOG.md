@@ -2,7 +2,28 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.2.1] - 2026-10-26
+## [Unreleased]
+
+### Added
+
+- Add stdlib benchmark harness and CI telemetry scripts (`benchmarks/`).
+- Add OSPS Baseline compliance workflow, `security-insights.yml`, and AI-assisted contribution disclosure guidance.
+
+### Changed
+
+- Replace Pydantic and Click runtime dependencies with stdlib dataclasses and `argparse`; remove all third-party runtime dependencies (`dependencies = []`).
+- Bypass `uv` and virtualenv creation on the default `python-version: system` path, executing `src/` directly with `python3 -IB`.
+- Optimize Inso extraction, verified binary reuse, lazy cache-key hashing, report rendering, PR comment reads, redaction, TAP parsing, and keep-alive TLS pooling.
+- Parallelize CI unit tests, enable `sysmon` coverage, and use verified prebuilt `gitleaks` and `actionlint` binaries.
+- Deduplicate publication, report, runner, environment, and model validation helpers; derive `schemas/report-v1.schema.json` directly from model definitions.
+
+### Fixed
+
+- Harden native report I/O, redaction, publication token checks, cache/venv boundaries, macOS temp anchors, action input validation, TAP/model/engine/reporter edges, and capability probe timeout bounds.
+- Remove test flakes, use ephemeral ports in compatibility tests, raise `validate_release.py` coverage to 99%, and fix benchmark summary parsing and port 0 validation.
+- Update development and dependency locks for patched `msgpack`, `filelock`, and isolated security scanners; remove stale `develop` workflow triggers and refresh documentation for zero-dependency execution.
+
+## [0.2.1] - 2026-10-27
 
 ### Fixed
 
@@ -80,6 +101,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Initial Insomnia Run action release.
 
+[Unreleased]: https://github.com/scarowar/insomnia-run/compare/v0.2.1...HEAD
 [0.2.1]: https://github.com/scarowar/insomnia-run/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/scarowar/insomnia-run/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/scarowar/insomnia-run/compare/v0.1.1...v0.1.2

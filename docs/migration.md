@@ -49,13 +49,13 @@ Optional `upload-artifact` supports GitHub.com and GitHub Enterprise Cloud, incl
 
 ### Installation
 
-The toolchain pins `uv 0.13.1` and `uv_build 0.13.1`. Source installation with frozen runtime dependencies remains the default. Only this action's application is built from source; runtime dependency source builds are disabled.
+The default `python-version: system` path executes `src/` directly on Python 3.10+ with zero third-party runtime dependencies (`dependencies = []`), skipping `uv`, wheel builds, and virtualenv creation. When managed Python or an explicit `runtime-bundle` is selected, the toolchain pins `uv 0.13.1` and disables runtime dependency source builds; `uv_build 0.13.1` is used only when building on managed Python `3.14.8` without `runtime-bundle`.
 
 Unbundled Inso archives require a trusted `inso-sha256`; checksum discovery no longer calls the release-metadata API. An explicit local/HTTPS `inso-archive` requires that digest and does not skip verification when a matching binary is preinstalled. Bundled digest conflicts fail. Cached archives are verified on restore.
 
-Optional `runtime-bundle` installation requires `runtime-bundle-sha256`, matching source/lock/Python/platform identity, and a valid hashed wheelhouse. It never silently switches from bundle to source mode.
+Optional `runtime-bundle` installation requires `runtime-bundle-sha256`, matching source/lock/Python/platform identity, and a valid hashed pure-Python wheel bundle. It never silently switches modes.
 
-`python-version: system` keeps an existing Python 3.10+ interpreter for source installation. Setting `runtime-bundle` automatically selects managed CPython `3.14.8`, including when `python-version` is `system`. The explicit managed option is reviewed CPython `3.14.8`, not latest. Linux x64 and macOS support automatic installation; Apple Silicon still needs Rosetta for the official Inso binary. Linux ARM needs compatible provisioned tools; Windows is unsupported.
+`python-version: system` keeps an existing Python 3.10+ interpreter for direct zero-dependency execution. Setting `runtime-bundle` automatically selects managed CPython `3.14.8`, including when `python-version` is `system`. The explicit managed option is reviewed CPython `3.14.8`, not latest. Linux x64 and macOS support automatic installation; Apple Silicon still needs Rosetta for the official Inso binary. Linux ARM needs compatible provisioned tools; Windows is unsupported.
 
 For offline installation, provision tools and caches or local archives/bundles, then set `offline-install: "true"`. This disables installer/cache network access, not API traffic from your collection or network access by comments/uploads. Dependency actions still need approved mirroring/allowlisting. See [enterprise requirements](reference/inputs.md#enterprise-runners).
 
