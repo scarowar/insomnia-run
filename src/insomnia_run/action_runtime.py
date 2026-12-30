@@ -423,7 +423,7 @@ def _configuration_diagnostics(error: ValidationError) -> str:
     requirements = {
         "request_timeout": "an integer in milliseconds (minimum 0)",
         "execution_timeout": (
-            f"an integer in seconds (between 1 and {MAX_EXECUTION_TIMEOUT})"
+            f"an integer in seconds (minimum 1, maximum {MAX_EXECUTION_TIMEOUT})"
         ),
         "delay_request": "an integer in milliseconds (minimum 0)",
         "iteration_count": "an integer in iterations (minimum 1)",
