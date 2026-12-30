@@ -15,11 +15,12 @@ from typing import TypeVar
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
 
 _Model = TypeVar("_Model")
+_MODELS_MODULE = "insomnia_run.models"
 _BUILTIN_LITERAL_FIELDS: dict[tuple[str, str], frozenset[str]] = {
-    ("insomnia_run.models", "InsoRunReport"): frozenset({"schema_version", "source"}),
-    ("insomnia_run.models", "RunError"): frozenset({"kind"}),
-    ("insomnia_run.models", "InsoResult"): frozenset(),
-    ("insomnia_run.models", "RequestExecution"): frozenset(),
+    (_MODELS_MODULE, "InsoRunReport"): frozenset({"schema_version", "source"}),
+    (_MODELS_MODULE, "RunError"): frozenset({"kind"}),
+    (_MODELS_MODULE, "InsoResult"): frozenset(),
+    (_MODELS_MODULE, "RequestExecution"): frozenset(),
 }
 _SURROGATES = re.compile(r"[\uD800-\uDFFF]")
 _UTF8 = "utf-8"
