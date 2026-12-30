@@ -45,21 +45,18 @@ _KEY_SKIPPED = "skipped"
 _KEY_PASSED = "passed"
 _KEY_FAILED = "failed"
 _KEY_UNKNOWN = "unknown"
-_VERDICT_INCONCLUSIVE: Final[Literal["inconclusive"]] = "inconclusive"
-_VERDICT_NO_DIFF: Final[Literal["no measurable difference"]] = (
-    "no measurable difference"
-)
-_VERDICT_FASTER: Final[Literal["faster"]] = "faster"
-_VERDICT_SLOWER: Final[Literal["slower"]] = "slower"
-_LABEL_SAME: Final[Literal["about the same"]] = "about the same"
+Verdict = Literal["inconclusive", "no measurable difference", "faster", "slower"]
+_VERDICT_INCONCLUSIVE: Final[Verdict] = "inconclusive"
+_VERDICT_NO_DIFF: Final[Verdict] = "no measurable difference"
+_VERDICT_FASTER: Final[Verdict] = "faster"
+_VERDICT_SLOWER: Final[Verdict] = "slower"
+_LABEL_SAME: Final[str] = "about the same"
 _ENV_NO_BYTECODE = "PYTHONDONTWRITEBYTECODE"
 _PYTEST_DURATION_RE = re.compile(r"^\s*\d+\.\d+s\s+(call|setup|teardown)\s+\S+")
 _PYTEST_SUMMARY_RE = re.compile(
     r"^(?:=+\s*)?(\d+\s+(?:passed|skipped|failed|errors?|warnings?|deselected|xfailed|xpassed)(?:,\s*\d+\s+(?:passed|skipped|failed|errors?|warnings?|deselected|xfailed|xpassed))*)\s+in\s+\d+(?:\.\d+)?s"
 )
 _PYTEST_COUNT_RE = re.compile(r"(\d+)\s+(passed|skipped|failed|errors?)\b")
-
-Verdict = Literal["inconclusive", "no measurable difference", "faster", "slower"]
 
 
 @dataclass(frozen=True)
