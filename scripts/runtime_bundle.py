@@ -65,11 +65,19 @@ def _check_directory_permissions(
 
 
 def _anchor_candidates() -> list[Path]:
-    values = (os.environ.get(_RUNNER_TEMP_ENV, ""), tempfile.gettempdir())
-    candidates = [Path(os.path.abspath(value)) for value in values if value]
-    candidates.extend(path.resolve() for path in tuple(candidates))
-    candidates.extend(parent for path in tuple(candidates) for parent in path.parents)
-    return list(dict.fromkeys(candidates))
+    primary: list[Path] = []
+    for value in (os.environ.get(_RUNNER_TEMP_ENV, ""), tempfile.gettempdir()):
+        if value:
+            candidate = Path(os.path.abspath(value))
+            primary.append(candidate)
+            primary.append(candidate.resolve())
+    darwin_aliases = (
+        [Path(os.sep, "tmp"), Path(os.sep, "var", "tmp")]
+        if sys.platform == "darwin"
+        else []
+    )
+    parents = [parent for path in tuple(primary) for parent in path.parents]
+    return list(dict.fromkeys((*primary, *darwin_aliases, *parents)))
 
 
 def _directory_anchor(path: Path) -> tuple[Path, Path, bool]:

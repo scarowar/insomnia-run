@@ -24,6 +24,7 @@ TAG = re.compile(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", re.ASCII)
 COMMIT_PATTERN = r"[a-f0-9]{40}"
 PROJECT_FILE = "pyproject.toml"
 SBOM_SUFFIX = ".cyclonedx.json"
+_UTF8 = "utf-8"
 
 
 class NotFound(Exception):
@@ -175,7 +176,7 @@ def verify(root: Path, tag: str, commit: str) -> None:
         raise ValueError("Release tag must be an immutable vMAJOR.MINOR.PATCH tag")
     import tomllib
 
-    project = tomllib.loads((root / PROJECT_FILE).read_text(encoding="utf-8"))
+    project = tomllib.loads((root / PROJECT_FILE).read_text(encoding=_UTF8))
     if project["project"]["version"] != tag.removeprefix("v"):
         raise ValueError("Release tag and project version differ")
     tag_ref = f"refs/tags/{tag}"
@@ -243,13 +244,28 @@ def write_checksums(directory: Path) -> None:
 
 
 def bundle_platform(bundle: Path, project: Path, wheel: Path) -> str:
-    from runtime_bundle import extract_verified, verify_bundle
+    from runtime_bundle import extract_verified, regular_file, verify_bundle
 
     with tempfile.TemporaryDirectory(prefix="insomnia-release-verify-") as scratch:
         extracted = Path(scratch) / "contents"
         extract_verified(bundle, digest(bundle), extracted)
-        manifest = json.loads((extracted / "manifest.json").read_text(encoding="utf-8"))
-        platform = manifest["platform"]
+        manifest_path = extracted / "manifest.json"
+        try:
+            with regular_file(manifest_path) as stream:
+                raw_manifest = stream.read(64 * 1024 + 1)
+        except OSError as error:
+            raise ValueError(
+                "Runtime bundle manifest must be a regular file"
+            ) from error
+        if len(raw_manifest) > 64 * 1024:
+            raise ValueError("Runtime bundle manifest is too large")
+        try:
+            manifest = json.loads(raw_manifest.decode(_UTF8))
+        except (ValueError, RecursionError) as error:
+            raise ValueError("Runtime bundle manifest is not valid JSON") from error
+        platform = manifest.get("platform") if isinstance(manifest, dict) else None
+        if not isinstance(platform, str) or not platform:
+            raise ValueError("Runtime bundle manifest is missing platform")
         verified = verify_bundle(extracted, project, "cpython-314", platform)
         if digest(verified.application) != digest(wheel):
             raise ValueError("Runtime application wheel differs from the release wheel")
@@ -297,7 +313,7 @@ def validate_asset_set(directory: Path, tag: str, project: Path | None = None) -
             raise ValueError("Duplicate runtime bundle platform")
         platforms.add(family)
         sbom = json.loads(
-            (directory / (bundle.name + SBOM_SUFFIX)).read_text(encoding="utf-8")
+            (directory / (bundle.name + SBOM_SUFFIX)).read_text(encoding=_UTF8)
         )
         component = sbom.get("metadata", {}).get("component", {})
         if (
