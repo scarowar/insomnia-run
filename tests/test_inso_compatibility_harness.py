@@ -10,6 +10,7 @@ import pytest
 import test_inso_compatibility as compatibility
 
 
+_fixture_port = compatibility._fixture_port
 runtime = compatibility.runtime
 
 

@@ -1191,6 +1191,27 @@ def test_missing_collection_fields_rejected_and_empty_lists_accepted(
 )
 def test_pytest_summary_regex_accepts_non_result_leading_counts(line: str) -> None:
     assert run_bench._PYTEST_SUMMARY_RE.search(line) is not None
+    assert run_bench.parse_pytest_summary(line)["passed"] > 0
+
+
+def test_parse_pytest_summary_skips_non_result_only_lines() -> None:
+    mixed = run_bench.parse_pytest_summary("3 passed in 0.10s\n1 warning in 0.10s")
+    assert mixed["passed"] == 3
+    assert mixed["skipped"] == 0
+    assert mixed["failed"] == 0
+    assert mixed["errors"] == 0
+
+    warning_only = run_bench.parse_pytest_summary("1 warning in 0.10s")
+    assert warning_only["passed"] == 0
+    assert warning_only["skipped"] == 0
+    assert warning_only["failed"] == 0
+    assert warning_only["errors"] == 0
+
+    deselected = run_bench.parse_pytest_summary(
+        "1 failed, 4 passed in 0.80s\n2 deselected in 0.05s"
+    )
+    assert deselected["failed"] == 1
+    assert deselected["passed"] == 4
 
 
 def test_resolve_api_endpoint_rejects_port_zero() -> None:

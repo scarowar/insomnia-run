@@ -758,8 +758,11 @@ def _extract_counts_from_line(line: str) -> dict[str, int] | None:
     match = _PYTEST_SUMMARY_RE.match(line.strip())
     if not match:
         return None
+    matches = _PYTEST_COUNT_RE.findall(match.group(1))
+    if not matches:
+        return None
     counts = {_KEY_PASSED: 0, _KEY_SKIPPED: 0, _KEY_FAILED: 0, _KEY_ERRORS: 0}
-    for num, label in _PYTEST_COUNT_RE.findall(match.group(1)):
+    for num, label in matches:
         key = _KEY_ERRORS if label in ("error", "errors") else label
         counts[key] = int(num)
     return counts
