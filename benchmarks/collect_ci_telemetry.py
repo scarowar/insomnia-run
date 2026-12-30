@@ -10,6 +10,7 @@ import math
 import os
 import re
 import ssl
+import stat
 import sys
 from collections.abc import Callable
 from datetime import datetime
@@ -39,7 +40,8 @@ _KEY_STEPS = "steps"
 _KEY_RUNNER = "runner"
 _UTF8 = "utf-8"
 _REPOS_PREFIX = "/repos/"
-_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_MAX_TS = 1e15
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 
 
 def _has_control_or_space(value: str) -> bool:
@@ -480,9 +482,11 @@ def _finite_float(record: dict[str, Any], key: str) -> float | None:
         return None
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return value if math.isfinite(value) else None
+    if not math.isfinite(value) or abs(value) > _MAX_TS:
+        return None
+    return value
 
 
 def _opt_float(record: dict[str, Any], key: str, fallback: float) -> float:
@@ -495,7 +499,7 @@ def _safe_int(value: Any, default: int = 1) -> int:
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -506,10 +510,18 @@ def _escape_xml_text(value: str) -> str:
 def _job_span_origin(job_records: list[dict[str, Any]]) -> float:
     starts: list[float] = []
     for rec in job_records:
-        for key in (_KEY_CREATED_TS, _KEY_STARTED_TS):
-            ts = _finite_float(rec, key)
-            if ts is not None:
-                starts.append(ts)
+        raw_created = _finite_float(rec, _KEY_CREATED_TS)
+        raw_started = _finite_float(rec, _KEY_STARTED_TS)
+        if raw_created is not None:
+            starts.append(raw_created)
+        if raw_started is not None:
+            starts.append(raw_started)
+        if raw_created is None and raw_started is None:
+            raw_completed = _finite_float(rec, _KEY_COMPLETED_TS)
+            if raw_completed is not None:
+                starts.append(
+                    raw_completed - max(0.0, _opt_float(rec, _KEY_EXEC_S, 0.0))
+                )
         for step in rec.get(_KEY_STEPS) or []:
             s_ts = _finite_float(step, _KEY_START_TS)
             if s_ts is not None:
@@ -520,26 +532,35 @@ def _job_span_origin(job_records: list[dict[str, Any]]) -> float:
 def _job_times(rec: dict[str, Any], origin: float) -> tuple[float, float, float]:
     raw_created = _finite_float(rec, _KEY_CREATED_TS)
     raw_started = _finite_float(rec, _KEY_STARTED_TS)
-    if raw_created is None and raw_started is None:
-        return origin, origin, origin + max(0.0, _opt_float(rec, _KEY_EXEC_S, 0.0))
-    created = raw_created if raw_created is not None else raw_started
-    assert created is not None
-    started = (
-        raw_started
-        if raw_started is not None
-        else created + max(0.0, _opt_float(rec, _KEY_QUEUE_S, 0.0))
-    )
-    completed = _opt_float(
-        rec, _KEY_COMPLETED_TS, started + max(0.0, _opt_float(rec, _KEY_EXEC_S, 0.0))
-    )
+    exec_s = max(0.0, _opt_float(rec, _KEY_EXEC_S, 0.0))
+    if raw_created is not None:
+        created = raw_created
+        started = (
+            raw_started
+            if raw_started is not None
+            else created + max(0.0, _opt_float(rec, _KEY_QUEUE_S, 0.0))
+        )
+    elif raw_started is not None:
+        created = raw_started
+        started = raw_started
+    else:
+        raw_completed = _finite_float(rec, _KEY_COMPLETED_TS)
+        if raw_completed is not None:
+            start = max(origin, raw_completed - exec_s)
+            return start, start, max(start, raw_completed)
+        return origin, origin, origin + exec_s
+    completed = _opt_float(rec, _KEY_COMPLETED_TS, started + exec_s)
     return created, started, max(started, completed)
 
 
-def export_perfetto_trace(job_records: list[dict[str, Any]]) -> dict[str, Any]:
+def export_perfetto_trace(
+    job_records: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
     """Build Chrome/Perfetto trace event JSON separating queue, exec, and steps."""
-    origin = _job_span_origin(job_records)
+    records = job_records or []
+    origin = _job_span_origin(records)
     events: list[dict[str, Any]] = []
-    for tid, rec in enumerate(job_records, start=1):
+    for tid, rec in enumerate(records, start=1):
         pid = _safe_int(rec.get("run_id"), 1)
         job_name = str(rec.get("job", f"job-{tid}"))
         events.append(
@@ -575,7 +596,7 @@ def export_perfetto_trace(job_records: list[dict[str, Any]]) -> dict[str, Any]:
                 "dur": max(0, round((completed - started) * 1_000_000)),
                 "args": {
                     _KEY_RUNNER: rec.get(_KEY_RUNNER, ""),
-                    _KEY_BILLED_MIN_NORM: rec.get(_KEY_BILLED_MIN_NORM, 0),
+                    _KEY_BILLED_MIN_NORM: _opt_float(rec, _KEY_BILLED_MIN_NORM, 0),
                 },
             }
         )
@@ -691,9 +712,22 @@ def _emit_json(data: dict[str, Any], output: Path | None) -> None:
 
 def _emit_text(content: str, output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     fd = os.open(str(output), flags, 0o644)
-    with os.fdopen(fd, "w", encoding=_UTF8) as handle:
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Refusing to write to non-regular file: {output}")
+        os.ftruncate(fd, 0)
+        handle = os.fdopen(fd, "w", encoding=_UTF8)
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
         handle.write(content)
 
 
@@ -733,6 +767,10 @@ def main(argv: list[str] | None = None) -> int:
         base_path=base_path,
         token=token,
     )
+    targets = [p for p in (args.perfetto_out, args.waterfall_out, args.output) if p]
+    for target in targets:
+        if target.is_symlink():
+            raise OSError(f"Refusing to write through symlink: {target}")
     if args.perfetto_out is not None:
         _emit_json(export_perfetto_trace(data["jobs"]), args.perfetto_out)
     if args.waterfall_out is not None:

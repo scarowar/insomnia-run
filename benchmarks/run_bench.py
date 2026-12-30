@@ -141,13 +141,34 @@ def is_comparable(sample: dict[str, Any], suite: str) -> bool:
 def relative_label(
     delta_pct: float, *, deadzone_pct: float = NOISE_DEADZONE_PCT
 ) -> str:
-    if deadzone_pct < 0:
-        raise ValueError("deadzone_pct must be non-negative.")
+    if not math.isfinite(deadzone_pct) or deadzone_pct < 0:
+        raise ValueError("deadzone_pct must be finite and non-negative.")
     if not math.isfinite(delta_pct):
         return _VERDICT_INCONCLUSIVE
     if delta_pct == 0.0 or abs(delta_pct) < deadzone_pct:
         return _LABEL_SAME
     return _VERDICT_FASTER if delta_pct < 0 else _VERDICT_SLOWER
+
+
+def _relative_label_exact(
+    base_median: float,
+    cand_median: float,
+    *,
+    deadzone_pct: float = NOISE_DEADZONE_PCT,
+) -> str:
+    if not math.isfinite(deadzone_pct) or deadzone_pct < 0:
+        raise ValueError("deadzone_pct must be finite and non-negative.")
+    if (
+        not math.isfinite(base_median)
+        or not math.isfinite(cand_median)
+        or base_median == 0
+    ):
+        return _VERDICT_INCONCLUSIVE
+    diff = Decimal(str(cand_median)) - Decimal(str(base_median))
+    abs_pct = abs(diff / Decimal(str(base_median))) * Decimal(100)
+    if diff == 0 or abs_pct < Decimal(str(deadzone_pct)):
+        return _LABEL_SAME
+    return _VERDICT_FASTER if diff < 0 else _VERDICT_SLOWER
 
 
 def _betacf(a: float, b: float, x: float) -> float:
@@ -206,14 +227,23 @@ def welch_t_pvalue(samples_a: list[float], samples_b: list[float]) -> float | No
         math.isfinite(x) for x in samples_b
     ):
         return None
-    scale = max(
+    ref = samples_a[0]
+    max_abs = max(
         max(abs(x) for x in samples_a),
         max(abs(x) for x in samples_b),
     )
-    if scale == 0.0:
+    if max_abs == 0.0:
         return 1.0
-    sa = [x / scale for x in samples_a]
-    sb = [x / scale for x in samples_b]
+    da = [x - ref for x in samples_a]
+    db = [x - ref for x in samples_b]
+    scale = max(
+        max(abs(x) for x in da),
+        max(abs(x) for x in db),
+    )
+    if scale == 0.0 or scale <= 1e-14 * max_abs:
+        return 1.0
+    sa = [x / scale for x in da]
+    sb = [x / scale for x in db]
     mean_a = sum(sa) / na
     mean_b = sum(sb) / nb
     var_a = sum((x - mean_a) ** 2 for x in sa) / (na - 1)
@@ -243,6 +273,20 @@ def compare_ab(
     min_delta_pct: float = 1.0,
 ) -> ComparisonResult:
     if errors_a > 0 or errors_b > 0 or base.n < min_runs or candidate.n < min_runs:
+        return ComparisonResult(delta_pct=0.0, verdict=_VERDICT_INCONCLUSIVE)
+    if not all(
+        math.isfinite(v)
+        for v in (
+            base.median,
+            base.iqr,
+            base.min,
+            base.max,
+            candidate.median,
+            candidate.iqr,
+            candidate.min,
+            candidate.max,
+        )
+    ):
         return ComparisonResult(delta_pct=0.0, verdict=_VERDICT_INCONCLUSIVE)
     if base.median == 0:
         return ComparisonResult(delta_pct=0.0, verdict=_VERDICT_INCONCLUSIVE)
@@ -1047,9 +1091,6 @@ def _run_ab_a1(
         rows.append(
             TableRow(name, sa, sb, errs_a[name], errs_b[name], comp, "importtime")
         )
-        raw_delta_pct = (
-            ((sb.median - sa.median) / sa.median) * 100.0 if sa.median != 0 else 0.0
-        )
         if comp.verdict == _VERDICT_INCONCLUSIVE:
             welch_p: float | None = None
             band: str = _VERDICT_INCONCLUSIVE
@@ -1058,7 +1099,7 @@ def _run_ab_a1(
             band = _LABEL_SAME
         else:
             welch_p = welch_t_pvalue(samples_a[name], samples_b[name])
-            band = relative_label(raw_delta_pct)
+            band = _relative_label_exact(sa.median, sb.median)
         details[name] = {
             "side_a": asdict(sa),
             "side_b": asdict(sb),

@@ -1421,6 +1421,21 @@ def test_relative_label_non_finite_and_deadzone_edges() -> None:
     assert run_bench.relative_label(0.0, deadzone_pct=0.0) == "about the same"
     with pytest.raises(ValueError, match="non-negative"):
         run_bench.relative_label(0.0, deadzone_pct=-1.0)
+    with pytest.raises(ValueError, match="finite"):
+        run_bench.relative_label(0.1, deadzone_pct=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        run_bench.relative_label(0.1, deadzone_pct=float("inf"))
+
+
+def test_welch_shift_invariance_and_compare_ab_non_finite() -> None:
+    shifted = run_bench.welch_t_pvalue(
+        [1e14, 1e14 + 1.0, 1e14 + 2.0],
+        [1e14 + 1.0, 1e14 + 2.0, 1e14 + 3.0],
+    )
+    assert shifted == pytest.approx(0.287864, abs=1e-5)
+    sa = run_bench.summarize_samples([100.0] * 5)
+    nan_summary = run_bench.summarize_samples([float("nan")] * 5)
+    assert run_bench.compare_ab(sa, nan_summary).verdict == "inconclusive"
 
 
 def test_export_perfetto_and_waterfall_edge_cases() -> None:
@@ -1544,6 +1559,89 @@ def test_emit_text_and_json_refuse_symlinks(tmp_path: Path) -> None:
     with pytest.raises(OSError):
         collect_ci_telemetry._emit_json({"a": 1}, link)
     assert victim.read_text(encoding="utf-8") == "keep"
+
+
+def test_emit_text_rejects_fifo_and_closes_fd_on_fdopen_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError):
+        collect_ci_telemetry._emit_text("hi", fifo)
+
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open = os.open
+    real_close = os.close
+
+    def track_open(*args: Any, **kwargs: Any) -> int:
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def track_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def fail_fdopen(*_a: Any, **_kw: Any) -> Any:
+        raise OSError("boom")
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "close", track_close)
+    monkeypatch.setattr(os, "fdopen", fail_fdopen)
+    with pytest.raises(OSError, match="boom"):
+        collect_ci_telemetry._emit_text("data", tmp_path / "out.txt")
+    assert opened
+    assert closed == opened
+
+
+def test_perfetto_and_waterfall_handle_extreme_and_noncharacter_inputs() -> None:
+    import xml.etree.ElementTree as ET
+
+    assert collect_ci_telemetry.export_perfetto_trace(None) == {
+        "displayTimeUnit": "ms",
+        "traceEvents": [],
+    }
+    extreme = [
+        {
+            "run_id": float("inf"),
+            "job": "Extreme\ufffe\uffff",
+            "billed_min_norm": float("nan"),
+            "_created_ts": -1e308,
+            "_started_ts": 1e308,
+            "_completed_ts": 1e308,
+            "steps": [{"name": "s", "exec_s": 1e308}],
+        },
+        {
+            "run_id": 2,
+            "job": "CompletedOnly",
+            "exec_s": 5.0,
+            "_completed_ts": 1_700_000_010.0,
+        },
+        {
+            "run_id": 3,
+            "job": "Later",
+            "queue_s": 0.0,
+            "exec_s": 5.0,
+            "_created_ts": 1_700_000_020.0,
+            "_started_ts": 1_700_000_020.0,
+            "_completed_ts": 1_700_000_025.0,
+        },
+    ]
+    trace = collect_ci_telemetry.export_perfetto_trace(extreme)
+    encoded = json.dumps(trace, allow_nan=False)
+    assert "NaN" not in encoded
+    exec_events = [e for e in trace["traceEvents"] if e.get("cat") == "exec"]
+    assert exec_events[1]["ts"] == 0
+    assert exec_events[2]["ts"] == 15_000_000
+
+    html_out = collect_ci_telemetry.render_waterfall_html({"jobs": extreme})
+    assert "infs" not in html_out
+    svg_start = html_out.index("<svg ")
+    svg_end = html_out.index("</svg>") + len("</svg>")
+    ET.fromstring(html_out[svg_start:svg_end])
 
 
 def test_collect_telemetry_cli_stdout_stays_clean_json(
@@ -1695,6 +1793,10 @@ def test_run_ab_a1_consistency_for_noisy_round_error_and_slower(
     slower = run_seq([80.0] * 5, [100.0] * 5)
     assert slower["comparison"]["verdict"] == "slower"
     assert slower["relative_band"] == "slower"
+
+    exact_five = run_seq([14.0] * 5, [13.3] * 5)
+    assert exact_five["comparison"]["verdict"] == "faster"
+    assert exact_five["relative_band"] == "faster"
 
 
 def test_main_payload_includes_benchmark_version_and_comparable_from(
