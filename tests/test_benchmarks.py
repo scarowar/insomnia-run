@@ -1178,3 +1178,25 @@ def test_missing_collection_fields_rejected_and_empty_lists_accepted(
         token="",
     )
     assert empty["runs_inspected"] == 0
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "1 deselected, 3 passed in 0.42s",
+        "2 xfailed, 5 passed in 1.10s",
+        "1 xpassed, 2 passed in 0.20s",
+        "1 warning, 4 passed in 0.30s",
+    ],
+)
+def test_pytest_summary_regex_accepts_non_result_leading_counts(line: str) -> None:
+    assert run_bench._PYTEST_SUMMARY_RE.search(line) is not None
+
+
+def test_resolve_api_endpoint_rejects_port_zero() -> None:
+    with pytest.raises(ValueError, match="port 0"):
+        collect_ci_telemetry.resolve_api_endpoint(server_url="https://ghes.example:0")
+    with pytest.raises(ValueError, match="port 0"):
+        collect_ci_telemetry.resolve_api_endpoint(
+            api_url="https://ghes.example:0/api/v3"
+        )

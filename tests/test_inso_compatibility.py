@@ -26,24 +26,39 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(scope="module")
-def runtime(tmp_path_factory):
+def _fixture_port():
+    handler = runpy.run_path(str(ROOT / "tests/fixtures/e2e_server.py"))[
+        "FixtureHandler"
+    ]
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_port
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.fixture(scope="module")
+def runtime(tmp_path_factory, _fixture_port):
     binary = Path(BINARY).resolve()
     assert binary.is_file()
     bin_dir = tmp_path_factory.mktemp("inso-bin")
     (bin_dir / "inso").symlink_to(binary)
     (Path.home() / ".cache" / "pkg").mkdir(parents=True, exist_ok=True)
-    handler = runpy.run_path(str(ROOT / "tests/fixtures/e2e_server.py"))[
-        "FixtureHandler"
-    ]
-    server = ThreadingHTTPServer(("127.0.0.1", 8765), handler)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+
+def _rewrite_fixture(tmp_path: Path, name: str, port: int) -> Path:
+    text = (ROOT / "tests/fixtures" / name).read_text(encoding="utf-8")
+    target = tmp_path / name
+    target.write_text(
+        text.replace("http://127.0.0.1:8765", f"http://127.0.0.1:{port}"),
+        encoding="utf-8",
+    )
+    return target
 
 
 @pytest.mark.parametrize(
@@ -86,16 +101,17 @@ def test_real_inso_help_matches_audited_option_inventory(runtime, command, expec
     ],
 )
 def test_real_inso_reports(
-    runtime, tmp_path, command, fixture, identifier, count, failures
+    runtime, _fixture_port, tmp_path, command, fixture, identifier, count, failures
 ):
     junit = tmp_path / "junit.xml"
+    fixture_path = _rewrite_fixture(tmp_path, fixture, _fixture_port)
     args = [
         sys.executable,
         "-m",
         "insomnia_run.main",
         command,
         "-w",
-        str(ROOT / "tests/fixtures" / fixture),
+        str(fixture_path),
         "--env",
         "Test Environment",
         "--output-format",
@@ -149,7 +165,8 @@ def test_real_inso_missing_workspace_is_a_report_failure(runtime, tmp_path):
     assert not payload["complete"]
 
 
-def test_real_inso_iterations_have_unique_ids(runtime):
+def test_real_inso_iterations_have_unique_ids(runtime, _fixture_port, tmp_path):
+    fixture_path = _rewrite_fixture(tmp_path, "passing_suite.yaml", _fixture_port)
     result = subprocess.run(
         [
             sys.executable,
@@ -157,7 +174,7 @@ def test_real_inso_iterations_have_unique_ids(runtime):
             "insomnia_run.main",
             "run-collection",
             "-w",
-            str(ROOT / "tests/fixtures/passing_suite.yaml"),
+            str(fixture_path),
             "--env",
             "Test Environment",
             "--iteration-count",
@@ -178,9 +195,13 @@ def test_real_inso_iterations_have_unique_ids(runtime):
     assert payload["plan_end"] == 6
 
 
-def test_real_inso_assertion_free_collection_is_neutral(runtime, tmp_path):
+def test_real_inso_assertion_free_collection_is_neutral(
+    runtime, _fixture_port, tmp_path
+):
     collection = yaml.safe_load(
-        (ROOT / "tests/fixtures/passing_suite.yaml").read_text()
+        _rewrite_fixture(tmp_path, "passing_suite.yaml", _fixture_port).read_text(
+            encoding="utf-8"
+        )
     )
     collection["collection"] = collection["collection"][:1]
     collection["collection"][0].pop("scripts")
@@ -214,12 +235,14 @@ def test_real_inso_assertion_free_collection_is_neutral(runtime, tmp_path):
     assert "**Result: Passed**" not in result.stdout
 
 
-def test_real_inso_environment_overrides_preserve_occurrences(runtime, tmp_path):
+def test_real_inso_environment_overrides_preserve_occurrences(
+    runtime, _fixture_port, tmp_path
+):
     collection = yaml.safe_load(
-        (ROOT / "tests/fixtures/passing_suite.yaml").read_text()
+        (ROOT / "tests/fixtures/passing_suite.yaml").read_text(encoding="utf-8")
     )
     collection["collection"] = collection["collection"][:1]
-    collection["collection"][0]["url"] = "http://127.0.0.1:8765/headers"
+    collection["collection"][0]["url"] = f"http://127.0.0.1:{_fixture_port}/headers"
     collection["collection"][0]["headers"] = [
         {"name": "X-Override-A", "value": "{{ _.A }}"},
         {"name": "X-Override-B", "value": "{{ _.B }}"},
@@ -267,7 +290,10 @@ insomnia.test('override occurrences retain upstream decoding', () => {
 
 
 @pytest.mark.parametrize("pattern,count", [("returns 200", 1), (".*returns 200.*", 0)])
-def test_real_inso_test_filter_uses_literal_substrings(runtime, pattern, count):
+def test_real_inso_test_filter_uses_literal_substrings(
+    runtime, _fixture_port, tmp_path, pattern, count
+):
+    fixture_path = _rewrite_fixture(tmp_path, "passing_test_suite.yaml", _fixture_port)
     result = subprocess.run(
         [
             sys.executable,
@@ -275,7 +301,7 @@ def test_real_inso_test_filter_uses_literal_substrings(runtime, pattern, count):
             "insomnia_run.main",
             "run-test",
             "-w",
-            str(ROOT / "tests/fixtures/passing_test_suite.yaml"),
+            str(fixture_path),
             "--identifier",
             "Todo API Tests",
             "--env",
@@ -300,7 +326,10 @@ def test_real_inso_test_filter_uses_literal_substrings(runtime, pattern, count):
         assert "**Result: Passed**" not in result.stdout
 
 
-def test_runner_environment_is_not_an_implicit_insomnia_override(runtime):
+def test_runner_environment_is_not_an_implicit_insomnia_override(
+    runtime, _fixture_port, tmp_path
+):
+    fixture_path = _rewrite_fixture(tmp_path, "env_var_test.yaml", _fixture_port)
     result = subprocess.run(
         [
             sys.executable,
@@ -308,7 +337,7 @@ def test_runner_environment_is_not_an_implicit_insomnia_override(runtime):
             "insomnia_run.main",
             "run-collection",
             "-w",
-            str(ROOT / "tests/fixtures/env_var_test.yaml"),
+            str(fixture_path),
             "--env",
             "Test Environment",
             "--output-format",

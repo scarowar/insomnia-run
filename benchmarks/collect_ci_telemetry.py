@@ -66,6 +66,8 @@ def _validate_https_url(raw: str, label: str) -> tuple[str, str, str, int | None
     if parsed.query or parsed.fragment:
         raise ValueError(f"{label} must not contain query or fragment components.")
     port = parsed.port
+    if port == 0:
+        raise ValueError(f"{label} must not use port 0.")
     return parsed.netloc, parsed.hostname.lower(), parsed.path.rstrip("/"), port
 
 

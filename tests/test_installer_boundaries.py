@@ -1469,7 +1469,9 @@ def test_regular_file_closes_fd_on_directory_input(tmp_path):
 
     fd_dir = Path("/proc/self/fd")
     if not fd_dir.is_dir():
-        pytest.skip("/proc/self/fd is required for fd leak check")
+        fd_dir = Path("/dev/fd")
+    if not fd_dir.is_dir():
+        pytest.fail("No fd enumeration directory (/proc/self/fd or /dev/fd) available")
     target = tmp_path / "subdir"
     target.mkdir()
     before = len(os.listdir(fd_dir))
