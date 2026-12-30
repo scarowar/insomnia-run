@@ -215,10 +215,11 @@ def _make_enum(enum_cls: type[Enum]) -> _FieldValidator:
     ) -> Any:
         if isinstance(value, enum_cls):
             return value
-        if isinstance(value, str):
+        if type(value) is str:
             found = by_value.get(value)
             if found is not None:
                 return found
+        if isinstance(value, str):
             try:
                 return enum_cls(value)
             except ValueError:

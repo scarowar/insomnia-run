@@ -439,3 +439,13 @@ def test_in_place_validator_mutation_is_honored():
     with pytest.raises(ValidationError):
         Payload.model_validate({"value": "bad"})
     assert Payload.model_validate({"value": 7}).value == 7
+
+
+def test_enum_validator_accepts_unhashable_str_subclass():
+    class UnhashableStr(str):
+        __hash__ = None
+
+    result = InsoResult.model_validate(
+        {"id": 1, "status": UnhashableStr("PASS"), "description": "ok"}
+    )
+    assert result.status is InsoStatus.PASS
