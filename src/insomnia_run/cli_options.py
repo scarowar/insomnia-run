@@ -128,6 +128,26 @@ _OPTIONS: dict[str, _Option] = {
     "keep_file": _Option("--keep-file", "Keep generated test file", default=False),
 }
 
+_TAIL_OPTIONS: tuple[str, ...] = (
+    "request_timeout",
+    "disable_cert_validation",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "data_folders",
+    "verbose",
+    "execution_timeout",
+    "workflow_url",
+    "output_format",
+    "include_raw_output",
+    "junit_output",
+    "json_output",
+    "markdown_output",
+    "raw_output_file",
+    "redact_value",
+)
+_FLAG_OPTIONS: tuple[str, ...] = ("progress", "annotations")
+
 COLLECTION_OPTIONS: tuple[str, ...] = (
     "working_dir",
     "identifier",
@@ -141,24 +161,9 @@ COLLECTION_OPTIONS: tuple[str, ...] = (
     "iteration_data",
     "env_var",
     "bail",
-    "disable_cert_validation",
-    "https_proxy",
-    "http_proxy",
-    "no_proxy",
-    "data_folders",
-    "verbose",
-    "execution_timeout",
-    "workflow_url",
-    "output_format",
-    "include_raw_output",
-    "junit_output",
-    "json_output",
-    "markdown_output",
-    "raw_output_file",
-    "redact_value",
+    *_TAIL_OPTIONS[1:],
     "capture_response_headers",
-    "progress",
-    "annotations",
+    *_FLAG_OPTIONS,
 )
 
 TEST_OPTIONS: tuple[str, ...] = (
@@ -168,24 +173,8 @@ TEST_OPTIONS: tuple[str, ...] = (
     "test_name_pattern",
     "bail",
     "keep_file",
-    "request_timeout",
-    "disable_cert_validation",
-    "https_proxy",
-    "http_proxy",
-    "no_proxy",
-    "data_folders",
-    "verbose",
-    "execution_timeout",
-    "workflow_url",
-    "output_format",
-    "include_raw_output",
-    "junit_output",
-    "json_output",
-    "markdown_output",
-    "raw_output_file",
-    "redact_value",
-    "progress",
-    "annotations",
+    *_TAIL_OPTIONS,
+    *_FLAG_OPTIONS,
 )
 
 TEST_HELP_OVERRIDES: dict[str, str] = {

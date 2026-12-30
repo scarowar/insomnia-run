@@ -1096,14 +1096,14 @@ def test_read_action_report_rejects_same_size_tampering_and_oserror(
             assert loaded is report
 
     json_file.write_bytes(valid.encode("utf-8"))
-    orig_read_regular_bytes = action_runtime._read_regular_bytes
+    orig_read_regular_bytes = action_runtime.read_regular_bytes
 
     def fail_read(path, *args, **kwargs):
         if path == json_file:
             raise PermissionError("EACCES")
         return orig_read_regular_bytes(path, *args, **kwargs)
 
-    monkeypatch.setattr(action_runtime, "_read_regular_bytes", fail_read)
+    monkeypatch.setattr(action_runtime, "read_regular_bytes", fail_read)
     loaded, _, _, code = action_runtime._read_action_report(
         {}, tmp_path, 0, outcome=outcome
     )
@@ -1172,7 +1172,7 @@ def test_read_action_report_enforces_regular_file_and_raw_output_guards(tmp_path
 
         def _read_fifo() -> None:
             try:
-                action_runtime._read_regular_bytes(json_file)
+                action_runtime.read_regular_bytes(json_file)
             except BaseException as exc:
                 fifo_error.append(exc)
 
@@ -1259,3 +1259,45 @@ def test_non_regular_markdown_and_junit_fail_closed(tmp_path):
     )
     assert copy_code == 2
     assert not dest.exists()
+
+
+def test_disabled_junit_and_output_format_skip_optional_outputs(tmp_path, monkeypatch):
+    from insomnia_run.engine import RunOutcome
+    from insomnia_run.models import InsoResult, InsoRunReport, InsoStatus
+
+    report = InsoRunReport(
+        plan_end=1,
+        results=[InsoResult(id=1, status=InsoStatus.PASS, description="ok")],
+    )
+    output_file = tmp_path / "github_output"
+    summary_file = tmp_path / "summary.md"
+    seen_reporting = []
+
+    def fake_execute(options, reporting, **_kwargs):
+        seen_reporting.append(reporting)
+        report_dir = Path(reporting.json_output).parent
+        payload = report.model_dump_json(indent=2, exclude={"raw_output"}) + "\n"
+        (report_dir / "report.json").write_text(payload, encoding="utf-8")
+        (report_dir / "report.md").write_text("# report\n", encoding="utf-8")
+        return RunOutcome(0, True, report=report, json_payload=payload)
+
+    monkeypatch.setattr(action_runtime, "execute_run", fake_execute)
+    code = action_runtime.run_action(
+        {
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(output_file),
+            "GITHUB_STEP_SUMMARY": str(summary_file),
+            "COMMAND": "collection",
+            "WORKING_DIR": str(tmp_path),
+            "JUNIT_REPORT": "false",
+            "OUTPUT_FORMAT": "",
+            "INCLUDE_RAW_OUTPUT": "false",
+        }
+    )
+    assert code == 0
+    assert seen_reporting[0].junit_output is None
+    assert seen_reporting[0].raw_output_file is None
+    outputs = output_file.read_text(encoding="utf-8")
+    assert "junit-file<<" in outputs
+    assert "\n\n" in outputs
+    assert '"schema_version"' not in outputs

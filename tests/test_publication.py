@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from insomnia_run.privacy import failure_annotations
 from insomnia_run.publication import (
     COMMENT_WARNING,
     ApiResponse,
@@ -16,7 +17,6 @@ from insomnia_run.publication import (
     CommentScope,
     artifact_upload_supported,
     comment_marker,
-    failure_annotations,
     github_api_url,
     publish_pr_comment,
 )
@@ -2079,3 +2079,24 @@ def test_pooled_transport_close_drains_all_connections_on_error():
 
     assert set(closed) == {"a", "b", "c"}
     assert transport._conns == {}
+
+
+def test_pool_skips_reused_get_retry_when_deadline_expired(monkeypatch):
+    first_conn = FakeConnection([FakeClientResponse(200, b'{"ok":true}')])
+    calls = []
+
+    def make_conn(target, proxy, cert_file=None, cert_dir=None):
+        calls.append(target)
+        return first_conn
+
+    clock = iter([100.0, 101.0, 117.0])
+    monkeypatch.setattr(publication.time, "monotonic", lambda: next(clock))
+    pool = publication._PooledHttpsTransport(timeout=15.0)
+    monkeypatch.setattr(pool, "_open_connection", make_conn)
+    with pool:
+        pool("GET", "https://api.github.com/warm", {}, None)
+        first_conn.error = ConnectionResetError("dropped after budget")
+        with pytest.raises(ConnectionResetError):
+            pool("GET", "https://api.github.com/read", {}, None)
+    assert len(calls) == 1
+    assert first_conn.closed

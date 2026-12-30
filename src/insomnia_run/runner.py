@@ -1,6 +1,6 @@
 import os
 import signal
-import stat
+from collections import deque
 from collections.abc import Callable, Mapping
 from pathlib import Path
 import re
@@ -28,6 +28,7 @@ from .privacy import (
     extract_env_var_secrets,
     proxy_credentials,
 )
+from .report_files import read_regular_bytes
 
 _MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 _MAX_NATIVE_REPORT_BYTES = 32 * 1024 * 1024
@@ -38,6 +39,7 @@ _HTTP_PROXY_ATTR: Final = "http_proxy"
 _HTTPS_PROXY_ATTR: Final = "https_proxy"
 _MIN_CAPABILITY_PROBE_TIMEOUT = 1
 _MAX_CAPABILITY_PROBE_TIMEOUT = 3600
+_MSG_LEGACY_VERBOSE = "Legacy run-test does not support --verbose because script logs can spoof TAP results."
 _RUNTIME_ENVIRONMENT = frozenset(
     {
         "PATH",
@@ -428,28 +430,12 @@ class InsoRunner:
     @staticmethod
     def _native_report(path: Path, options: InsoCollectionOptions) -> InsoRunReport:
         try:
-            flags = (
-                os.O_RDONLY
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_NONBLOCK", 0)
+            raw = read_regular_bytes(
+                path,
+                max_bytes=_MAX_NATIVE_REPORT_BYTES,
+                require_owner=True,
+                label="Native report",
             )
-            fd = os.open(path, flags)
-            try:
-                stream = os.fdopen(fd, "rb")
-            except BaseException:
-                os.close(fd)
-                raise
-            with stream:
-                file_stat = os.fstat(stream.fileno())
-                if not stat.S_ISREG(file_stat.st_mode):
-                    raise ValueError("Native report must be a regular file.")
-                if hasattr(os, "getuid") and file_stat.st_uid != os.getuid():
-                    raise ValueError("Native report owner mismatch.")
-                if file_stat.st_size > _MAX_NATIVE_REPORT_BYTES:
-                    raise ValueError("Native report is too large.")
-                raw = stream.read(_MAX_NATIVE_REPORT_BYTES + 1)
-                if len(raw) > _MAX_NATIVE_REPORT_BYTES:
-                    raise ValueError("Native report is too large.")
             return parse_native_report(
                 raw.decode(_UTF8),
                 capture_headers=options.capture_response_headers,
@@ -530,13 +516,13 @@ class InsoRunner:
         redactor = (
             Redactor((*self._redactor.values, *missing)) if missing else self._redactor
         )
-        lines = [
-            line.strip()
-            for line in redactor.redact(result.stderr).splitlines()
-            if line.strip()
-        ]
+        tail: deque[str] = deque(maxlen=6)
+        for raw_line in redactor.redact(result.stderr).splitlines():
+            stripped = raw_line.strip()
+            if stripped:
+                tail.append(stripped)
         diagnostic = (
-            "\n".join(lines[-6:]).encode(_UTF8)[-2048:].decode(_UTF8, errors="ignore")
+            "\n".join(tail).encode(_UTF8)[-2048:].decode(_UTF8, errors="ignore")
         )
         message = f"Inso CLI exited with code {result.returncode}."
         return message + ("\n" + diagnostic if diagnostic else "")
@@ -649,9 +635,7 @@ class InsoRunner:
 
     def run_test(self, options: InsoTestOptions) -> InsoRunReport:
         if options.verbose:
-            raise InsoConfigurationError(
-                "Legacy run-test does not support --verbose because script logs can spoof TAP results."
-            )
+            raise InsoConfigurationError(_MSG_LEGACY_VERBOSE)
         cmd = self._base_cmd(RunType.TEST, options.working_dir)
         self._apply_common_options(cmd, options)
         self._apply_test_options(cmd, options)

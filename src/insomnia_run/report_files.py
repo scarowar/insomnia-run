@@ -141,3 +141,33 @@ def private_capture_directory(*, parent: Path | None = None) -> Iterator[Path]:
         path = Path(directory)
         path.chmod(0o700)
         yield path
+
+
+def read_regular_bytes(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    require_owner: bool = False,
+    label: str = "Report file",
+) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        file_stat = os.fstat(stream.fileno())
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError(f"{label} must be a regular file.")
+        if require_owner and hasattr(os, "getuid") and file_stat.st_uid != os.getuid():
+            raise ValueError(f"{label} owner mismatch.")
+        if max_bytes is None:
+            return stream.read()
+        if file_stat.st_size > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size.")
+        data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size.")
+        return data

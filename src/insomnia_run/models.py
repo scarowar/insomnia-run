@@ -1,47 +1,15 @@
 from collections.abc import Callable, Mapping
-from copy import copy as shallow_copy
-from copy import deepcopy
-from dataclasses import MISSING, dataclass, field, fields, is_dataclass
+from copy import copy as shallow_copy, deepcopy
+from dataclasses import MISSING, dataclass, field, fields
 from enum import Enum
 import json
 import math
-import re
-from types import UnionType
-from typing import (
-    Any,
-    ClassVar,
-    Final,
-    Literal,
-    Optional,
-    TypeVar,
-    Union,
-    get_args,
-    get_origin,
-    get_type_hints,
-)
+from typing import Any, ClassVar, Final, Literal, Optional, TypeVar
 
-from .cli_options import MAX_EXECUTION_TIMEOUT
+from .cli_options import MAX_EXECUTION_TIMEOUT, _ASCII_INT_RE
 
 _T = TypeVar("_T", bound="DataModel")
 _MISSING = object()
-_ASCII_INT_RE = re.compile(r"\A[+-]?\d+\Z", re.ASCII)
-
-_TYPE_STR = "string"
-_TYPE_INT = "integer"
-_TYPE_OBJ = "object"
-_TYPE_NULL = "null"
-_TYPE_MAP = {
-    int: _TYPE_INT,
-    str: _TYPE_STR,
-    bool: "boolean",
-    float: "number",
-    type(None): _TYPE_NULL,
-}
-_NONNEG_FIELDS = frozenset({"duration_seconds", "iteration"})
-_KEY_TYPE = "type"
-_KEY_TITLE = "title"
-_KEY_DEFAULT = "default"
-_KEY_REF = "$ref"
 _MSG_STR = "Input should be a valid string"
 _MSG_INT = "Input should be a valid integer"
 _MSG_NONNEG_NUM = "Input should be a finite number greater than or equal to 0"
@@ -53,27 +21,9 @@ _KIND_PROTOCOL: Final = "protocol"
 _RUN_ERROR_KINDS = frozenset({"execution", "timeout", _KIND_PROTOCOL})
 _SOURCE_NATIVE: Final = "native"
 _REPORT_SOURCES = frozenset({_SOURCE_NATIVE, "tap"})
-_REPORT_DEFS_ORDER = (
-    "InsoResult",
-    "InsoStatus",
-    "RequestExecution",
-    "RunError",
-    "RunType",
-)
 
 _FieldValidator = Callable[[Any, tuple[str | int, ...], list[dict[str, Any]]], Any]
-_FieldPlan = tuple[str, Any, Any, _FieldValidator | None, tuple[str]]
-_ExtraValidator = tuple[str, _FieldValidator, tuple[str]]
 _FIELD_CACHE: dict[type, tuple[Any, ...]] = {}
-_PLAN_CACHE: dict[
-    type,
-    tuple[
-        Mapping[str, _FieldValidator],
-        dict[str, _FieldValidator],
-        tuple[_FieldPlan, ...],
-        tuple[_ExtraValidator, ...],
-    ],
-] = {}
 
 
 def _dataclass_fields(cls: type) -> tuple[Any, ...]:
@@ -82,34 +32,6 @@ def _dataclass_fields(cls: type) -> tuple[Any, ...]:
         cached = fields(cls)
         _FIELD_CACHE[cls] = cached
     return cached
-
-
-def _class_plan(
-    cls: type[Any],
-) -> tuple[tuple[_FieldPlan, ...], tuple[_ExtraValidator, ...]]:
-    validators = cls._validators
-    cached = _PLAN_CACHE.get(cls)
-    if cached is not None and cached[0] is validators and cached[1] == validators:
-        return cached[2], cached[3]
-    flds = _dataclass_fields(cls)
-    field_names = {item.name for item in flds}
-    plan = tuple(
-        (
-            item.name,
-            item.default,
-            item.default_factory,
-            validators.get(item.name),
-            (item.name,),
-        )
-        for item in flds
-    )
-    extra = tuple(
-        (name, validator, (name,))
-        for name, validator in validators.items()
-        if name not in field_names
-    )
-    _PLAN_CACHE[cls] = (validators, dict(validators), plan, extra)
-    return plan, extra
 
 
 class ValidationError(ValueError):
@@ -155,18 +77,11 @@ def _dump_value(value: Any) -> Any:
 
 
 def _opt(validator: _FieldValidator) -> _FieldValidator:
-    def _validate(
-        value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
-    ) -> Any:
-        return None if value is None else validator(value, loc, errors)
-
-    return _validate
+    return lambda v, loc, errs: None if v is None else validator(v, loc, errs)
 
 
 def _to_strict_int(value: Any) -> Optional[int]:
-    if type(value) is int:
-        return value
-    if isinstance(value, int) and not isinstance(value, bool):
+    if type(value) is int or (isinstance(value, int) and not isinstance(value, bool)):
         return value
     if type(value) is float and math.isfinite(value) and value.is_integer():
         return int(value)
@@ -176,9 +91,7 @@ def _to_strict_int(value: Any) -> Optional[int]:
 def _strict_int(
     value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
 ) -> int:
-    if type(value) is int:
-        return value
-    parsed = _to_strict_int(value)
+    parsed = value if type(value) is int else _to_strict_int(value)
     if parsed is not None:
         return parsed
     errors.append(_make_error(loc, _MSG_INT, "int_type"))
@@ -200,16 +113,19 @@ def _nonneg_strict_int(
     return parsed
 
 
-def _parse_option_int_value(
+def _coerce_option_int(
     value: Any,
     loc: tuple[str | int, ...],
     errors: list[dict[str, Any]],
+    *,
+    minimum: int,
+    maximum: int | None = None,
 ) -> Optional[int]:
     if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    if isinstance(value, str) and _ASCII_INT_RE.fullmatch(value) is not None:
+        parsed: int = value
+    elif isinstance(value, str) and _ASCII_INT_RE.fullmatch(value) is not None:
         try:
-            return int(value)
+            parsed = int(value)
         except ValueError:
             errors.append(
                 _make_error(
@@ -219,29 +135,18 @@ def _parse_option_int_value(
                 )
             )
             return None
-    errors.append(_make_error(loc, _MSG_INT, "int_parsing"))
-    return None
-
-
-def _coerce_option_int(
-    value: Any,
-    loc: tuple[str | int, ...],
-    errors: list[dict[str, Any]],
-    *,
-    minimum: int,
-    maximum: int | None = None,
-) -> Optional[int]:
-    parsed = _parse_option_int_value(value, loc, errors)
-    if parsed is None:
+    else:
+        errors.append(_make_error(loc, _MSG_INT, "int_parsing"))
         return None
     if parsed < minimum:
-        err_type = "greater_than" if minimum == 1 else _ERR_GTE
         msg = (
             "Input should be greater than 0"
             if minimum == 1
             else "Input should be greater than or equal to 0"
         )
-        errors.append(_make_error(loc, msg, err_type))
+        errors.append(
+            _make_error(loc, msg, "greater_than" if minimum == 1 else _ERR_GTE)
+        )
         return None
     if maximum is not None and parsed > maximum:
         errors.append(
@@ -256,9 +161,7 @@ def _coerce_option_int(
 
 
 def _make_option_int(minimum: int) -> _FieldValidator:
-    return _opt(
-        lambda val, loc, errs: _coerce_option_int(val, loc, errs, minimum=minimum)
-    )
+    return _opt(lambda v, loc, e: _coerce_option_int(v, loc, e, minimum=minimum))
 
 
 def _req_positive_option_int(
@@ -273,8 +176,6 @@ def _req_positive_option_int(
 def _strict_str(
     value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
 ) -> str:
-    if type(value) is str:
-        return value
     if isinstance(value, str):
         return value
     errors.append(_make_error(loc, _MSG_STR, _ERR_STR))
@@ -309,30 +210,22 @@ def _nonneg_float(
     return number + 0.0
 
 
-def _try_enum_value(enum_cls: type[Enum], by_value: dict[Any, Enum], value: Any) -> Any:
-    if type(value) is enum_cls or isinstance(value, enum_cls):
-        return value
-    if type(value) is str:
-        found = by_value.get(value)
-        if found is not None:
-            return found
-    if isinstance(value, str):
-        try:
-            return enum_cls(value)
-        except ValueError:
-            return _MISSING
-    return _MISSING
-
-
 def _make_enum(enum_cls: type[Enum]) -> _FieldValidator:
     by_value = {member.value: member for member in enum_cls.__members__.values()}
 
     def _validate(
         value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
     ) -> Any:
-        resolved = _try_enum_value(enum_cls, by_value, value)
-        if resolved is not _MISSING:
-            return resolved
+        if isinstance(value, enum_cls):
+            return value
+        if isinstance(value, str):
+            found = by_value.get(value)
+            if found is not None:
+                return found
+            try:
+                return enum_cls(value)
+            except ValueError:
+                pass
         errors.append(
             _make_error(loc, f"Input should be a valid {enum_cls.__name__}", "enum")
         )
@@ -371,10 +264,9 @@ def _str_list(
         errors.append(_make_error(loc, "Input should be a valid list", "list_type"))
         return []
     result: list[str] = []
-    append = result.append
     for index, item in enumerate(value):
         if isinstance(item, str):
-            append(item)
+            result.append(item)
         else:
             errors.append(_make_error((*loc, index), _MSG_STR, _ERR_STR))
     return result
@@ -383,12 +275,11 @@ def _str_list(
 def _str_dict(
     value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
 ) -> dict[str, str]:
-    if type(value) is dict:
-        if not value or all(
-            type(k) is str and type(v) is str for k, v in value.items()
-        ):
-            return dict(value)
-    elif not isinstance(value, dict):
+    if type(value) is dict and (
+        not value or all(type(k) is str and type(v) is str for k, v in value.items())
+    ):
+        return dict(value)
+    if not isinstance(value, dict):
         errors.append(
             _make_error(loc, "Input should be a valid dictionary", "dict_type")
         )
@@ -435,12 +326,10 @@ def _make_model_list(model_cls: type[Any]) -> _FieldValidator:
         if not isinstance(value, list):
             errors.append(_make_error(loc, "Input should be a valid list", "list_type"))
             return []
-        validate = model_cls.model_validate
         result: list[Any] = []
-        append = result.append
         for index, item in enumerate(value):
             try:
-                append(validate(item))
+                result.append(model_cls.model_validate(item))
             except ValidationError as exc:
                 _append_nested_errors(exc, (*loc, index), errors)
         return result
@@ -470,22 +359,6 @@ _OPT_NONNEG_FLOAT = _opt(_nonneg_float)
 _OPT_STR_LIST = _opt(_str_list)
 
 
-@dataclass(frozen=True)
-class _FieldInfo:
-    annotation: Any
-
-
-class _ModelFieldsDescriptor:
-    def __get__(self, instance: Any, owner: type[Any]) -> Any:
-        _ = instance
-        if not is_dataclass(owner):
-            return self
-        return {
-            item.name: _FieldInfo(annotation=item.type)
-            for item in _dataclass_fields(owner)
-        }
-
-
 def _resolve_missing(
     default: Any,
     factory: Any,
@@ -500,145 +373,40 @@ def _resolve_missing(
     return _MISSING
 
 
-def _title(name: str) -> str:
-    return name.replace("_", " ").title()
-
-
-def _literal_schema(args: tuple[Any, ...]) -> dict[str, Any]:
-    if len(args) == 1:
-        return {"const": args[0], _KEY_TYPE: _TYPE_MAP[type(args[0])]}
-    arg_types = {_TYPE_MAP.get(type(arg)) for arg in args}
-    spec: dict[str, Any] = {"enum": list(args)}
-    if len(arg_types) == 1 and None not in arg_types:
-        spec[_KEY_TYPE] = next(iter(arg_types))
-    return spec
-
-
-def _def_schema(tp: type[Any], defs: dict[str, Any]) -> dict[str, Any]:
-    name = tp.__name__
-    if issubclass(tp, Enum):
-        if name not in defs:
-            defs[name] = {
-                "enum": [m.value for m in tp],
-                _KEY_TITLE: name,
-                _KEY_TYPE: _TYPE_STR,
-            }
-        return {_KEY_REF: f"#/$defs/{name}"}
-    if name not in defs:
-        defs[name] = {}
-        defs[name] = _object_schema(tp, defs)
-    return {_KEY_REF: f"#/$defs/{name}"}
-
-
-def _union_schema(
-    args: tuple[Any, ...], defs: dict[str, Any], field_name: str
-) -> dict[str, Any]:
-    branches = [
-        _schema_for_type(arg, defs, field_name) for arg in args if arg is not type(None)
-    ]
-    if type(None) in args:
-        branches.append({_KEY_TYPE: _TYPE_NULL})
-    return {"anyOf": branches}
-
-
-def _schema_for_type(tp: Any, defs: dict[str, Any], field_name: str) -> dict[str, Any]:
-    if tp in _TYPE_MAP:
-        spec: dict[str, Any] = {_KEY_TYPE: _TYPE_MAP[tp]}
-        if field_name in _NONNEG_FIELDS and tp in (int, float):
-            spec["minimum"] = 0
-        return spec
-    origin = get_origin(tp)
-    if origin is Literal:
-        return _literal_schema(get_args(tp))
-    if origin in (Union, UnionType):
-        return _union_schema(get_args(tp), defs, field_name)
-    if origin is list:
-        return {
-            "items": _schema_for_type(get_args(tp)[0], defs, ""),
-            _KEY_TYPE: "array",
-        }
-    if origin is dict:
-        return {
-            "additionalProperties": _schema_for_type(get_args(tp)[1], defs, ""),
-            _KEY_TYPE: _TYPE_OBJ,
-        }
-    if isinstance(tp, type) and issubclass(tp, (Enum, DataModel)):
-        return _def_schema(tp, defs)
-    raise TypeError(f"Unsupported schema annotation: {tp!r}")
-
-
-def _is_ref_schema(spec: dict[str, Any]) -> bool:
-    if _KEY_REF in spec:
-        return True
-    branches = spec.get("anyOf")
-    return (
-        isinstance(branches, list)
-        and len(branches) == 2
-        and branches[1] == {_KEY_TYPE: _TYPE_NULL}
-        and _KEY_REF in branches[0]
-    )
-
-
-def _schema_for_field(
-    item: Any, field_type: Any, defs: dict[str, Any]
-) -> dict[str, Any]:
-    spec = _schema_for_type(field_type, defs, item.name)
-    if not _is_ref_schema(spec):
-        spec[_KEY_TITLE] = _title(item.name)
-    if item.default is not MISSING:
-        spec[_KEY_DEFAULT] = (
-            item.default.value if isinstance(item.default, Enum) else item.default
-        )
-    return spec
-
-
-def _object_schema(cls: type[Any], defs: dict[str, Any]) -> dict[str, Any]:
-    flds = _dataclass_fields(cls)
-    hints = get_type_hints(cls, localns={cls.__name__: cls})
-    return {
-        "properties": {
-            item.name: _schema_for_field(item, hints.get(item.name, item.type), defs)
-            for item in flds
-        },
-        "required": [
-            item.name
-            for item in flds
-            if item.default is MISSING and item.default_factory is MISSING
-        ],
-        _KEY_TITLE: cls.__name__,
-        _KEY_TYPE: _TYPE_OBJ,
-    }
+def _apply_validated(
+    instance: Any, name: str, raw: Any, val: Any, *, in_place: bool
+) -> None:
+    if val is raw:
+        return
+    if in_place and type(raw) is dict and type(val) is dict:
+        raw.clear()
+        raw.update(val)
+    elif in_place and type(raw) is list and type(val) is list:
+        raw[:] = val
+    else:
+        object.__setattr__(instance, name, val)
 
 
 @dataclass(kw_only=True)
 class DataModel:
     __slots__ = ()
-    model_fields: ClassVar[_ModelFieldsDescriptor] = _ModelFieldsDescriptor()
     _validators: ClassVar[Mapping[str, _FieldValidator]] = {}
 
     def __post_init__(self) -> None:
-        if not self._validators:
+        validators = self._validators
+        if not validators:
             return
         errors: list[dict[str, Any]] = []
         updates: list[tuple[str, Any]] = []
-        plan, extra = _class_plan(type(self))
-        for name, _, _, validator, loc in plan:
-            if validator is None:
-                continue
+        for name, validator in validators.items():
             raw = getattr(self, name)
-            validated = validator(raw, loc, errors)
-            if validated is not raw:
-                updates.append((name, validated))
-        for name, validator, loc in extra:
-            raw = getattr(self, name)
-            validated = validator(raw, loc, errors)
+            validated = validator(raw, (name,), errors)
             if validated is not raw:
                 updates.append((name, validated))
         if errors:
             raise ValidationError(errors)
-        setattr_ = object.__setattr__
         for name, val in updates:
-            setattr_(self, name, val)
+            object.__setattr__(self, name, val)
 
     def model_dump(self, *, exclude: set[str] | None = None) -> dict[str, Any]:
         excluded = exclude or set()
@@ -690,40 +458,64 @@ class DataModel:
                 object.__setattr__(cloned, key, val)
         return cloned
 
-    @staticmethod
-    def _apply_revalidated(
-        instance: Any, name: str, raw: Any, val: Any, *, in_place: bool
-    ) -> None:
-        if val is raw:
-            return
-        if in_place and type(raw) is dict and type(val) is dict:
-            raw.clear()
-            raw.update(val)
-        elif in_place and type(raw) is list and type(val) is list:
-            raw[:] = val
-        else:
-            object.__setattr__(instance, name, val)
-
     @classmethod
-    def _revalidate_instance(cls: type[_T], data: _T) -> _T:
+    def model_validate(cls: type[_T], data: Any) -> _T:
         errors: list[dict[str, Any]] = []
-        pending: list[tuple[str, Any, Any]] = []
-        raw_counts: dict[int, int] = {}
-        plan, _ = _class_plan(type(data))
+        if isinstance(data, cls):
+            return cls._clone_and_validate(data, errors)
+        if not isinstance(data, Mapping):
+            raise ValidationError(
+                [_make_error((), "Input should be a valid dictionary", "model_type")]
+            )
+        instance = object.__new__(cls)
+        validators = cls._validators
         try:
-            instance = deepcopy(data)
-            for name, default, factory, validator, loc in plan:
-                raw = getattr(instance, name, _MISSING)
+            for item in _dataclass_fields(cls):
+                raw = data.get(item.name, _MISSING)
                 if raw is _MISSING:
-                    val = _resolve_missing(default, factory, loc, errors)
+                    val = _resolve_missing(
+                        item.default, item.default_factory, (item.name,), errors
+                    )
                     if val is _MISSING:
                         continue
-                    object.__setattr__(instance, name, val)
-                elif validator is not None:
-                    val = validator(raw, loc, errors)
-                    pending.append((name, raw, val))
-                    raw_id = id(raw)
-                    raw_counts[raw_id] = raw_counts.get(raw_id, 0) + 1
+                else:
+                    validator = validators.get(item.name)
+                    val = (
+                        raw
+                        if validator is None
+                        else validator(raw, (item.name,), errors)
+                    )
+                object.__setattr__(instance, item.name, val)
+        except RecursionError as exc:
+            raise ValidationError(
+                [_make_error((), _MSG_NESTING_LIMIT, _ERR_RECURSION)]
+            ) from exc
+        if errors:
+            raise ValidationError(errors)
+        return instance
+
+    @classmethod
+    def _clone_and_validate(
+        cls: type[_T], data: _T, errors: list[dict[str, Any]]
+    ) -> _T:
+        pending: list[tuple[str, Any, Any]] = []
+        raw_counts: dict[int, int] = {}
+        validators = type(data)._validators
+        try:
+            instance = deepcopy(data)
+            for item in _dataclass_fields(type(data)):
+                raw = getattr(instance, item.name, _MISSING)
+                if raw is _MISSING:
+                    val = _resolve_missing(
+                        item.default, item.default_factory, (item.name,), errors
+                    )
+                    if val is not _MISSING:
+                        object.__setattr__(instance, item.name, val)
+                elif (validator := validators.get(item.name)) is not None:
+                    pending.append(
+                        (item.name, raw, validator(raw, (item.name,), errors))
+                    )
+                    raw_counts[id(raw)] = raw_counts.get(id(raw), 0) + 1
         except RecursionError as exc:
             raise ValidationError(
                 [_make_error((), _MSG_NESTING_LIMIT, _ERR_RECURSION)]
@@ -731,42 +523,9 @@ class DataModel:
         if errors:
             raise ValidationError(errors)
         for name, raw, val in pending:
-            cls._apply_revalidated(
+            _apply_validated(
                 instance, name, raw, val, in_place=raw_counts[id(raw)] == 1
             )
-        return instance
-
-    @classmethod
-    def model_validate(cls: type[_T], data: Any) -> _T:
-        if isinstance(data, cls):
-            return cls._revalidate_instance(data)
-        if type(data) is not dict and not isinstance(data, Mapping):
-            raise ValidationError(
-                [_make_error((), "Input should be a valid dictionary", "model_type")]
-            )
-        errors: list[dict[str, Any]] = []
-        instance = object.__new__(cls)
-        setattr_ = object.__setattr__
-        get_ = data.get
-        plan, _ = _class_plan(cls)
-        try:
-            for name, default, factory, validator, loc in plan:
-                raw = get_(name, _MISSING)
-                if raw is _MISSING:
-                    val = _resolve_missing(default, factory, loc, errors)
-                    if val is _MISSING:
-                        continue
-                elif validator is not None:
-                    val = validator(raw, loc, errors)
-                else:
-                    val = raw
-                setattr_(instance, name, val)
-        except RecursionError as exc:
-            raise ValidationError(
-                [_make_error((), _MSG_NESTING_LIMIT, _ERR_RECURSION)]
-            ) from exc
-        if errors:
-            raise ValidationError(errors)
         return instance
 
     @classmethod
@@ -884,15 +643,6 @@ class InsoRunReport(DataModel):
         "run_error": _make_opt_model(RunError),
     }
 
-    @classmethod
-    def model_json_schema(cls) -> dict[str, Any]:
-        defs: dict[str, Any] = {}
-        root = _object_schema(cls, defs)
-        ordered = {k: defs[k] for k in _REPORT_DEFS_ORDER if k in defs}
-        for key, value in defs.items():
-            ordered.setdefault(key, value)
-        return {"$defs": ordered, **root}
-
     @property
     def request_count(self) -> Optional[int]:
         return len(self.executions) if self.source == _SOURCE_NATIVE else None
@@ -929,9 +679,11 @@ class InsoRunReport(DataModel):
 
     @property
     def success_rate(self) -> float:
-        if self.total_tests == 0:
-            return 0.0
-        return (self.passed_count / self.total_tests) * 100.0
+        return (
+            0.0
+            if self.total_tests == 0
+            else (self.passed_count / self.total_tests) * 100.0
+        )
 
 
 _COMMON_OPTION_VALIDATORS: dict[str, _FieldValidator] = {

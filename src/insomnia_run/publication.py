@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -13,10 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeGuard
 from urllib.parse import unquote, urlsplit
 
-from .privacy import (
-    escape_workflow_command,
-    failure_annotations as failure_annotations,
-)
+from .privacy import escape_workflow_command
 
 if TYPE_CHECKING:
     import ssl
@@ -216,16 +214,7 @@ class _ProxySpec:
     auth_header: str | None = field(default=None, repr=False)
 
 
-@dataclass(frozen=True)
-class _PoolKey:
-    scheme: str
-    host: str
-    port: int
-    proxy_host: str | None
-    proxy_port: int | None
-    proxy_auth_digest: str
-    cert_file: str | None
-    cert_dir: str | None
+_PoolKey = tuple[str, str, int, str | None, int | None, str, str | None, str | None]
 
 
 def _has_control_chars(value: str) -> bool:
@@ -555,7 +544,7 @@ class _PooledHttpsTransport:
             if proxy is not None and proxy.auth_header
             else ""
         )
-        return _PoolKey(
+        return (
             target.scheme,
             target.host.lower(),
             target.port,
@@ -605,6 +594,7 @@ class _PooledHttpsTransport:
         key = self._pool_key(target, proxy, cert_file, cert_dir)
         upper_method = method.upper()
 
+        deadline = time.monotonic() + self._timeout
         conn = self._conns.pop(key, None)
         reused = conn is not None
         if conn is None:
@@ -622,7 +612,10 @@ class _PooledHttpsTransport:
                 conn, upper_method, target, clean_headers, body
             )
         except retryable:
-            if not (reused and upper_method in _IDEMPOTENT_METHODS):
+            if (
+                not (reused and upper_method in _IDEMPOTENT_METHODS)
+                or time.monotonic() >= deadline
+            ):
                 raise
             conn = self._open_connection(target, proxy, cert_file, cert_dir)
             result, reusable = self._try_exchange(
@@ -660,21 +653,31 @@ def _login(value: object) -> str:
     return str(value.get("login", "")).lower() if isinstance(value, dict) else ""
 
 
+def _matches_repo_identity(
+    repo: object,
+    repository_id: object,
+    full_name: str,
+    *,
+    id_key: str = "id",
+    name_key: str = _FIELD_FULL_NAME,
+) -> bool:
+    return (
+        isinstance(repo, dict)
+        and _positive_int(repository_id)
+        and _positive_int(repo.get(id_key))
+        and repo[id_key] == repository_id
+        and str(repo.get(name_key, "")).lower() == full_name.lower()
+    )
+
+
 def _trusted_pr(pull: object, repository: str, repository_id: object) -> bool:
     if not isinstance(pull, dict) or _login(pull.get("user")) in _DEPENDABOT:
-        return False
-    if not _positive_int(repository_id):
         return False
     # A workflow repository can itself be a fork; require identity, not ancestry.
     for side in ("head", "base"):
         branch = pull.get(side)
         repo = branch.get("repo") if isinstance(branch, dict) else None
-        if (
-            not isinstance(repo, dict)
-            or not _positive_int(repo.get("id"))
-            or repo["id"] != repository_id
-            or str(repo.get(_FIELD_FULL_NAME, "")).lower() != repository.lower()
-        ):
+        if not _matches_repo_identity(repo, repository_id, repository):
             return False
     return True
 
@@ -842,12 +845,12 @@ def _graphql_login(author: object) -> str:
 
 
 def _matches_graphql_repo(repo: object, repository_id: object, full_name: str) -> bool:
-    return (
-        isinstance(repo, dict)
-        and _positive_int(repository_id)
-        and _positive_int(repo.get(_FIELD_DATABASE_ID))
-        and repo[_FIELD_DATABASE_ID] == repository_id
-        and str(repo.get("nameWithOwner", "")).lower() == full_name.lower()
+    return _matches_repo_identity(
+        repo,
+        repository_id,
+        full_name,
+        id_key=_FIELD_DATABASE_ID,
+        name_key="nameWithOwner",
     )
 
 

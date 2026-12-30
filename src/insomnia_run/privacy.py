@@ -11,28 +11,11 @@ from dataclasses import fields, is_dataclass
 from enum import Enum
 from functools import cache
 from itertools import islice
-from typing import Any, Literal, TypeVar, get_origin, get_type_hints
+from typing import TypeVar
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
 
 _Model = TypeVar("_Model")
-
-
-@cache
-def _literal_fields(cls: type) -> frozenset[str]:
-    model_fields = fields(cls)
-    hints: dict[str, Any] = {}
-    if any(isinstance(item.type, str) for item in model_fields):
-        try:
-            hints = get_type_hints(cls)
-        except (NameError, TypeError, AttributeError):
-            hints = {}
-    return frozenset(
-        item.name
-        for item in model_fields
-        if get_origin(hints.get(item.name, item.type)) is Literal
-    )
-
-
+_LITERAL_FIELDS = frozenset({"schema_version", "source", "kind"})
 _SURROGATES = re.compile(r"[\uD800-\uDFFF]")
 _UTF8 = "utf-8"
 _REDACTED = "[REDACTED]"
@@ -52,8 +35,7 @@ _HEADER_NEEDLES = ("auth", "cookie", "key")
 
 @cache
 def _redactable_fields(cls: type) -> tuple[str, ...]:
-    literals = _literal_fields(cls)
-    return tuple(item.name for item in fields(cls) if item.name not in literals)
+    return tuple(item.name for item in fields(cls) if item.name not in _LITERAL_FIELDS)
 
 
 _CREDENTIAL_NAME = (
@@ -106,28 +88,20 @@ def credential_name(name: str) -> bool:
     return bool(_ENV_CREDENTIAL.fullmatch(name) or _CREDENTIAL_COMPONENT.search(name))
 
 
-def _quoted_assignment_end(text: str, start: int) -> int:
-    quote = text[start]
-    end = text.find(quote, start + 1)
+def _quote_end(text: str, start: int, quote: str, *, escaped: bool) -> int:
+    offset = 2 if escaped else 1
+    end = text.find(quote, start + offset)
     while end != -1:
         preceding = end - 1
-        while preceding > start and text[preceding] == "\\":
-            preceding -= 1
-        if (end - preceding - 1) % 2 == 0:
-            return end
-        end = text.find(quote, end + 1)
-    return len(text)
-
-
-def _escaped_quoted_assignment_end(text: str, start: int, quote: str = '"') -> int:
-    end = text.find(quote, start + 2)
-    while end != -1:
-        preceding = end - 1
-        while preceding > start + 1 and text[preceding] == "\\":
+        while preceding > start + offset - 1 and text[preceding] == "\\":
             preceding -= 1
         backslashes = end - preceding - 1
-        if backslashes >= 1 and backslashes % 4 == 1:
-            return end - 1
+        if (
+            (backslashes >= 1 and backslashes % 4 == 1)
+            if escaped
+            else (backslashes % 2 == 0)
+        ):
+            return end - 1 if escaped else end
         end = text.find(quote, end + 1)
     return len(text)
 
@@ -139,11 +113,11 @@ def _scan_auth_scheme_arg(text: str, end: int) -> int:
     arg_start = space.end()
     for delim in ('"', "'"):
         if text.startswith("\\" + delim, arg_start):
-            close = _escaped_quoted_assignment_end(text, arg_start, delim)
-            return min(len(text), close + 2)
+            return min(len(text), _quote_end(text, arg_start, delim, escaped=True) + 2)
     if arg_start < len(text) and text[arg_start] in ('"', "'"):
-        close = _quoted_assignment_end(text, arg_start)
-        return min(len(text), close + 1)
+        return min(
+            len(text), _quote_end(text, arg_start, text[arg_start], escaped=False) + 1
+        )
     token = _AUTH_SCHEME_VALUE.match(text, arg_start)
     if token is None:
         return end
@@ -156,9 +130,9 @@ def _scan_auth_scheme_arg(text: str, end: int) -> int:
 def _assignment_value_span(text: str, start: int) -> tuple[int, int] | None:
     for delim in ('"', "'"):
         if text.startswith("\\" + delim, start):
-            return start + 2, _escaped_quoted_assignment_end(text, start, delim)
+            return start + 2, _quote_end(text, start, delim, escaped=True)
     if start < len(text) and text[start] in ('"', "'"):
-        return start + 1, _quoted_assignment_end(text, start)
+        return start + 1, _quote_end(text, start, text[start], escaped=False)
     end = start
     while match := _ASSIGNMENT_VALUE.match(text, end):
         end = match.end()

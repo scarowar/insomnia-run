@@ -248,13 +248,19 @@ def test_validation_error_collects_multiple_fields_without_leaking_secrets():
 
 
 def test_model_helpers_round_trip_copy_and_recursion_error():
+    from dataclasses import fields
+
     report = InsoRunReport(
         plan_end=1,
         target_name="api",
         results=[InsoResult(id=1, status=InsoStatus.PASS, description="ok")],
         run_error=RunError(kind="protocol", message="incomplete"),
     )
-    assert set(InsoRunReport.model_fields) >= {"plan_end", "results", "run_error"}
+    assert {f.name for f in fields(InsoRunReport)} >= {
+        "plan_end",
+        "results",
+        "run_error",
+    }
     dumped = report.model_dump(exclude={"target_name"})
     assert "target_name" not in dumped
     assert dumped["run_type"] is RunType.COLLECTION
@@ -433,26 +439,3 @@ def test_in_place_validator_mutation_invalidates_plan_cache():
     with pytest.raises(ValidationError):
         Payload.model_validate({"value": "bad"})
     assert Payload.model_validate({"value": 7}).value == 7
-
-
-def test_schema_generator_handles_forward_refs_and_nested_optionals():
-    from dataclasses import dataclass, field
-    from typing import Optional
-    from insomnia_run.models import _object_schema
-
-    @dataclass(kw_only=True)
-    class TreeReport(InsoRunReport):
-        child: Optional["TreeReport"] = None
-        scores: list[Optional[int]] = field(default_factory=list)
-        mapping: dict[str, Optional[float]] = field(default_factory=dict)
-
-    defs: dict = {}
-    schema = _object_schema(TreeReport, defs)
-    assert schema["properties"]["child"]["anyOf"][0] == {"$ref": "#/$defs/TreeReport"}
-    assert schema["properties"]["scores"]["items"] == {
-        "anyOf": [{"type": "integer"}, {"type": "null"}]
-    }
-    assert schema["properties"]["mapping"]["additionalProperties"] == {
-        "anyOf": [{"type": "number"}, {"type": "null"}]
-    }
-    assert "TreeReport" in defs

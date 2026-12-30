@@ -43,11 +43,14 @@ def _seconds(milliseconds: float | None) -> float | None:
     return milliseconds / 1000 if milliseconds is not None else None
 
 
-def _parse_optional_str(value: Any, field_name: str) -> str | None:
+def _parse_optional(
+    value: Any, field_name: str, expected: type[str] | type[int]
+) -> Any:
     if value is None:
         return None
-    if not isinstance(value, str):
-        raise TypeError(f"{field_name} must be a string or null")
+    if not isinstance(value, expected) or (expected is int and isinstance(value, bool)):
+        label = "a string" if expected is str else "an integer"
+        raise TypeError(f"{field_name} must be {label} or null")
     return value
 
 
@@ -65,16 +68,8 @@ def _parse_nonneg_float(value: Any, field_name: str) -> float | None:
     return number
 
 
-def _parse_optional_int(value: Any, field_name: str) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{field_name} must be an integer or null")
-    return value
-
-
 def _parse_nonneg_int(value: Any, field_name: str) -> int | None:
-    parsed = _parse_optional_int(value, field_name)
+    parsed = _parse_optional(value, field_name, int)
     if parsed is not None and parsed < 0:
         raise ValueError(f"{field_name} must be non-negative")
     return parsed
@@ -85,27 +80,28 @@ def _parse_response(raw: Any) -> tuple[str | None, int | None, float | None, Any
         return None, None, None, None
     if not isinstance(raw, dict):
         raise TypeError("response must be an object or null")
-    status = _parse_optional_str(raw.get("status"), "response.status")
-    code = _parse_nonneg_int(raw.get("code"), "response.code")
-    response_time = _parse_nonneg_float(raw.get("responseTime"), "responseTime")
-    return status, code, response_time, raw.get("headers", {})
+    return (
+        _parse_optional(raw.get("status"), "response.status", str),
+        _parse_nonneg_int(raw.get("code"), "response.code"),
+        _parse_nonneg_float(raw.get("responseTime"), "responseTime"),
+        raw.get("headers", {}),
+    )
 
 
 def _parse_test(raw: Any, result_id: int, execution_id: int) -> InsoResult:
     if not isinstance(raw, dict):
         raise TypeError("test must be an object")
-    test_case = raw["testCase"]
-    status = raw["status"]
+    test_case, status = raw["testCase"], raw["status"]
     if not isinstance(test_case, str) or not isinstance(status, str):
         raise TypeError("testCase and status must be strings")
-    execution_time = _parse_nonneg_float(raw.get("executionTime"), "executionTime")
-    error_message = _parse_optional_str(raw.get("errorMessage"), "errorMessage")
     return InsoResult(
         id=result_id,
         status=_STATUSES[status],
         description=test_case,
-        message=error_message,
-        duration_seconds=_seconds(execution_time),
+        message=_parse_optional(raw.get("errorMessage"), "errorMessage", str),
+        duration_seconds=_seconds(
+            _parse_nonneg_float(raw.get("executionTime"), "executionTime")
+        ),
         execution_id=execution_id,
     )
 
@@ -165,7 +161,7 @@ def parse_native_report(
         executions = data["executions"]
         if not isinstance(executions, list):
             raise TypeError("executions must be a list")
-        report_error = _parse_optional_str(data.get("error"), "error")
+        report_error = _parse_optional(data.get("error"), "error", str)
         report = InsoRunReport(plan_end=0, source="native")
         for occurrence, raw_execution in enumerate(executions, 1):
             execution, raw_tests = _parse_execution(raw_execution, occurrence, headers)

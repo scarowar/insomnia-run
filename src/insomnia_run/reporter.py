@@ -66,26 +66,18 @@ def _html_entity(match: re.Match[str]) -> str:
     return f"&#{ord(match[0])};"
 
 
-def _xml_escape_text(text: str) -> str:
+def _escape_xml(text: str, *, attr: bool = False) -> str:
+    if attr:
+        return (
+            text.translate(_XML_ATTR_TRANS)
+            if any(ch in text for ch in '&<>"\r\n\t')
+            else text
+        )
     return (
         text.translate(_XML_TEXT_TRANS)
         if ("&" in text or "<" in text or ">" in text)
         else text
     )
-
-
-def _xml_escape_attr(text: str) -> str:
-    if (
-        "&" in text
-        or "<" in text
-        or ">" in text
-        or '"' in text
-        or "\r" in text
-        or "\n" in text
-        or "\t" in text
-    ):
-        return text.translate(_XML_ATTR_TRANS)
-    return text
 
 
 def _xml_text(value: str) -> str:
@@ -278,6 +270,18 @@ def _failure_preview(result: InsoResult, *, native: bool) -> str:
     return _table_text(preview)
 
 
+def _section_label(status: InsoStatus, count: int) -> str:
+    return f"{_STATUS_LABELS[status].title()} {_plural(count, 'assertion')} ({count})"
+
+
+def _overview_header(total: int) -> str:
+    return f"View requests ({total})" if total > 10 else "### Requests\n\n"
+
+
+def _failure_reason_label(group: _RequestGroup, assertion: _Assertion) -> str:
+    return group.label + f"**{_inline_code(assertion.result.description)}**\n\n"
+
+
 def _disclosure(label: str, body: str) -> str:
     return f"<details><summary>{label}</summary>\n\n{body}" + _DETAILS_CLOSE
 
@@ -464,10 +468,7 @@ class _MarkdownReport:
             return ""
         body = "".join(blocks)
         count = self.counts[status]
-        return _disclosure(
-            f"{_STATUS_LABELS[status].title()} {_plural(count, 'assertion')} ({count})",
-            body,
-        )
+        return _disclosure(_section_label(status, count), body)
 
     def _failed_assertions(self) -> str:
         rows: list[str] = []
@@ -494,9 +495,7 @@ class _MarkdownReport:
 
     def _failure_output(self) -> str:
         body = "".join(
-            group.label
-            + f"**{_inline_code(assertion.result.description)}**\n\n"
-            + assertion.reason
+            _failure_reason_label(group, assertion) + assertion.reason
             for group in self.groups
             for assertion in group.selected(InsoStatus.FAIL)
             if assertion.reason_shown
@@ -511,9 +510,8 @@ class _MarkdownReport:
             return ""
         table = _OVERVIEW_HEADER + "".join(rows) + "\n"
         total = len(self.report.executions)
-        if total > 10:
-            return _disclosure(f"View requests ({total})", table)
-        return "### Requests\n\n" + table
+        header = _overview_header(total)
+        return _disclosure(header, table) if total > 10 else header + table
 
     def _headers(self) -> str:
         body = "".join(
@@ -580,10 +578,7 @@ class _MarkdownReport:
             frame = (
                 _FAILURE_HEADER + "\n"
                 if status == InsoStatus.FAIL
-                else _disclosure(
-                    f"{_STATUS_LABELS[status].title()} {_plural(count, 'assertion')} ({count})",
-                    "",
-                )
+                else _disclosure(_section_label(status, count), "")
             )
             cost += _utf8_len(frame)
         return cost
@@ -618,10 +613,8 @@ class _MarkdownReport:
     ) -> str:
         if assertion.result.status != InsoStatus.FAIL:
             return "\n"
-        frame = group.label + f"**{_inline_code(assertion.result.description)}**\n\n"
-        if first:
-            frame += _disclosure("Failure output", "")
-        return frame
+        frame = _failure_reason_label(group, assertion)
+        return frame + _disclosure("Failure output", "") if first else frame
 
     def _select_reasons(self, status: InsoStatus, remaining: int) -> int:
         first = True
@@ -646,12 +639,9 @@ class _MarkdownReport:
 
     def _select_overview(self, remaining: int) -> int:
         total = len(self.report.executions)
-        frame = _OVERVIEW_HEADER + "\n"
-        frame = (
-            _disclosure(f"View requests ({total})", frame)
-            if total > 10
-            else "### Requests\n\n" + frame
-        )
+        header = _overview_header(total)
+        table = _OVERVIEW_HEADER + "\n"
+        frame = _disclosure(header, table) if total > 10 else header + table
         frame_bytes = _utf8_len(frame)
         first = True
         for group in self.groups:
@@ -746,25 +736,29 @@ def _junit_summary(message: str) -> str:
 def _junit_result_xml(parts: list[str], classname: str, result: InsoResult) -> None:
     description = _xml_text(result.description)
     attrs = (
-        f'classname="{_xml_escape_attr(classname)}" '
-        f'name="{_xml_escape_attr(description)}"'
+        f'classname="{_escape_xml(classname, attr=True)}" '
+        f'name="{_escape_xml(description, attr=True)}"'
     )
     if result.duration_seconds is not None:
-        attrs += f' time="{_xml_escape_attr(_junit_time(result.duration_seconds))}"'
+        attrs += (
+            f' time="{_escape_xml(_junit_time(result.duration_seconds), attr=True)}"'
+        )
     message = _xml_text(result.message) if result.message else None
     if result.status == InsoStatus.FAIL:
-        summary = _xml_escape_attr(_junit_summary(message or description))
-        body = _xml_escape_text(message or "Inso reported this test as failed.")
+        summary = _escape_xml(_junit_summary(message or description), attr=True)
+        body = _escape_xml(message or "Inso reported this test as failed.")
         parts.append(
             f'{_TESTCASE_PREFIX}{attrs}>\n    <failure message="{summary}">{body}</failure>\n  </testcase>\n'
         )
     elif result.status == InsoStatus.SKIP:
         msg_attr = (
-            f' message="{_xml_escape_attr(_junit_summary(message))}"' if message else ""
+            f' message="{_escape_xml(_junit_summary(message), attr=True)}"'
+            if message
+            else ""
         )
         if message is not None:
             parts.append(
-                f"{_TESTCASE_PREFIX}{attrs}>\n    <skipped{msg_attr}>{_xml_escape_text(message)}</skipped>\n  </testcase>\n"
+                f"{_TESTCASE_PREFIX}{attrs}>\n    <skipped{msg_attr}>{_escape_xml(message)}</skipped>\n  </testcase>\n"
             )
         else:
             parts.append(
@@ -786,11 +780,11 @@ def _junit_context(classname: str, execution: RequestExecution | None) -> str:
 def _junit_error_xml(escaped_classname: str, run_error: RunError) -> str:
     message = _xml_text(run_error.message)
     error_attrs = (
-        f'type="{_xml_escape_attr(run_error.kind)}" '
-        f'message="{_xml_escape_attr(_junit_summary(message))}"'
+        f'type="{_escape_xml(run_error.kind, attr=True)}" '
+        f'message="{_escape_xml(_junit_summary(message), attr=True)}"'
     )
     error_xml = (
-        f"    <error {error_attrs}>{_xml_escape_text(message)}</error>\n"
+        f"    <error {error_attrs}>{_escape_xml(message)}</error>\n"
         if message
         else f"    <error {error_attrs} />\n"
     )
@@ -888,10 +882,10 @@ class Reporter:
         run_label = self._run_label(report)
         suite_name = f"Insomnia {run_label}"
         classname = _xml_text(report.target_name or suite_name)
-        escaped_classname = _xml_escape_attr(classname)
+        escaped_classname = _escape_xml(classname, attr=True)
         run_error = report.evidence_error
         suite_attrs = (
-            f'name="{_xml_escape_attr(suite_name)}" '
+            f'name="{_escape_xml(suite_name, attr=True)}" '
             f'tests="{report.total_tests + int(run_error is not None)}" '
             f'failures="{report.failed_count}" '
             f'errors="{int(run_error is not None)}" '
@@ -899,7 +893,7 @@ class Reporter:
         )
         suite_time = self._suite_duration(report)
         if suite_time is not None:
-            suite_attrs += f' time="{_xml_escape_attr(suite_time)}"'
+            suite_attrs += f' time="{_escape_xml(suite_time, attr=True)}"'
 
         parts: list[str] = []
         executions: dict[int, RequestExecution] = {}

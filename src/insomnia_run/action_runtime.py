@@ -5,11 +5,10 @@ import os
 from pathlib import Path
 import secrets
 import shutil
-import stat
 import tempfile
 
 from .cli_options import MAX_EXECUTION_TIMEOUT
-from .engine import ReportOptions, RunOutcome, execute_run
+from .engine import ReportOptions, RunOutcome, execute_run, validate_output_format
 from .models import (
     InsoCollectionOptions,
     InsoRunReport,
@@ -17,6 +16,7 @@ from .models import (
     ValidationError,
 )
 from .native import validate_capture_headers
+from .report_files import read_regular_bytes
 from .runner import InsoConfigurationError
 
 _UTF8 = "utf-8"
@@ -105,9 +105,10 @@ def _validate_inputs(env: dict[str, str]) -> None:
     command = env.get("COMMAND", _COMMAND_COLLECTION)
     if command not in {_COMMAND_COLLECTION, "test"}:
         raise ValueError("Invalid command. Must be collection or test.")
-    output_format = env.get("OUTPUT_FORMAT", "").lower()
-    if output_format not in {"", "json"}:
-        raise ValueError("Invalid output format. Only json is supported.")
+    try:
+        validate_output_format(env.get("OUTPUT_FORMAT"))
+    except InsoConfigurationError:
+        raise ValueError("Invalid output format. Only json is supported.") from None
     for variable in _BOOLEAN_INPUTS:
         if env.get(variable, "").lower() not in {"", "true", "false"}:
             raise ValueError(
@@ -226,7 +227,7 @@ def _artifact_options_valid(env: dict[str, str]) -> bool:
 
 def _read_raw_markdown(markdown_file: Path) -> str:
     try:
-        return _read_regular_bytes(
+        return read_regular_bytes(
             markdown_file, max_bytes=_MAX_REPORT_FILE_BYTES
         ).decode(_UTF8)
     except FileNotFoundError:
@@ -242,28 +243,6 @@ def _required_report_files(
     if _env_bool(env, _INCLUDE_RAW_ENV):
         required_files.append(report_dir / _RAW_REPORT)
     return required_files
-
-
-def _read_regular_bytes(path: Path, *, max_bytes: int | None = None) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
-    try:
-        stream = os.fdopen(fd, "rb")
-    except BaseException:
-        os.close(fd)
-        raise
-    with stream:
-        file_stat = os.fstat(stream.fileno())
-        if not stat.S_ISREG(file_stat.st_mode):
-            raise ValueError("Report file must be a regular file.")
-        if max_bytes is None:
-            return stream.read()
-        if file_stat.st_size > max_bytes:
-            raise ValueError("Report file exceeds maximum size.")
-        data = stream.read(max_bytes + 1)
-        if len(data) > max_bytes:
-            raise ValueError("Report file exceeds maximum size.")
-        return data
 
 
 def _outcome_matches_disk(
@@ -294,7 +273,7 @@ def _read_action_report(
     include_raw = _env_bool(env, _INCLUDE_RAW_ENV)
     if json_file.is_file():
         try:
-            raw_bytes = _read_regular_bytes(json_file, max_bytes=_MAX_REPORT_FILE_BYTES)
+            raw_bytes = read_regular_bytes(json_file, max_bytes=_MAX_REPORT_FILE_BYTES)
             if outcome is not None and _outcome_matches_disk(
                 outcome, raw_bytes, include_raw=include_raw
             ):
@@ -338,7 +317,7 @@ def _copy_junit_report(
         from .report_files import write_report_file
 
         try:
-            junit_text = _read_regular_bytes(
+            junit_text = read_regular_bytes(
                 junit, max_bytes=_MAX_REPORT_FILE_BYTES
             ).decode(_UTF8)
             junit = write_report_file(

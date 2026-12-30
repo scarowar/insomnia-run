@@ -13,7 +13,7 @@ from insomnia_run.action_runtime import run_action
 from insomnia_run.models import DataModel, InsoResult, InsoRunReport, RequestExecution
 from insomnia_run.parser import TapParser
 from insomnia_run.privacy import Redactor
-from insomnia_run.publication import failure_annotations
+from insomnia_run.privacy import failure_annotations
 from insomnia_run.reporter import Reporter
 from insomnia_run.runner import InsoRunner
 

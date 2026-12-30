@@ -581,3 +581,26 @@ class TestInsoRunnerTest:
         assert report.exit_code == 3
         assert "No test suites found" in report.raw_output
         assert "No test suites found" not in report.run_error.message
+
+    def test_execution_error_message_keeps_only_bounded_redacted_tail(self, runner):
+        from subprocess import CompletedProcess
+
+        noise = "\n".join(f"noise line {index}" for index in range(200))
+        stderr = (
+            f"{noise}\n\n"
+            "tail-1\n"
+            "tail-2\n"
+            "tail-3\n"
+            "Authorization: Bearer topsecretvalue\n"
+            "tail-5\n"
+            "tail-6\n"
+        )
+        result = CompletedProcess(["inso"], 1, "", stderr)
+        message = runner._execution_error_message(
+            result, InsoTestOptions(working_dir="/path")
+        )
+        assert "noise line 0" not in message
+        assert "topsecretvalue" not in message
+        assert "tail-1" in message
+        assert "tail-6" in message
+        assert "[REDACTED]" in message

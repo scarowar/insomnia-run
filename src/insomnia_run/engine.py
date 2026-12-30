@@ -13,19 +13,19 @@ from .models import InsoCollectionOptions, InsoRunReport, InsoStatus, InsoTestOp
 from .privacy import (
     PROXY_ENV_VARS,
     Redactor,
+    _sanitize_surrogates,
     failure_annotations,
     proxy_credentials,
 )
 from .report_files import validate_destination, write_report_file
 from .reporter import Reporter, _DEFAULT_GENERATE_MARKDOWN
-from .runner import InsoConfigurationError, InsoRunner
+from .runner import _MSG_LEGACY_VERBOSE, InsoConfigurationError, InsoRunner
 
 SUPPORTED_OUTPUT_FORMATS = frozenset({"json"})
 _PROGRESS_INTERVAL_SECONDS = 15
 _MSG_UNABLE_TO_EXECUTE = (
     "Unable to execute Inso CLI. Check installation and executable permissions."
 )
-_MSG_LEGACY_VERBOSE = "Legacy run-test does not support --verbose because script logs can spoof TAP results."
 _MSG_INVALID_CONFIG = "Invalid Inso configuration. Check command options."
 _KEY_RAW_OUTPUT = "raw_output"
 _REPLACE_ERRORS = "replace"
@@ -114,6 +114,16 @@ def emit_machine_readable_output(
         _echo(payload, err=True)
 
 
+def _other_destinations(
+    destinations: Mapping[str, Optional[str]], current: str
+) -> list[str]:
+    return [
+        other
+        for other_name, other in destinations.items()
+        if other_name != current and other is not None
+    ]
+
+
 def validate_report_destinations(
     destinations: Mapping[str, Optional[str]],
     *,
@@ -122,13 +132,12 @@ def validate_report_destinations(
     for name, path in destinations.items():
         if path is None:
             continue
-        others = [
-            other
-            for other_name, other in destinations.items()
-            if other_name != name and other is not None
-        ]
         try:
-            validate_destination(path, environ=environ, other_paths=others)
+            validate_destination(
+                path,
+                environ=environ,
+                other_paths=_other_destinations(destinations, name),
+            )
         except (OSError, ValueError):
             raise InsoConfigurationError(_write_destination_error(name)) from None
 
@@ -249,11 +258,7 @@ def _write_report_files(
                 path,
                 serializers[name](),
                 environ=environ,
-                other_paths=[
-                    other
-                    for other_name, other in destinations.items()
-                    if other_name != name and other is not None
-                ],
+                other_paths=_other_destinations(destinations, name),
             )
         except (OSError, ValueError):
             _echo(_write_destination_error(name), err=not json_stderr)
@@ -296,14 +301,11 @@ _RAW_OUTPUT_LIMIT_BYTES = 1024 * 1024
 def _truncate_utf8_tail(text: str, limit: int) -> str:
     if limit <= 0:
         return ""
-    safe = text.translate(_SURROGATE_MAP) if not text.isascii() else text
+    safe = _sanitize_surrogates(text)
     encoded = safe.encode(_UTF8, errors=_REPLACE_ERRORS)
     if len(encoded) <= limit:
         return safe
     return encoded[-limit:].decode(_UTF8, errors="ignore")
-
-
-_SURROGATE_MAP = dict.fromkeys(range(0xD800, 0xE000), 0xFFFD)
 
 
 def _redact_report(
