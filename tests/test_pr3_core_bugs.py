@@ -208,6 +208,15 @@ def test_execution_timeout_upper_bound_enforced():
         run_cli(argv)
     assert exc.value.code == 2
 
+    from insomnia_run import action_runtime
+
+    with pytest.raises(ValidationError) as val_exc:
+        InsoCollectionOptions(
+            working_dir=_FIXTURE, execution_timeout=MAX_EXECUTION_TIMEOUT + 1
+        )
+    diagnostic = action_runtime._configuration_diagnostics(val_exc.value)
+    assert str(MAX_EXECUTION_TIMEOUT) in diagnostic
+
 
 def test_safe_echo_ignores_closed_stream_value_error(monkeypatch):
     closed = io.StringIO()

@@ -292,7 +292,7 @@ def _nonneg_float(
     value: Any, loc: tuple[str | int, ...], errors: list[dict[str, Any]]
 ) -> Optional[float]:
     if type(value) is float and math.isfinite(value) and value >= 0.0:
-        return 0.0 if value == 0.0 else value
+        return value + 0.0
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         errors.append(_make_error(loc, _MSG_NONNEG_NUM, "float_type"))
         return None
@@ -304,7 +304,7 @@ def _nonneg_float(
     if not math.isfinite(number) or number < 0:
         errors.append(_make_error(loc, _MSG_NONNEG_NUM, _ERR_GTE))
         return None
-    return 0.0 if number == 0.0 else number
+    return number + 0.0
 
 
 def _try_enum_value(enum_cls: type[Enum], by_value: dict[Any, Enum], value: Any) -> Any:
