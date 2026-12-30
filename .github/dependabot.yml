@@ -10,7 +10,15 @@ updates:
       - dependency-type: "all"
     ignore:
       - dependency-name: "uv-build"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
       - dependency-name: "uv_build"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
     groups:
       python-dev-tools:
         update-types:

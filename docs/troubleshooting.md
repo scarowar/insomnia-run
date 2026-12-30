@@ -76,7 +76,7 @@ Automatic Inso installation supports Linux x64 and macOS. Apple Silicon requires
 
 Provision Python 3.10+ in system mode, or select the reviewed managed `3.14.8` option. On the default `python-version: system` path, `insomnia-run` runs `src/` directly with zero third-party runtime dependencies and does not require `uv` or dependency wheels.
 
-`uv 0.13.1` and `uv_build 0.13.1` are required only when selecting managed Python `3.14.8` or an explicit `runtime-bundle`. Check runner compatibility with the pinned dependency actions.
+`uv 0.13.1` is required when selecting managed Python `3.14.8` or an explicit `runtime-bundle`; `uv_build 0.13.1` is required only when building on managed Python `3.14.8` without `runtime-bundle`. Check runner compatibility with the pinned dependency actions.
 
 An explicit runtime bundle needs a trusted archive digest and matching source, lockfile, Python, and platform identities. A mismatch is fatal; the installer does not silently switch modes.
 

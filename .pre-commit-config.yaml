@@ -60,7 +60,7 @@ repos:
   hooks:
   - id: pip-audit
     name: pip-audit
-    entry: bash -c 'req="$(mktemp)"; trap '\''rm -f "$req"'\'' EXIT; uv export --quiet --frozen --all-groups --no-emit-project --no-editable --no-hashes --output-file "$req" && uv run --frozen --no-sync --no-build pip-audit --strict -r "$req"'
+    entry: bash -c 'req="$(mktemp)" && trap '\''rm -f "$req"'\'' EXIT && uv export --quiet --frozen --all-groups --no-emit-project --no-editable --no-hashes --output-file "$req" && uv run --frozen --no-sync --no-build pip-audit --strict -r "$req"'
     language: system
     pass_filenames: false
 

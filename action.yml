@@ -8,7 +8,7 @@ branding:
 
 inputs:
   execution-timeout:
-    description: "Timeout for entire execution in seconds. Default is 300. Increase for large collections or slow APIs."
+    description: "Timeout for entire execution in seconds (1 to 31536000). Default is 300. Increase for large collections or slow APIs."
     required: false
     default: "300"
   command:
@@ -33,7 +33,7 @@ inputs:
     description: "Optional local path or HTTPS Inso archive. Requires inso-sha256."
     required: false
   runtime-bundle:
-    description: "Optional local path or HTTPS runtime wheelhouse bundle. Source installation remains the default."
+    description: "Optional local path or HTTPS platform-verified runtime bundle. Direct zero-dependency Python 3.10+ execution is the default."
     required: false
   runtime-bundle-sha256:
     description: "Required trusted SHA-256 when runtime-bundle is selected."
@@ -225,7 +225,7 @@ outputs:
     description: Published or existing comment ID, or empty when unavailable.
     value: ${{ steps.comment.outputs.comment-id }}
   markdown:
-    description: Bounded Markdown report for PR comments; job summaries render separately.
+    description: Bounded Markdown report for PR comments; reused for job summaries when within budget, or rendered separately.
     value: ${{ steps.run-cli.outputs.markdown }}
   json-output:
     description: Requested normalized JSON within the 64 KiB UTF-16 limit, otherwise empty.

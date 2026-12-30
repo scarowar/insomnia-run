@@ -12,7 +12,7 @@ body:
   attributes:
     label: "Summary"
     description: "A short summary of the bug."
-    placeholder: "e.g., Collection run times out without emitting partial TAP report."
+    placeholder: "e.g., Collection run fails to report assertion errors with --bail enabled."
   validations:
     required: true
 - type: textarea
