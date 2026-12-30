@@ -141,6 +141,21 @@ def test_setup_uv_pins_installed_uv_version():
         assert step["with"].get("checksum"), f"{path}:{job_name} uv digest missing"
 
 
+def test_ci_setup_uv_saves_cache_only_on_main_push():
+    workflow = load_yaml(ROOT / ".github/workflows/ci.yml")
+    expected = "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+    for job_name in ("test", "lint"):
+        setup_uv_steps = [
+            step
+            for step in workflow["jobs"][job_name]["steps"]
+            if step.get("uses", "").startswith("astral-sh/setup-uv@")
+        ]
+        assert len(setup_uv_steps) == 1, f"{job_name} expected one setup-uv step"
+        assert setup_uv_steps[0].get("with", {}).get("save-cache") == expected, (
+            f"{job_name} setup-uv save-cache must be gated on main pushes"
+        )
+
+
 def test_ci_checks_lockfile_freshness_before_installing():
     workflow = load_yaml(ROOT / ".github/workflows/ci.yml")
     steps = workflow["jobs"]["lint"]["steps"]

@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -25,6 +26,9 @@ from typing import Any, Literal
 from xml.parsers import expat
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
+BENCHMARK_VERSION = 1
+COMPARABLE_FROM: dict[str, int] = {"a1": 1, "a2": 1, "a3": 1, "a4": 1}
+NOISE_DEADZONE_PCT = 5.0
 _COMMENT_MAX_BYTES = 60_000
 _SUMMARY_MAX_BYTES = 1_048_576
 _MAX_A2_SIZE_MB = 512
@@ -116,6 +120,92 @@ def _record_a1_sample(samples: list[float], errors: int, res: dict[str, Any]) ->
         samples.append(res[_KEY_ELAPSED_MS])
         return errors
     return errors + 1
+
+
+def is_comparable(sample: dict[str, Any], suite: str) -> bool:
+    """Gate trend comparisons on benchmark_version so methodology changes never mix."""
+    minimum = COMPARABLE_FROM.get(suite)
+    version = sample.get("benchmark_version")
+    return (
+        minimum is not None
+        and isinstance(version, int)
+        and not isinstance(version, bool)
+        and version >= minimum
+    )
+
+
+def relative_label(
+    delta_pct: float, *, deadzone_pct: float = NOISE_DEADZONE_PCT
+) -> str:
+    if abs(delta_pct) < deadzone_pct:
+        return "about the same"
+    return "faster" if delta_pct < 0 else "slower"
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    fpmin = 1e-30
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, 200):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        c = 1.0 + aa / c
+        d = fpmin if abs(d) < fpmin else d
+        c = fpmin if abs(c) < fpmin else c
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        c = 1.0 + aa / c
+        d = fpmin if abs(d) < fpmin else d
+        c = fpmin if abs(c) < fpmin else c
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-10:
+            break
+    return h
+
+
+def _regularized_beta(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def welch_t_pvalue(samples_a: list[float], samples_b: list[float]) -> float | None:
+    """Two-sided Welch's t-test p-value using pure stdlib regularized beta."""
+    na, nb = len(samples_a), len(samples_b)
+    if na < 2 or nb < 2:
+        return None
+    mean_a = sum(samples_a) / na
+    mean_b = sum(samples_b) / nb
+    var_a = sum((x - mean_a) ** 2 for x in samples_a) / (na - 1)
+    var_b = sum((x - mean_b) ** 2 for x in samples_b) / (nb - 1)
+    se2 = var_a / na + var_b / nb
+    if se2 == 0.0:
+        return 1.0 if mean_a == mean_b else 0.0
+    t_stat = (mean_a - mean_b) / math.sqrt(se2)
+    denom = ((var_a / na) ** 2) / (na - 1) + ((var_b / nb) ** 2) / (nb - 1)
+    df = (se2 * se2) / denom if denom > 0.0 else float(na + nb - 2)
+    x = df / (df + t_stat * t_stat)
+    return round(min(1.0, max(0.0, _regularized_beta(0.5 * df, 0.5, x))), 6)
 
 
 def compare_ab(
@@ -907,12 +997,20 @@ def _run_ab_a1(
     errs_b: dict[str, int] = {n: 0 for n, _, _ in cmds_b}
     env = dict(os.environ)
     env[_ENV_NO_BYTECODE] = "1"
-    for _ in range(runs):
-        for (name, ca, need_out), (_, cb, _) in zip(cmds_a, cmds_b):
-            ra = _time_subprocess(ca, cwd=repo_a, env=env, require_stdout=need_out)
-            errs_a[name] = _record_a1_sample(samples_a[name], errs_a[name], ra)
-            rb = _time_subprocess(cb, cwd=repo_b, env=env, require_stdout=need_out)
-            errs_b[name] = _record_a1_sample(samples_b[name], errs_b[name], rb)
+    for idx in range(runs):
+        for name, ca, cb, need_out in (
+            (n, ca, cb, no) for (n, ca, no), (_, cb, _) in zip(cmds_a, cmds_b)
+        ):
+            if idx % 2 == 0:
+                ra = _time_subprocess(ca, cwd=repo_a, env=env, require_stdout=need_out)
+                errs_a[name] = _record_a1_sample(samples_a[name], errs_a[name], ra)
+                rb = _time_subprocess(cb, cwd=repo_b, env=env, require_stdout=need_out)
+                errs_b[name] = _record_a1_sample(samples_b[name], errs_b[name], rb)
+            else:
+                rb = _time_subprocess(cb, cwd=repo_b, env=env, require_stdout=need_out)
+                errs_b[name] = _record_a1_sample(samples_b[name], errs_b[name], rb)
+                ra = _time_subprocess(ca, cwd=repo_a, env=env, require_stdout=need_out)
+                errs_a[name] = _record_a1_sample(samples_a[name], errs_a[name], ra)
     rows: list[TableRow] = []
     details: dict[str, Any] = {}
     for name in samples_a:
@@ -928,6 +1026,12 @@ def _run_ab_a1(
             "errors_a": errs_a[name],
             "errors_b": errs_b[name],
             "comparison": asdict(comp),
+            "welch_p": welch_t_pvalue(samples_a[name], samples_b[name]),
+            "relative_band": (
+                "inconclusive"
+                if comp.verdict == "inconclusive"
+                else relative_label(comp.delta_pct)
+            ),
         }
     return rows, details
 
@@ -1106,6 +1210,8 @@ def main(argv: list[str] | None = None) -> int:
     is_ab, suites, default_runs, a4_runs, tiers = _resolve_cli_options(args)
     repo_root = args.repo_root.resolve()
     payload: dict[str, Any] = {
+        "benchmark_version": BENCHMARK_VERSION,
+        "comparable_from": dict(COMPARABLE_FROM),
         "host": collect_host_metadata(repo_root, args.python),
         "suites": {},
     }

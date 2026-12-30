@@ -48,6 +48,7 @@ jobs:
           checksum: eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220
           cache-dependency-glob: "uv.lock"
           cache-suffix: "unit-${{ matrix.python-version }}"
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Build first-party wheel
         run: uv build --wheel --out-dir dist
@@ -106,6 +107,7 @@ jobs:
           checksum: eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220
           cache-dependency-glob: "uv.lock"
           cache-suffix: "lint"
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Check lockfile freshness
         run: uv lock --check

@@ -1229,3 +1229,238 @@ def test_resolve_api_endpoint_rejects_port_zero() -> None:
         collect_ci_telemetry.resolve_api_endpoint(
             api_url="https://ghes.example:0/api/v3"
         )
+
+
+def test_export_perfetto_trace_separates_queue_exec_and_steps() -> None:
+    run_meta = {"id": 42, "run_number": 9, "head_sha": "abcdef123456"}
+    job = {
+        "name": "Lint",
+        "conclusion": "success",
+        "runner_name": "ubuntu-1",
+        "labels": ["ubuntu-latest"],
+        "created_at": "2026-12-21T10:00:00Z",
+        "started_at": "2026-12-21T10:00:05Z",
+        "completed_at": "2026-12-21T10:00:20Z",
+        "steps": [
+            {
+                "name": "Run ruff",
+                "conclusion": "success",
+                "started_at": "2026-12-21T10:00:06Z",
+                "completed_at": "2026-12-21T10:00:11Z",
+            }
+        ],
+    }
+    rec = collect_ci_telemetry.compute_job_metrics(run_meta, job)
+    trace = collect_ci_telemetry.export_perfetto_trace([rec])
+    assert trace["displayTimeUnit"] == "ms"
+    events = trace["traceEvents"]
+    assert [e["ph"] for e in events] == ["M", "X", "X", "X"]
+    assert events[0]["name"] == "thread_name"
+    assert events[0]["args"] == {"name": "Lint"}
+    queue_ev, exec_ev, step_ev = events[1], events[2], events[3]
+    assert (queue_ev["cat"], queue_ev["ts"], queue_ev["dur"]) == (
+        "queue",
+        0,
+        5_000_000,
+    )
+    assert (exec_ev["cat"], exec_ev["ts"], exec_ev["dur"]) == (
+        "exec",
+        5_000_000,
+        15_000_000,
+    )
+    assert (step_ev["cat"], step_ev["ts"], step_ev["dur"]) == (
+        "step",
+        6_000_000,
+        5_000_000,
+    )
+    assert step_ev["name"] == "Run ruff"
+
+
+def test_render_waterfall_html_is_zero_cdn_and_escapes_job_names() -> None:
+    payload = {
+        "repo": "scarowar/insomnia-run",
+        "workflow": "ci.yml",
+        "branch": "main",
+        "runs_inspected": 1,
+        "summary": {"total_job_seconds": 15.0, "total_runner_min": 0.25},
+        "jobs": [
+            {
+                "job": "<script>alert(1)</script>",
+                "queue_s": 5.0,
+                "exec_s": 10.0,
+                "billed_min_norm": 1,
+                "_created_ts": 100.0,
+                "_started_ts": 105.0,
+                "_completed_ts": 115.0,
+            }
+        ],
+    }
+    html_out = collect_ci_telemetry.render_waterfall_html(payload)
+    assert "<script>alert(1)</script>" not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+    assert "<script" not in html_out.lower()
+    assert "<link" not in html_out.lower()
+    assert "http://" not in html_out.replace("http://www.w3.org/2000/svg", "")
+    assert "https://" not in html_out
+
+
+def test_collect_telemetry_cli_emits_perfetto_waterfall_and_strips_internal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sample_data = {
+        "repo": "scarowar/insomnia-run",
+        "workflow": "ci.yml",
+        "branch": "main",
+        "runs_inspected": 1,
+        "summary": {"total_job_seconds": 10.0, "total_runner_min": 0.17},
+        "jobs": [
+            {
+                "run_id": 1,
+                "job": "Lint",
+                "queue_s": 2.0,
+                "exec_s": 10.0,
+                "billed_min_norm": 1,
+                "_created_ts": 100.0,
+                "_started_ts": 102.0,
+                "_completed_ts": 112.0,
+                "steps": [
+                    {
+                        "name": "Check",
+                        "conclusion": "success",
+                        "exec_s": 5.0,
+                        "_start_ts": 103.0,
+                        "_end_ts": 108.0,
+                    }
+                ],
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        collect_ci_telemetry, "collect_workflow", lambda **_kw: sample_data
+    )
+    json_out = tmp_path / "telemetry.json"
+    perfetto_out = tmp_path / "trace.json"
+    waterfall_out = tmp_path / "waterfall.html"
+    rc = collect_ci_telemetry.main(
+        [
+            "--repo",
+            "scarowar/insomnia-run",
+            "--workflow",
+            "ci.yml",
+            "--output",
+            str(json_out),
+            "--perfetto-out",
+            str(perfetto_out),
+            "--waterfall-out",
+            str(waterfall_out),
+        ]
+    )
+    assert rc == 0
+    emitted = json.loads(json_out.read_text(encoding="utf-8"))
+    assert all(not k.startswith("_") for k in emitted["jobs"][0])
+    assert all(not k.startswith("_") for k in emitted["jobs"][0]["steps"][0])
+    trace = json.loads(perfetto_out.read_text(encoding="utf-8"))
+    assert any(e.get("cat") == "exec" for e in trace["traceEvents"])
+    assert "<svg " in waterfall_out.read_text(encoding="utf-8")
+
+
+def test_benchmark_version_comparability_and_relative_label() -> None:
+    assert run_bench.BENCHMARK_VERSION == 1
+    assert set(run_bench.COMPARABLE_FROM) == {"a1", "a2", "a3", "a4"}
+    assert run_bench.is_comparable({"benchmark_version": 1}, "a1") is True
+    assert run_bench.is_comparable({"benchmark_version": 0}, "a1") is False
+    assert run_bench.is_comparable({"benchmark_version": True}, "a1") is False
+    assert run_bench.is_comparable({}, "a1") is False
+    assert run_bench.is_comparable({"benchmark_version": 1}, "unknown") is False
+
+    assert run_bench.relative_label(0.0) == "about the same"
+    assert run_bench.relative_label(-4.9) == "about the same"
+    assert run_bench.relative_label(4.9) == "about the same"
+    assert run_bench.relative_label(-5.0) == "faster"
+    assert run_bench.relative_label(5.0) == "slower"
+
+
+def test_welch_t_pvalue_edge_cases_and_separation() -> None:
+    assert run_bench.welch_t_pvalue([1.0], [2.0, 3.0]) is None
+    assert run_bench.welch_t_pvalue([10.0, 10.0], [10.0, 10.0]) == 1.0
+    assert run_bench.welch_t_pvalue([10.0, 10.0], [20.0, 20.0]) == 0.0
+    sig = run_bench.welch_t_pvalue(
+        [100.0, 101.0, 99.0, 100.5, 99.5],
+        [70.0, 71.0, 69.0, 70.5, 69.5],
+    )
+    assert sig is not None and sig < 0.01
+    nonsig = run_bench.welch_t_pvalue(
+        [100.0, 102.0, 98.0, 101.0, 99.0],
+        [100.2, 101.8, 98.2, 101.1, 98.9],
+    )
+    assert nonsig is not None and nonsig > 0.05
+
+
+def test_run_ab_a1_alternates_order_and_reports_welch_and_band(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    order: list[str] = []
+
+    def fake_commands(_py: str, repo: Path) -> list[tuple[str, list[str], bool]]:
+        return [("probe", [repo.name], False)]
+
+    def fake_time(cmd: list[str], **_kw: Any) -> dict[str, Any]:
+        side = cmd[0]
+        order.append(side)
+        base = 100.0 if side == "repo_a" else 80.0
+        jitter = (len(order) % 3) * 0.5
+        return {"elapsed_ms": base + jitter, "ok": True, "returncode": 0}
+
+    monkeypatch.setattr(run_bench, "_a1_commands", fake_commands)
+    monkeypatch.setattr(run_bench, "_time_subprocess", fake_time)
+    _rows, details = run_bench._run_ab_a1(
+        python_a=sys.executable,
+        repo_a=tmp_path / "repo_a",
+        python_b=sys.executable,
+        repo_b=tmp_path / "repo_b",
+        runs=5,
+    )
+    assert order == [
+        "repo_a",
+        "repo_b",
+        "repo_b",
+        "repo_a",
+        "repo_a",
+        "repo_b",
+        "repo_b",
+        "repo_a",
+        "repo_a",
+        "repo_b",
+    ]
+    probe = details["probe"]
+    assert probe["welch_p"] is not None and probe["welch_p"] < 0.01
+    assert probe["relative_band"] == "faster"
+
+    _rows_short, details_short = run_bench._run_ab_a1(
+        python_a=sys.executable,
+        repo_a=tmp_path / "repo_a",
+        python_b=sys.executable,
+        repo_b=tmp_path / "repo_b",
+        runs=4,
+    )
+    assert details_short["probe"]["comparison"]["verdict"] == "inconclusive"
+    assert details_short["probe"]["relative_band"] == "inconclusive"
+
+
+def test_main_payload_includes_benchmark_version_and_comparable_from(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        run_bench, "collect_host_metadata", lambda *_a, **_kw: {"git_sha": "abc1234"}
+    )
+    monkeypatch.setattr(
+        run_bench,
+        "run_a1_startup",
+        lambda **_kw: {"suite": "a1", "benchmarks": {}},
+    )
+    out = tmp_path / "bench.json"
+    rc = run_bench.main(["--suite", "a1", "--runs", "1", "--output", str(out)])
+    assert rc == 0
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["benchmark_version"] == 1
+    assert payload["comparable_from"] == {"a1": 1, "a2": 1, "a3": 1, "a4": 1}

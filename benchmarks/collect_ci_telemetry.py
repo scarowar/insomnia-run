@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import http.client
 import json
 import math
@@ -27,6 +28,13 @@ _KEY_CONCLUSION = "conclusion"
 _KEY_STARTED_AT = "started_at"
 _KEY_COMPLETED_AT = "completed_at"
 _KEY_EXEC_S = "exec_s"
+_KEY_QUEUE_S = "queue_s"
+_KEY_BILLED_MIN_NORM = "billed_min_norm"
+_KEY_CREATED_TS = "_created_ts"
+_KEY_STARTED_TS = "_started_ts"
+_KEY_COMPLETED_TS = "_completed_ts"
+_KEY_START_TS = "_start_ts"
+_KEY_END_TS = "_end_ts"
 _REPOS_PREFIX = "/repos/"
 
 
@@ -143,13 +151,15 @@ def compute_job_metrics(
         s_start = step.get(_KEY_STARTED_AT)
         s_end = step.get(_KEY_COMPLETED_AT)
         if s_start and s_end:
+            s_start_ts = _parse_ts(s_start)
+            s_end_ts = _parse_ts(s_end)
             steps.append(
                 {
                     "name": step.get("name", ""),
                     _KEY_CONCLUSION: step.get(_KEY_CONCLUSION, ""),
-                    _KEY_EXEC_S: round(
-                        max(0.0, _parse_ts(s_end) - _parse_ts(s_start)), 2
-                    ),
+                    _KEY_EXEC_S: round(max(0.0, s_end_ts - s_start_ts), 2),
+                    _KEY_START_TS: s_start_ts,
+                    _KEY_END_TS: s_end_ts,
                 }
             )
     return {
@@ -159,12 +169,15 @@ def compute_job_metrics(
         "job": job.get("name", ""),
         "runner": job.get("runner_name") or "",
         "labels": labels,
-        "queue_s": round(queue_s, 2),
+        _KEY_QUEUE_S: round(queue_s, 2),
         _KEY_EXEC_S: round(exec_s, 2),
         "raw_runner_min": round(exec_s / 60.0, 4),
         "billed_min_1x": billed_1x,
-        "billed_min_norm": billed_1x * multiplier,
+        _KEY_BILLED_MIN_NORM: billed_1x * multiplier,
         "steps": steps,
+        _KEY_CREATED_TS: created_ts,
+        _KEY_STARTED_TS: started_ts,
+        _KEY_COMPLETED_TS: completed_ts,
     }
 
 
@@ -445,6 +458,189 @@ def collect_workflow(
     }
 
 
+def _strip_internal_fields(data: dict[str, Any]) -> dict[str, Any]:
+    cleaned_jobs = []
+    for job in data.get("jobs", []):
+        item = {k: v for k, v in job.items() if not k.startswith("_")}
+        item["steps"] = [
+            {k: v for k, v in step.items() if not k.startswith("_")}
+            for step in job.get("steps", [])
+        ]
+        cleaned_jobs.append(item)
+    return {**data, "jobs": cleaned_jobs}
+
+
+def _opt_float(record: dict[str, Any], key: str, fallback: float) -> float:
+    raw = record.get(key)
+    return fallback if raw is None else float(raw)
+
+
+def _job_span_origin(job_records: list[dict[str, Any]]) -> float:
+    starts = [
+        _opt_float(rec, _KEY_CREATED_TS, _opt_float(rec, _KEY_STARTED_TS, 0.0))
+        for rec in job_records
+        if rec.get(_KEY_CREATED_TS) is not None or rec.get(_KEY_STARTED_TS) is not None
+    ]
+    return min(starts) if starts else 0.0
+
+
+def export_perfetto_trace(job_records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build Chrome/Perfetto trace event JSON separating queue, exec, and steps."""
+    origin = _job_span_origin(job_records)
+    events: list[dict[str, Any]] = []
+    for tid, rec in enumerate(job_records, start=1):
+        pid = int(rec.get("run_id") or 1)
+        job_name = str(rec.get("job", f"job-{tid}"))
+        events.append(
+            {
+                "name": "thread_name",
+                "ph": "M",
+                "pid": pid,
+                "tid": tid,
+                "args": {"name": job_name},
+            }
+        )
+        created = _opt_float(rec, _KEY_CREATED_TS, origin)
+        started = _opt_float(rec, _KEY_STARTED_TS, created)
+        completed = _opt_float(
+            rec, _KEY_COMPLETED_TS, started + _opt_float(rec, _KEY_EXEC_S, 0.0)
+        )
+        if started > created:
+            events.append(
+                {
+                    "name": "queue",
+                    "cat": "queue",
+                    "ph": "X",
+                    "pid": pid,
+                    "tid": tid,
+                    "ts": round((created - origin) * 1_000_000),
+                    "dur": round((started - created) * 1_000_000),
+                }
+            )
+        events.append(
+            {
+                "name": job_name,
+                "cat": "exec",
+                "ph": "X",
+                "pid": pid,
+                "tid": tid,
+                "ts": round((started - origin) * 1_000_000),
+                "dur": max(0, round((completed - started) * 1_000_000)),
+                "args": {
+                    "runner": rec.get("runner", ""),
+                    _KEY_BILLED_MIN_NORM: rec.get(_KEY_BILLED_MIN_NORM, 0),
+                },
+            }
+        )
+        cursor = started
+        for step in rec.get("steps", []):
+            s_start = _opt_float(step, _KEY_START_TS, cursor)
+            s_end = _opt_float(
+                step, _KEY_END_TS, s_start + _opt_float(step, _KEY_EXEC_S, 0.0)
+            )
+            cursor = max(cursor, s_end)
+            events.append(
+                {
+                    "name": str(step.get("name", "")),
+                    "cat": "step",
+                    "ph": "X",
+                    "pid": pid,
+                    "tid": tid,
+                    "ts": round((s_start - origin) * 1_000_000),
+                    "dur": max(0, round((s_end - s_start) * 1_000_000)),
+                    "args": {_KEY_CONCLUSION: step.get(_KEY_CONCLUSION, "")},
+                }
+            )
+    return {"displayTimeUnit": "ms", "traceEvents": events}
+
+
+def _waterfall_svg_rows(job_records: list[dict[str, Any]]) -> tuple[int, str]:
+    origin = _job_span_origin(job_records)
+    max_span = max(
+        (
+            max(
+                0.0,
+                _opt_float(
+                    r,
+                    _KEY_COMPLETED_TS,
+                    origin
+                    + _opt_float(r, _KEY_QUEUE_S, 0.0)
+                    + _opt_float(r, _KEY_EXEC_S, 0.0),
+                )
+                - origin,
+            )
+            for r in job_records
+        ),
+        default=1.0,
+    )
+    span = max(max_span, 1.0)
+    label_w, bar_w, row_h = 260, 620, 26
+    total_h = 36 + len(job_records) * row_h
+    parts = [
+        f'<line x1="{label_w}" y1="20" x2="{label_w}" y2="{total_h - 8}" stroke="#d0d7de" />',
+        f'<text x="{label_w}" y="14" font-size="11" fill="#57606a">0s</text>',
+        f'<text x="{label_w + bar_w - 42}" y="14" font-size="11" fill="#57606a">{span:.1f}s</text>',
+    ]
+    for idx, rec in enumerate(job_records):
+        y = 28 + idx * row_h
+        created = _opt_float(rec, _KEY_CREATED_TS, origin)
+        started = _opt_float(
+            rec, _KEY_STARTED_TS, created + _opt_float(rec, _KEY_QUEUE_S, 0.0)
+        )
+        completed = _opt_float(
+            rec, _KEY_COMPLETED_TS, started + _opt_float(rec, _KEY_EXEC_S, 0.0)
+        )
+        qx = label_w + max(0.0, (created - origin) / span) * bar_w
+        qw = max(0.0, (started - created) / span) * bar_w
+        ex = label_w + max(0.0, (started - origin) / span) * bar_w
+        ew = max(1.0, max(0.0, completed - started) / span * bar_w)
+        job_label = html.escape(str(rec.get("job", ""))[:36])
+        tip = html.escape(
+            f"{rec.get('job', '')}: queue {rec.get(_KEY_QUEUE_S, 0)}s, "
+            f"exec {rec.get(_KEY_EXEC_S, 0)}s, billed {rec.get(_KEY_BILLED_MIN_NORM, 0)}m"
+        )
+        parts.append(
+            f'<text x="8" y="{y + 13}" font-size="11" fill="#24292f">{job_label}</text>'
+        )
+        if qw > 0.5:
+            parts.append(
+                f'<rect x="{qx:.1f}" y="{y + 3}" width="{qw:.1f}" height="14" rx="2" fill="#d4a72c"><title>{tip}</title></rect>'
+            )
+        parts.append(
+            f'<rect x="{ex:.1f}" y="{y + 3}" width="{ew:.1f}" height="14" rx="2" fill="#0969da"><title>{tip}</title></rect>'
+        )
+    return total_h, "\n".join(parts)
+
+
+def render_waterfall_html(data: dict[str, Any]) -> str:
+    """Render a zero-CDN self-contained HTML/SVG CI timing waterfall report."""
+    summary = data.get("summary") or {}
+    jobs = list(data.get("jobs") or [])
+    total_h, body = _waterfall_svg_rows(jobs)
+    title = html.escape(f"{data.get('repo', '')} · {data.get('workflow', '')}")
+    meta = html.escape(
+        f"Branch: {data.get('branch', '')} | Runs: {data.get('runs_inspected', 0)} | "
+        f"Total job time: {summary.get('total_job_seconds', 0)}s "
+        f"({summary.get('total_runner_min', 0)} min)"
+    )
+    return (
+        "<!doctype html>\n"
+        '<html lang="en"><head><meta charset="utf-8">'
+        f"<title>{title}</title>"
+        "<style>"
+        "body{font-family:system-ui,-apple-system,sans-serif;margin:20px;color:#24292f;background:#fff}"
+        "h1{font-size:18px;margin:0 0 6px}p{font-size:13px;color:#57606a;margin:0 0 14px}"
+        ".legend{font-size:12px;margin-bottom:10px}.sw{display:inline-block;width:10px;height:10px;margin-right:4px;border-radius:2px}"
+        "</style></head><body>"
+        f"<h1>{title}</h1><p>{meta}</p>"
+        '<div class="legend"><span class="sw" style="background:#d4a72c"></span>Queue '
+        '<span class="sw" style="background:#0969da;margin-left:12px"></span>Execution</div>'
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="900" height="{total_h}" '
+        f'viewBox="0 0 900 {total_h}" role="img" aria-label="CI timing waterfall">'
+        f"{body}</svg></body></html>\n"
+    )
+
+
 def _emit_json(data: dict[str, Any], output: Path | None) -> None:
     encoded = json.dumps(data, indent=2) + "\n"
     if output is not None:
@@ -452,6 +648,11 @@ def _emit_json(data: dict[str, Any], output: Path | None) -> None:
         output.write_text(encoded, encoding="utf-8")
     else:
         sys.stdout.write(encoded)
+
+
+def _emit_text(content: str, output: Path) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(content, encoding="utf-8")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -464,6 +665,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=5)
     parser.add_argument("--run-id", type=int)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--perfetto-out", type=Path)
+    parser.add_argument("--waterfall-out", type=Path)
     return parser
 
 
@@ -488,7 +691,11 @@ def main(argv: list[str] | None = None) -> int:
         base_path=base_path,
         token=token,
     )
-    _emit_json(data, args.output)
+    if args.perfetto_out is not None:
+        _emit_json(export_perfetto_trace(data["jobs"]), args.perfetto_out)
+    if args.waterfall_out is not None:
+        _emit_text(render_waterfall_html(data), args.waterfall_out)
+    _emit_json(_strip_internal_fields(data), args.output)
     return 0
 
 
