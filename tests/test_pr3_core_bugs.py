@@ -200,6 +200,24 @@ def test_model_validate_revalidates_copies_and_preserves_subclass():
     assert nested.results[0].tags is nested.results[0].alias_tags
     assert nested.results[0].tags is not sub.tags
 
+    @dataclass(kw_only=True)
+    class _SubExecution(RequestExecution):
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            self.alias_headers = self.headers
+
+    sub_exec = _SubExecution(id=1, name="req", headers={"x-a": "1"})
+    validated_exec = RequestExecution.model_validate(sub_exec)
+    assert validated_exec.headers is validated_exec.alias_headers
+    assert validated_exec.headers is not sub_exec.headers
+    validated_exec.headers["x-b"] = "2"
+    assert validated_exec.alias_headers == {"x-a": "1", "x-b": "2"}
+    assert "x-b" not in sub_exec.headers
+
+    nested_exec = InsoRunReport(plan_end=0, executions=[sub_exec])
+    assert nested_exec.executions[0].headers is nested_exec.executions[0].alias_headers
+    assert nested_exec.executions[0].headers is not sub_exec.headers
+
 
 def test_execution_timeout_upper_bound_enforced():
     assert (

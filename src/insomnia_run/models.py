@@ -690,6 +690,18 @@ class DataModel:
                 object.__setattr__(cloned, key, val)
         return cloned
 
+    @staticmethod
+    def _apply_revalidated(instance: Any, name: str, raw: Any, val: Any) -> None:
+        if val is raw:
+            return
+        if type(raw) is dict and type(val) is dict:
+            raw.clear()
+            raw.update(val)
+        elif type(raw) is list and type(val) is list:
+            raw[:] = val
+        else:
+            object.__setattr__(instance, name, val)
+
     @classmethod
     def _revalidate_instance(cls: type[_T], data: _T) -> _T:
         errors: list[dict[str, Any]] = []
@@ -705,7 +717,9 @@ class DataModel:
                         continue
                     setattr_(instance, name, val)
                 elif validator is not None:
-                    setattr_(instance, name, validator(raw, loc, errors))
+                    cls._apply_revalidated(
+                        instance, name, raw, validator(raw, loc, errors)
+                    )
         except RecursionError as exc:
             raise ValidationError(
                 [_make_error((), _MSG_NESTING_LIMIT, _ERR_RECURSION)]
