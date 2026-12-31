@@ -131,3 +131,29 @@ jobs:
 
       - name: Build documentation
         run: uv run --frozen --no-sync --no-build zensical build --strict
+
+  node-test:
+    name: Unit Tests (Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+
+      - name: Check syntax and run Node tests
+        run: |
+          for f in action/*.mjs action/test/*.test.mjs; do
+            node --check "$f"
+          done
+          node --test action/test/*.test.mjs

@@ -1,0 +1,29 @@
+{
+  "name": "insomnia-run",
+  "version": "1.0.0-alpha.1",
+  "description": "Zero-dependency Node 24 CLI and GitHub Action runner for Insomnia collections and tests.",
+  "private": false,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "insomnia-run": "./action/cli.mjs"
+  },
+  "files": [
+    "action",
+    "inso-checksums.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test action/test/*.test.mjs",
+    "check": "for f in action/*.mjs action/test/*.test.mjs; do node --check \"$f\" || exit 1; done"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/scarowar/insomnia-run.git"
+  },
+  "homepage": "https://github.com/scarowar/insomnia-run#readme"
+}
