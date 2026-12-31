@@ -29,7 +29,7 @@ repos:
   - id: gitleaks
     alias: gitleaks-ci
     name: Detect committed secrets
-    entry: gitleaks git --redact --verbose
+    entry: gitleaks git --redact --verbose --log-opts=HEAD
     stages: [manual]
 
 - repo: https://github.com/astral-sh/ruff-pre-commit

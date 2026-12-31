@@ -8,7 +8,7 @@ from insomnia_run.models import InsoCollectionOptions
 from insomnia_run.runner import InsoRunner
 
 
-@pytest.mark.parametrize("version", ["12.2.0", "12.6.0", "13.1.0", "13.3.1"])
+@pytest.mark.parametrize("version", ["12.2.0", "12.6.0", "13.1.0", "13.3.1", "13.5.0"])
 def test_verified_bundled_version_does_not_start_a_help_process(monkeypatch, version):
     calls = []
 

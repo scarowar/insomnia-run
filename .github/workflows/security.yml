@@ -96,7 +96,7 @@ jobs:
           tar -xzf "${tool_dir}/actionlint.tar.gz" -C "$tool_dir" --no-same-owner --no-same-permissions actionlint
           chmod 0755 "${tool_dir}/actionlint"
 
-          "${tool_dir}/gitleaks" git --redact --verbose
+          "${tool_dir}/gitleaks" git --redact --verbose --log-opts=HEAD
           "${tool_dir}/actionlint"
           INSOMNIA_RUN_GITLEAKS_BINARY="${tool_dir}/gitleaks" uv run --frozen --no-sync --no-build pytest -q -rs tests/test_secret_scanning.py
 

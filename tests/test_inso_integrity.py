@@ -8,7 +8,11 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from verify_inso_release import expected_digest, runner_path  # noqa: E402
+from verify_inso_release import (  # noqa: E402
+    expected_binary_digest,
+    expected_digest,
+    runner_path,
+)
 
 
 @pytest.mark.parametrize("relative", ["insomnia-run-download", "insomnia-run-inso"])
@@ -64,3 +68,28 @@ def test_invalid_bundled_checksum_manifest_is_rejected(tmp_path, manifest_value)
     manifest.write_text(json.dumps(manifest_value))
     with pytest.raises(ValueError):
         expected_digest("asset", manifest)
+
+
+def test_bundled_checksum_manifest_has_verified_13_3_1_and_13_5_0_assets():
+    manifest = ROOT / "inso-checksums.json"
+    checksums = json.loads(manifest.read_text(encoding="utf-8"))
+    hex_chars = frozenset("0123456789abcdef")
+
+    for name, digest in checksums.items():
+        assert isinstance(digest, str), name
+        assert len(digest) == 64, name
+        assert set(digest) <= hex_chars, name
+
+    required_assets = [
+        "inso-linux-x64-13.3.1.tar.xz",
+        "inso-macos-13.3.1.zip",
+        "inso-windows-13.3.1.zip",
+        "inso-linux-x64-13.5.0.tar.xz",
+        "inso-macos-13.5.0.zip",
+        "inso-windows-13.5.0.zip",
+    ]
+    for asset in required_assets:
+        archive_digest = expected_digest(asset, manifest)
+        binary_digest = expected_binary_digest(asset, manifest)
+        assert len(archive_digest) == 64, asset
+        assert len(binary_digest) == 64, asset

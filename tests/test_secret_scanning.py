@@ -277,7 +277,28 @@ def test_local_hook_scans_only_staged_changes(secret_repository):
 def test_ci_scanner_args_match_pre_commit_gitleaks_ci_entry():
     scanner_args = ci_scanner_args()
     assert scanner_args == _gitleaks_ci_entry_args()
-    assert scanner_args == ["git", "--redact", "--verbose"]
+    assert scanner_args == ["git", "--redact", "--verbose", "--log-opts=HEAD"]
+
+
+def test_ci_scanner_ignores_unrelated_branches_while_scanning_head_history(
+    secret_repository,
+):
+    root, git, scan = secret_repository
+    clean_branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    git("checkout", "-b", "unrelated-dirty", "--quiet")
+    key_file = root / "branch-key.txt"
+    token = write_synthetic_key(key_file)
+    git("add", ".")
+    git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Branch secret")
+
+    git("checkout", clean_branch, "--quiet")
+    clean_result = scan(*ci_scanner_args())
+    assert clean_result.returncode == 0, clean_result.stdout + clean_result.stderr
+
+    git("checkout", "unrelated-dirty", "--quiet")
+    git("rm", "--quiet", key_file.name)
+    git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Remove branch secret")
+    assert_redacted_detection(scan(*ci_scanner_args()), token)
 
 
 @pytest.mark.parametrize("bad_value", ["", "   "])

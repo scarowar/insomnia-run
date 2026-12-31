@@ -361,7 +361,7 @@ class InsoRunner:
         return runner_fn(cmd, timeout, environ=self._environ)
 
     def _supports_native_report(self) -> bool:
-        if self._verified_version in {"12.2.0", "12.6.0", "13.1.0", "13.3.1"}:
+        if self._verified_version in {"12.2.0", "12.6.0", "13.1.0", "13.3.1", "13.5.0"}:
             return True
         try:
             # Capability discovery never runs a collection or interprets script logs.
