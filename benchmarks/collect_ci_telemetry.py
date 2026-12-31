@@ -629,49 +629,79 @@ def export_perfetto_trace(
     return {"displayTimeUnit": "ms", "traceEvents": events}
 
 
+def _group_jobs_by_run(
+    job_records: list[dict[str, Any]],
+) -> list[tuple[Any, list[dict[str, Any]]]]:
+    groups: dict[Any, list[dict[str, Any]]] = {}
+    for rec in job_records:
+        key = rec.get("run_id")
+        groups.setdefault(key, []).append(rec)
+    return list(groups.items())
+
+
 def _waterfall_svg_rows(job_records: list[dict[str, Any]]) -> tuple[int, str]:
-    origin = _job_span_origin(job_records)
-    timings = [_job_times(rec, origin) for rec in job_records]
-    max_span = max(
-        (max(0.0, completed - origin) for _, _, completed in timings),
-        default=1.0,
-    )
+    groups = _group_jobs_by_run(job_records)
+    run_data = []
+    max_span = 1.0
+    for run_id, jobs in groups:
+        origin = _job_span_origin(jobs)
+        timings = [_job_times(rec, origin) for rec in jobs]
+        run_span = max(
+            (max(0.0, completed - origin) for _, _, completed in timings),
+            default=1.0,
+        )
+        max_span = max(max_span, run_span)
+        run_data.append((run_id, jobs, origin, timings))
     span = max(max_span, 1.0)
+    show_headers = len(run_data) > 1
     label_w, bar_w, row_h = 260, 620, 26
     right_edge = label_w + bar_w
-    total_h = 36 + len(job_records) * row_h
+    header_rows = len(run_data) if show_headers else 0
+    total_h = 36 + (len(job_records) + header_rows) * row_h
     parts = [
         f'<line x1="{label_w}" y1="20" x2="{label_w}" y2="{total_h - 8}" stroke="#d0d7de" />',
         f'<text x="{label_w}" y="14" font-size="11" fill="#57606a">0s</text>',
         f'<text x="{right_edge - 42}" y="14" font-size="11" fill="#57606a">{span:.1f}s</text>',
     ]
-    for idx, (rec, (created, started, completed)) in enumerate(
-        zip(job_records, timings)
-    ):
-        y = 28 + idx * row_h
-        qx = min(right_edge, label_w + max(0.0, (created - origin) / span) * bar_w)
-        qw = min(right_edge - qx, max(0.0, (started - created) / span) * bar_w)
-        ex = min(
-            right_edge - 1.0, label_w + max(0.0, (started - origin) / span) * bar_w
-        )
-        ew = min(
-            right_edge - ex, max(1.0, max(0.0, completed - started) / span * bar_w)
-        )
-        job_label = _escape_xml_text(str(rec.get("job", ""))[:36])
-        tip = _escape_xml_text(
-            f"{rec.get('job', '')}: queue {rec.get(_KEY_QUEUE_S, 0)}s, "
-            f"exec {rec.get(_KEY_EXEC_S, 0)}s, billed {rec.get(_KEY_BILLED_MIN_NORM, 0)}m"
-        )
-        parts.append(
-            f'<text x="8" y="{y + 13}" font-size="11" fill="#24292f">{job_label}</text>'
-        )
-        if qw > 0.5:
-            parts.append(
-                f'<rect x="{qx:.1f}" y="{y + 3}" width="{qw:.1f}" height="14" rx="2" fill="#d4a72c"><title>{tip}</title></rect>'
+    row_idx = 0
+    for run_id, jobs, origin, timings in run_data:
+        if show_headers:
+            run_num = jobs[0].get("run_number")
+            header_text = (
+                f"Run #{run_num}" if run_num is not None else f"Run {run_id or '?'}"
             )
-        parts.append(
-            f'<rect x="{ex:.1f}" y="{y + 3}" width="{ew:.1f}" height="14" rx="2" fill="#0969da"><title>{tip}</title></rect>'
-        )
+            y = 28 + row_idx * row_h
+            parts.append(
+                f'<text x="8" y="{y + 14}" font-size="11" font-weight="600" fill="#57606a">{_escape_xml_text(header_text)}</text>'
+            )
+            row_idx += 1
+        for rec, (created, started, completed) in zip(jobs, timings):
+            y = 28 + row_idx * row_h
+            qx = min(right_edge, label_w + max(0.0, (created - origin) / span) * bar_w)
+            qw = min(right_edge - qx, max(0.0, (started - created) / span) * bar_w)
+            ex = min(
+                right_edge - 1.0, label_w + max(0.0, (started - origin) / span) * bar_w
+            )
+            ew = min(
+                right_edge - ex,
+                max(1.0, max(0.0, completed - started) / span * bar_w),
+            )
+            job_label = _escape_xml_text(str(rec.get("job", ""))[:36])
+            tip = _escape_xml_text(
+                f"{rec.get('job', '')}: queue {rec.get(_KEY_QUEUE_S, 0)}s, "
+                f"exec {rec.get(_KEY_EXEC_S, 0)}s, billed {rec.get(_KEY_BILLED_MIN_NORM, 0)}m"
+            )
+            parts.append(
+                f'<text x="8" y="{y + 13}" font-size="11" fill="#24292f">{job_label}</text>'
+            )
+            if qw > 0.5:
+                parts.append(
+                    f'<rect x="{qx:.1f}" y="{y + 3}" width="{qw:.1f}" height="14" rx="2" fill="#d4a72c"><title>{tip}</title></rect>'
+                )
+            parts.append(
+                f'<rect x="{ex:.1f}" y="{y + 3}" width="{ew:.1f}" height="14" rx="2" fill="#0969da"><title>{tip}</title></rect>'
+            )
+            row_idx += 1
     return total_h, "\n".join(parts)
 
 
@@ -770,9 +800,14 @@ def main(argv: list[str] | None = None) -> int:
         token=token,
     )
     targets = [p for p in (args.perfetto_out, args.waterfall_out, args.output) if p]
+    seen_targets: set[Path] = set()
     for target in targets:
         if target.is_symlink():
             raise OSError(f"Refusing to write through symlink: {target}")
+        resolved = target.resolve()
+        if resolved in seen_targets:
+            raise SystemExit(f"Output paths must be distinct: {target}")
+        seen_targets.add(resolved)
     if args.perfetto_out is not None:
         _emit_json(export_perfetto_trace(data["jobs"]), args.perfetto_out)
     if args.waterfall_out is not None:

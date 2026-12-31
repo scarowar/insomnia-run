@@ -1690,6 +1690,79 @@ def test_collect_telemetry_cli_stdout_stays_clean_json(
     assert stdout_data["jobs"][0]["steps"] == []
 
 
+def test_waterfall_scales_within_each_run() -> None:
+    import xml.etree.ElementTree as ET
+
+    jobs = [
+        {
+            "run_id": 10,
+            "run_number": 1,
+            "job": "Day1",
+            "queue_s": 5.0,
+            "exec_s": 60.0,
+            "billed_min_norm": 1,
+            "_created_ts": 1000.0,
+            "_started_ts": 1005.0,
+            "_completed_ts": 1065.0,
+        },
+        {
+            "run_id": 20,
+            "run_number": 2,
+            "job": "Day2",
+            "queue_s": 5.0,
+            "exec_s": 60.0,
+            "billed_min_norm": 1,
+            "_created_ts": 87400.0,
+            "_started_ts": 87405.0,
+            "_completed_ts": 87465.0,
+        },
+    ]
+    html_out = collect_ci_telemetry.render_waterfall_html(
+        {"repo": "o/r", "workflow": "ci.yml", "jobs": jobs}
+    )
+    assert "Run #1" in html_out
+    assert "Run #2" in html_out
+    assert "65.0s" in html_out
+    svg_start = html_out.index("<svg ")
+    svg_end = html_out.index("</svg>") + len("</svg>")
+    root = ET.fromstring(html_out[svg_start:svg_end])
+    rects = [el for el in root.iter() if el.tag.endswith("rect")]
+    assert len(rects) == 4
+    queue_widths = [
+        float(el.attrib["width"]) for el in rects if el.attrib["fill"] == "#d4a72c"
+    ]
+    exec_widths = [
+        float(el.attrib["width"]) for el in rects if el.attrib["fill"] == "#0969da"
+    ]
+    assert all(w > 40.0 for w in queue_widths)
+    assert all(w > 500.0 for w in exec_widths)
+
+
+def test_collect_telemetry_cli_rejects_colliding_outputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sample_data = {"repo": "o/r", "workflow": "ci.yml", "jobs": []}
+    monkeypatch.setattr(
+        collect_ci_telemetry, "collect_workflow", lambda **_kw: sample_data
+    )
+    target = tmp_path / "shared.json"
+    target.write_text("original", encoding="utf-8")
+    with pytest.raises(SystemExit, match="distinct"):
+        collect_ci_telemetry.main(
+            [
+                "--repo",
+                "o/r",
+                "--workflow",
+                "ci.yml",
+                "--perfetto-out",
+                str(target),
+                "--output",
+                str(tmp_path / "." / "shared.json"),
+            ]
+        )
+    assert target.read_text(encoding="utf-8") == "original"
+
+
 def test_run_ab_a1_alternates_order_and_reports_welch_and_band(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
