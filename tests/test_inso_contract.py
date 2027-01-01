@@ -32,6 +32,11 @@ _HOST = "127.0.0.1"
 
 
 def _find_real_inso() -> str | None:
+    configured = os.environ.get("INSOMNIA_RUN_INSO_BINARY", "").strip()
+    if configured:
+        candidate = Path(configured)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
     found = shutil.which("inso")
     if found:
         return found
@@ -146,12 +151,14 @@ def test_real_inso_collection_and_test_execution_succeeds(
     tmp_path: Path, local_fixture_server: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     inso_bin = _require_inso()
-    inso_dir = str(Path(inso_bin).parent)
+    shim_dir = tmp_path / "inso-shim"
+    shim_dir.mkdir()
+    (shim_dir / "inso").symlink_to(Path(inso_bin).resolve())
     current_path = os.environ.get("PATH", "")
-    path_parts = current_path.split(os.pathsep) if current_path else []
-    if inso_dir not in path_parts:
-        new_path = os.pathsep.join([inso_dir, *path_parts])
-        monkeypatch.setenv("PATH", new_path)
+    new_path = (
+        f"{shim_dir}{os.pathsep}{current_path}" if current_path else str(shim_dir)
+    )
+    monkeypatch.setenv("PATH", new_path)
     base_url = f"{_HOST}:8765"
     target_url = f"{_HOST}:{local_fixture_server}"
 
@@ -164,7 +171,9 @@ def test_real_inso_collection_and_test_execution_succeeds(
     )
     collection_report = InsoRunner().run_collection(
         InsoCollectionOptions(
-            working_dir=str(collection_file), identifier="wrk_passing_001"
+            working_dir=str(collection_file),
+            identifier="wrk_passing_001",
+            no_proxy=_HOST,
         )
     )
     assert collection_report.complete is True
@@ -182,7 +191,11 @@ def test_real_inso_collection_and_test_execution_succeeds(
         encoding="utf-8",
     )
     test_report = InsoRunner().run_test(
-        InsoTestOptions(working_dir=str(test_file), identifier="wrk_test_passing_001")
+        InsoTestOptions(
+            working_dir=str(test_file),
+            identifier="wrk_test_passing_001",
+            no_proxy=_HOST,
+        )
     )
     assert test_report.complete is True
     assert test_report.failed_count == 0
