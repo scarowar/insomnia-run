@@ -199,6 +199,9 @@ def adapter_process(tmp_path, monkeypatch):
                 (report_dir / "report.md").write_text("## File report\n")
             if write_junit and env.get("JUNIT_REPORT", "true").lower() == "true":
                 (report_dir / "junit.xml").write_text('<testsuite tests="1" />')
+            (report_dir / "ctrf.json").write_text(
+                '{"results":{"tool":{"name":"insomnia-run"},"summary":{},"tests":[]}}'
+            )
             if write_raw and env.get("INCLUDE_RAW_OUTPUT", "").lower() == "true":
                 (report_dir / "raw.txt").write_text("raw diagnostic")
             if during_run:
@@ -1070,6 +1073,7 @@ def test_read_action_report_rejects_same_size_tampering_and_oserror(
 
     (tmp_path / "report.md").write_text("# report\n", encoding="utf-8")
     (tmp_path / "junit.xml").write_text("<testsuite/>\n", encoding="utf-8")
+    (tmp_path / "ctrf.json").write_text("{}\n", encoding="utf-8")
     report = InsoRunReport(
         plan_end=1,
         results=[InsoResult(id=1, status=InsoStatus.PASS, description="ok")],
@@ -1120,6 +1124,7 @@ def test_read_action_report_decodes_oversized_report_without_reuse(
 
     (tmp_path / "report.md").write_text("# report\n", encoding="utf-8")
     (tmp_path / "junit.xml").write_text("<testsuite/>\n", encoding="utf-8")
+    (tmp_path / "ctrf.json").write_text("{}\n", encoding="utf-8")
     report = InsoRunReport(
         plan_end=1,
         results=[InsoResult(id=1, status=InsoStatus.PASS, description="ok")],
@@ -1149,6 +1154,7 @@ def test_read_action_report_enforces_regular_file_and_raw_output_guards(tmp_path
 
     (tmp_path / "report.md").write_text("# report\n", encoding="utf-8")
     (tmp_path / "junit.xml").write_text("<testsuite/>\n", encoding="utf-8")
+    (tmp_path / "ctrf.json").write_text("{}\n", encoding="utf-8")
     report = InsoRunReport(
         plan_end=1,
         results=[InsoResult(id=1, status=InsoStatus.PASS, description="ok")],
@@ -1206,6 +1212,7 @@ def test_oversized_report_json_fails_without_model_validation(tmp_path, monkeypa
 
     (tmp_path / "report.md").write_text("# report\n", encoding="utf-8")
     (tmp_path / "junit.xml").write_text("<testsuite/>\n", encoding="utf-8")
+    (tmp_path / "ctrf.json").write_text("{}\n", encoding="utf-8")
     report = InsoRunReport(
         plan_end=1,
         results=[InsoResult(id=1, status=InsoStatus.PASS, description="ok")],
@@ -1237,6 +1244,7 @@ def test_non_regular_markdown_and_junit_fail_closed(tmp_path):
     real_md.write_text("# external\n", encoding="utf-8")
     (tmp_path / "report.md").symlink_to(real_md)
     (tmp_path / "junit.xml").write_text("<testsuite/>\n", encoding="utf-8")
+    (tmp_path / "ctrf.json").write_text("{}\n", encoding="utf-8")
 
     loaded, _, markdown, code = action_runtime._read_action_report({}, tmp_path, 0)
     assert loaded is not None

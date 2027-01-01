@@ -98,6 +98,7 @@ _OPTIONS: dict[str, _Option] = {
         default=False,
     ),
     "junit_output": _Option("--junit-output", "Write a JUnit XML report to this path."),
+    "ctrf_output": _Option("--ctrf-output", "Write a CTRF JSON report to this path."),
     "json_output": _Option(
         "--json-output", "Write a normalized JSON report to this path."
     ),
@@ -152,6 +153,7 @@ COLLECTION_OPTIONS: tuple[str, ...] = (
     "output_format",
     "include_raw_output",
     "junit_output",
+    "ctrf_output",
     "json_output",
     "markdown_output",
     "raw_output_file",
@@ -180,6 +182,7 @@ TEST_OPTIONS: tuple[str, ...] = (
     "output_format",
     "include_raw_output",
     "junit_output",
+    "ctrf_output",
     "json_output",
     "markdown_output",
     "raw_output_file",

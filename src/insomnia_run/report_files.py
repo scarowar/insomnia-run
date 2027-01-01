@@ -97,6 +97,55 @@ def _open_parent(destination: Path, restricted: bool) -> int:
         raise
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+_SYMLINK_DEST_ERROR = "Report destination must not be a symlink."
+
+
+def _reject_symlink_ancestors(destination: Path) -> None:
+    if destination.is_symlink():
+        raise ValueError(_SYMLINK_DEST_ERROR)
+    for ancestor in destination.parent.parents:
+        if ancestor.is_symlink():
+            raise ValueError("Report destination parent must not be a symlink.")
+    if destination.parent.is_symlink():
+        raise ValueError("Report destination parent must not be a symlink.")
+
+
+def _write_report_file_nt(
+    destination: Path,
+    text: str,
+    *,
+    environment: Mapping[str, str],
+    others: tuple[str | Path, ...],
+    restricted: bool,
+) -> Path:
+    if restricted:
+        _reject_symlink_ancestors(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if restricted:
+        _reject_symlink_ancestors(destination)
+    elif destination.is_symlink():
+        raise ValueError(_SYMLINK_DEST_ERROR)
+    temp_path = destination.parent / (".insomnia-report-" + secrets.token_hex(12))
+    try:
+        descriptor = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        validate_destination(destination, environ=environment, other_paths=others)
+        if destination.is_symlink():
+            raise ValueError(_SYMLINK_DEST_ERROR)
+        os.replace(temp_path, destination)
+    finally:
+        with suppress(FileNotFoundError):
+            temp_path.unlink()
+    return destination
+
+
 def write_report_file(
     path: str | Path,
     text: str,
@@ -106,10 +155,23 @@ def write_report_file(
 ) -> Path:
     environment = os.environ if environ is None else environ
     others = tuple(other_paths)
+    restricted = environment.get("GITHUB_ACTIONS", "").lower() == "true"
+    if _is_windows():
+        raw_dest = Path(os.path.abspath(path))
+        if restricted:
+            _reject_symlink_ancestors(raw_dest)
+        destination = validate_destination(
+            path, environ=environment, other_paths=others
+        )
+        return _write_report_file_nt(
+            destination,
+            text,
+            environment=environment,
+            others=others,
+            restricted=restricted,
+        )
     destination = validate_destination(path, environ=environment, other_paths=others)
-    parent = _open_parent(
-        destination, environment.get("GITHUB_ACTIONS", "").lower() == "true"
-    )
+    parent = _open_parent(destination, restricted)
     temporary = ".insomnia-report-" + secrets.token_hex(12)
     try:
         descriptor = os.open(

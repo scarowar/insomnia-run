@@ -19,6 +19,7 @@ _REPORT_OPTION_NAMES = (
     "output_format",
     "include_raw_output",
     "junit_output",
+    "ctrf_output",
     "json_output",
     "markdown_output",
     "raw_output_file",

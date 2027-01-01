@@ -1,6 +1,7 @@
 import os
 import signal
 import stat
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 import re
@@ -74,6 +75,14 @@ _RUNTIME_ENVIRONMENT = frozenset(
         "SSL_CERT_DIR",
         "NODE_EXTRA_CA_CERTS",
         "NODE_USE_SYSTEM_CA",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "WINDIR",
     }
 )
 _PUBLIC_GITHUB_CONTEXT = {
@@ -128,7 +137,80 @@ class _OutputLimitError(subprocess.SubprocessError):
         )
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _windows_taskkill_path() -> str | None:
+    system_root = (
+        os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
+    )
+    candidate = Path(system_root) / "System32" / "taskkill.exe"
+    return str(candidate) if candidate.is_file() else None
+
+
+def _spawn_inso(
+    cmd: list[str],
+    stdout_capture: IO[bytes],
+    stderr_capture: IO[bytes],
+    child_env: dict[str, str],
+) -> subprocess.Popen[str]:
+    if _is_windows():
+        return subprocess.Popen(  # nosec B603
+            cmd,
+            stdout=stdout_capture,
+            stderr=stderr_capture,
+            encoding=_UTF8,
+            errors=_REPLACE_ERRORS,
+            shell=False,
+            env=child_env,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+    return subprocess.Popen(  # nosec B603
+        cmd,
+        stdout=stdout_capture,
+        stderr=stderr_capture,
+        encoding=_UTF8,
+        errors=_REPLACE_ERRORS,
+        start_new_session=True,
+        shell=False,
+        umask=0o077,
+        env=child_env,
+    )
+
+
+def _terminate_windows_process(process: subprocess.Popen[str]) -> None:
+    taskkill = _windows_taskkill_path()
+    if taskkill:
+        try:
+            result = subprocess.run(  # nosec B603 # System32 taskkill path with fixed flags
+                [taskkill, "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            if result.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError) as error:
+            print(
+                f"Warning: taskkill failed ({type(error).__name__}); falling back to kill.",
+                file=sys.stderr,
+            )
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
+    except OSError as error:
+        print(
+            f"Warning: failed to terminate Inso process ({type(error).__name__}).",
+            file=sys.stderr,
+        )
+
+
 def _terminate_process(process: subprocess.Popen[str]) -> None:
+    if _is_windows():
+        _terminate_windows_process(process)
+        return
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -324,25 +406,12 @@ class InsoRunner:
         *,
         environ: Mapping[str, str] | None = None,
     ):
-        if os.name != "posix":
-            raise NotImplementedError(
-                "InsoRunner requires POSIX process groups (Linux/macOS); Windows is unsupported."
-            )
         # Arguments are passed without a shell.
+        child_env = _inso_environment(os.environ if environ is None else environ)
         with (
             tempfile.TemporaryFile() as stdout_capture,
             tempfile.TemporaryFile() as stderr_capture,
-            subprocess.Popen(  # nosec B603
-                cmd,
-                stdout=stdout_capture,
-                stderr=stderr_capture,
-                encoding=_UTF8,
-                errors=_REPLACE_ERRORS,
-                start_new_session=True,
-                shell=False,
-                umask=0o077,
-                env=_inso_environment(os.environ if environ is None else environ),
-            ) as process,
+            _spawn_inso(cmd, stdout_capture, stderr_capture, child_env) as process,
         ):
             stdout, stderr = _wait_for_inso(
                 process, (stdout_capture, stderr_capture), timeout

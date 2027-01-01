@@ -1,3 +1,4 @@
+import json
 import re
 from collections import Counter
 from collections.abc import Mapping
@@ -926,6 +927,44 @@ class Reporter:
             + "</testsuite>\n"
         )
 
+    def generate_ctrf(self, report: InsoRunReport) -> str:
+        executions: dict[int, RequestExecution] = {}
+        for item in report.executions:
+            executions.setdefault(item.id, item)
+        tests = [
+            _ctrf_test_entry(result, executions, report.target_name)
+            for result in report.results
+        ]
+        run_error = report.evidence_error
+        if run_error is not None:
+            tests.append(
+                {
+                    "name": f"Insomnia {self._run_label(report)} execution error",
+                    "status": "other",
+                    "duration": 0,
+                    "message": run_error.message,
+                }
+            )
+        suite_time = self._suite_duration(report)
+        total_ms = _duration_ms(Decimal(suite_time)) if suite_time is not None else 0
+        payload = {
+            "results": {
+                "tool": {"name": "insomnia-run"},
+                "summary": {
+                    "tests": len(tests),
+                    "passed": report.passed_count,
+                    "failed": report.failed_count,
+                    "pending": 0,
+                    "skipped": report.skipped_count,
+                    "other": int(run_error is not None),
+                    "start": 0,
+                    "stop": total_ms,
+                },
+                "tests": tests,
+            }
+        }
+        return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
     @staticmethod
     def _suite_duration(report: InsoRunReport) -> str | None:
         if report.duration_seconds is not None:
@@ -942,6 +981,33 @@ class Reporter:
             )
             return _junit_time(duration)
         return None
+
+
+def _duration_ms(value: float | Decimal | None) -> int:
+    if value is None:
+        return 0
+    return max(0, round(float(value) * 1000))
+
+
+def _ctrf_test_entry(
+    result: InsoResult,
+    executions: Mapping[int, RequestExecution],
+    fallback_suite: str | None,
+) -> dict[str, object]:
+    execution = (
+        executions.get(result.execution_id) if result.execution_id is not None else None
+    )
+    suite = execution.name if execution and execution.name else fallback_suite
+    entry: dict[str, object] = {
+        "name": result.description,
+        "status": _STATUS_LABELS[result.status],
+        "duration": _duration_ms(result.duration_seconds),
+    }
+    if suite:
+        entry["suite"] = suite
+    if result.message:
+        entry["message"] = result.message
+    return entry
 
 
 _DEFAULT_GENERATE_MARKDOWN = Reporter.generate_markdown

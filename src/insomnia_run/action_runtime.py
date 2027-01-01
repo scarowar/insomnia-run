@@ -30,12 +30,20 @@ _MAX_REPORT_FILE_BYTES = 128 * 1024 * 1024
 _JSON_REPORT = "report.json"
 _MARKDOWN_REPORT = "report.md"
 _JUNIT_REPORT = "junit.xml"
+_CTRF_REPORT = "ctrf.json"
 _RAW_REPORT = "raw.txt"
-_REPORT_FILES = (_JUNIT_REPORT, _JSON_REPORT, _MARKDOWN_REPORT, _RAW_REPORT)
+_REPORT_FILES = (
+    _JUNIT_REPORT,
+    _CTRF_REPORT,
+    _JSON_REPORT,
+    _MARKDOWN_REPORT,
+    _RAW_REPORT,
+)
 _EMPTY_REPORT_OUTPUTS: dict[str, str] = {
     "report-directory": "",
     "json-file": "",
     "junit-file": "",
+    "ctrf-file": "",
     "raw-file": "",
     "total": "",
     "passed": "",
@@ -183,6 +191,7 @@ def _run_reports(
         junit_output=str(report_dir / _JUNIT_REPORT)
         if _env_bool(env, _JUNIT_REPORT_ENV, default=True)
         else None,
+        ctrf_output=str(report_dir / _CTRF_REPORT),
         raw_output_file=str(report_dir / _RAW_REPORT) if raw else None,
         redact_value=env.get("REDACT_VALUES", "").splitlines(),
         progress=_env_bool(env, "PROGRESS"),
@@ -236,7 +245,7 @@ def _read_raw_markdown(markdown_file: Path) -> str:
 def _required_report_files(
     env: dict[str, str], report_dir: Path, markdown_file: Path
 ) -> list[Path]:
-    required_files = [markdown_file]
+    required_files = [markdown_file, report_dir / _CTRF_REPORT]
     if _env_bool(env, _JUNIT_REPORT_ENV, default=True):
         required_files.append(report_dir / _JUNIT_REPORT)
     if _env_bool(env, _INCLUDE_RAW_ENV):
@@ -381,6 +390,8 @@ def _report_outputs(
     )
     if _env_bool(env, _JUNIT_REPORT_ENV, default=True) and junit.is_file():
         outputs["junit-file"] = str(junit)
+    if (report_dir / _CTRF_REPORT).is_file():
+        outputs["ctrf-file"] = str(report_dir / _CTRF_REPORT)
     if (report_dir / _RAW_REPORT).is_file():
         outputs["raw-file"] = str(report_dir / _RAW_REPORT)
     return outputs

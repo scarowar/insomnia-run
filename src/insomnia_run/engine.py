@@ -42,6 +42,7 @@ class ReportOptions:
     output_format: str | None = None
     include_raw_output: bool = False
     junit_output: str | None = None
+    ctrf_output: str | None = None
     json_output: str | None = None
     markdown_output: str | None = None
     raw_output_file: str | None = None
@@ -53,6 +54,7 @@ class ReportOptions:
     def destinations(self) -> dict[str, str | None]:
         return {
             "JUnit": self.junit_output,
+            "CTRF": self.ctrf_output,
             "JSON": self.json_output,
             "Markdown": self.markdown_output,
             "raw": self.raw_output_file,
@@ -400,6 +402,7 @@ def finalize_report_result(
         _echo(markdown, nl=False)
     serializers: dict[str, Callable[[], str]] = {
         "JUnit": lambda: reporter.generate_junit(report),
+        "CTRF": lambda: reporter.generate_ctrf(report),
         "JSON": lambda: serialized_json() + "\n",
         "Markdown": lambda: markdown,
         "raw": lambda: report.raw_output or "",

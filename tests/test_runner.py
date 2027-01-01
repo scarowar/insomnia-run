@@ -6,7 +6,6 @@ import signal
 from subprocess import TimeoutExpired
 import sys
 from threading import Event
-from types import SimpleNamespace
 from unittest.mock import patch
 from insomnia_run import runner as runner_mod
 from insomnia_run.runner import InsoRunner
@@ -85,15 +84,23 @@ def test_interruption_terminates_the_inso_process_group():
         kill_group.assert_called_once_with(12345, signal.SIGKILL)
 
 
-def test_non_posix_execution_is_rejected_before_launch():
+def test_windows_execution_uses_new_process_group_without_posix_kwargs():
     with (
         inso_output("") as popen,
-        patch("insomnia_run.runner.os", SimpleNamespace(name="nt")),
+        patch("insomnia_run.runner._is_windows", return_value=True),
+        patch(
+            "insomnia_run.runner.subprocess.CREATE_NEW_PROCESS_GROUP",
+            0x200,
+            create=True,
+        ),
     ):
-        with pytest.raises(NotImplementedError, match="POSIX"):
-            InsoRunner._run_command(["inso", "run", "test"], 5)
+        InsoRunner._run_command(["inso", "run", "test"], 5)
 
-        popen.assert_not_called()
+    popen.assert_called_once()
+    kwargs = popen.call_args.kwargs
+    assert kwargs["creationflags"] == 0x200
+    assert "start_new_session" not in kwargs
+    assert "umask" not in kwargs
 
 
 @pytest.mark.parametrize("failure", ["group", "kill", "drain", "drain_timeout"])
