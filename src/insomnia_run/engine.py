@@ -373,6 +373,8 @@ def finalize_report_result(
     trusted_workflow_url: bool = False,
     environ: Mapping[str, str] | None = None,
     in_place_redaction: bool = False,
+    start_time_ms: int | None = None,
+    stop_time_ms: int | None = None,
 ) -> RunOutcome:
     reporter = Reporter()
     report = report.model_copy(update={"run_error": report.evidence_error})
@@ -402,7 +404,9 @@ def finalize_report_result(
         _echo(markdown, nl=False)
     serializers: dict[str, Callable[[], str]] = {
         "JUnit": lambda: reporter.generate_junit(report),
-        "CTRF": lambda: reporter.generate_ctrf(report),
+        "CTRF": lambda: reporter.generate_ctrf(
+            report, start_time_ms=start_time_ms, stop_time_ms=stop_time_ms
+        ),
         "JSON": lambda: serialized_json() + "\n",
         "Markdown": lambda: markdown,
         "raw": lambda: report.raw_output or "",
@@ -459,6 +463,7 @@ def execute_run(
         capture_raw=capture_raw,
         environ=environ,
     )
+    started_ms = time.time_ns() // 1_000_000
     try:
         report = execute_report(
             lambda: (
@@ -471,6 +476,7 @@ def execute_run(
         )
     except InsoStartupError:
         return RunOutcome(exit_code=2, markdown_reusable=False)
+    stopped_ms = time.time_ns() // 1_000_000
     owns_report = runner.consume_fresh_report(report)
     return finalize_report_result(
         report,
@@ -484,4 +490,6 @@ def execute_run(
         trusted_workflow_url=trusted_workflow_url,
         environ=environ,
         in_place_redaction=owns_report,
+        start_time_ms=started_ms,
+        stop_time_ms=stopped_ms,
     )

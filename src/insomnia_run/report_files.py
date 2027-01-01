@@ -129,9 +129,12 @@ def _write_report_file_nt(
         _reject_symlink_ancestors(destination)
     elif destination.is_symlink():
         raise ValueError(_SYMLINK_DEST_ERROR)
+    parent_stat = destination.parent.stat(follow_symlinks=False)
     temp_path = destination.parent / (".insomnia-report-" + secrets.token_hex(12))
+    created = False
     try:
         descriptor = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
             stream.write(text)
             stream.flush()
@@ -139,10 +142,18 @@ def _write_report_file_nt(
         validate_destination(destination, environ=environment, other_paths=others)
         if destination.is_symlink():
             raise ValueError(_SYMLINK_DEST_ERROR)
+        if not os.path.samestat(
+            parent_stat, destination.parent.stat(follow_symlinks=False)
+        ):
+            raise ValueError("Report destination parent changed during writing.")
         os.replace(temp_path, destination)
     finally:
-        with suppress(FileNotFoundError):
-            temp_path.unlink()
+        if created:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(
+                    parent_stat, destination.parent.stat(follow_symlinks=False)
+                ):
+                    temp_path.unlink()
     return destination
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import tempfile
 import time
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Final, IO
 from urllib.parse import urlencode
 
@@ -149,6 +149,145 @@ def _windows_taskkill_path() -> str | None:
     return str(candidate) if candidate.is_file() else None
 
 
+_JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_WINDOWS_JOBS: dict[int, int | None] = {}
+_WINDOWS_JOBS_LOCK = Lock()
+
+
+def _win32_kernel32():
+    import ctypes
+
+    windll = getattr(ctypes, "windll", None)
+    kernel32 = getattr(windll, "kernel32", None) if windll is not None else None
+    if kernel32 is None:
+        return None
+    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p)
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.SetInformationJobObject.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    )
+    kernel32.SetInformationJobObject.restype = ctypes.c_int
+    kernel32.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    kernel32.TerminateJobObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    kernel32.TerminateJobObject.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.restype = ctypes.c_int
+    return kernel32
+
+
+def _build_kill_on_close_limit_info():
+    import ctypes
+
+    class _BasicLimitInfo(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _ExtendedLimitInfo(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimitInfo),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    info = _ExtendedLimitInfo()
+    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    return info
+
+
+def _attach_windows_job(process: subprocess.Popen[str]) -> int | None:
+    import ctypes
+
+    try:
+        kernel32 = _win32_kernel32()
+        if kernel32 is None:
+            return None
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _build_kill_on_close_limit_info()
+        configured = kernel32.SetInformationJobObject(
+            job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFO,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        handle = getattr(process, "_handle", None)
+        if (
+            not configured
+            or handle is None
+            or not kernel32.AssignProcessToJobObject(job, int(handle))
+        ):
+            kernel32.CloseHandle(job)
+            return None
+        with _WINDOWS_JOBS_LOCK:
+            _WINDOWS_JOBS[id(process)] = int(job)
+        return int(job)
+    except (AttributeError, OSError, ValueError) as error:
+        print(
+            f"Warning: failed to attach Windows Job Object ({type(error).__name__}).",
+            file=sys.stderr,
+        )
+        return None
+
+
+def _release_windows_job(process: subprocess.Popen[str]) -> None:
+    with _WINDOWS_JOBS_LOCK:
+        job = _WINDOWS_JOBS.pop(id(process), None)
+    if job is not None:
+        _terminate_windows_job(job)
+
+
+def _terminate_windows_job(job: int) -> bool:
+    kernel32 = None
+    try:
+        kernel32 = _win32_kernel32()
+        if kernel32 is None:
+            return False
+        return bool(kernel32.TerminateJobObject(job, 1))
+    except (AttributeError, OSError, ValueError) as error:
+        print(
+            f"Warning: failed to terminate Windows Job Object ({type(error).__name__}).",
+            file=sys.stderr,
+        )
+        return False
+    finally:
+        if kernel32 is not None:
+            try:
+                kernel32.CloseHandle(job)
+            except (AttributeError, OSError, ValueError) as error:
+                print(
+                    f"Warning: failed to close Windows Job Object ({type(error).__name__}).",
+                    file=sys.stderr,
+                )
+
+
 def _spawn_inso(
     cmd: list[str],
     stdout_capture: IO[bytes],
@@ -156,7 +295,7 @@ def _spawn_inso(
     child_env: dict[str, str],
 ) -> subprocess.Popen[str]:
     if _is_windows():
-        return subprocess.Popen(  # nosec B603
+        process = subprocess.Popen(  # nosec B603
             cmd,
             stdout=stdout_capture,
             stderr=stderr_capture,
@@ -166,6 +305,8 @@ def _spawn_inso(
             env=child_env,
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
+        _attach_windows_job(process)
+        return process
     return subprocess.Popen(  # nosec B603
         cmd,
         stdout=stdout_capture,
@@ -180,6 +321,19 @@ def _spawn_inso(
 
 
 def _terminate_windows_process(process: subprocess.Popen[str]) -> None:
+    key = id(process)
+    with _WINDOWS_JOBS_LOCK:
+        has_entry = key in _WINDOWS_JOBS
+        job = _WINDOWS_JOBS.get(key)
+        if has_entry and job is None:
+            return
+        if job is not None:
+            _WINDOWS_JOBS[key] = None
+    if job is not None:
+        if _terminate_windows_job(job):
+            return
+        with _WINDOWS_JOBS_LOCK:
+            _WINDOWS_JOBS.pop(key, None)
     taskkill = _windows_taskkill_path()
     if taskkill:
         try:
@@ -289,6 +443,7 @@ def _wait_for_inso(
     finally:
         stopped.set()
         watcher.join()
+        _release_windows_job(process)
     if exceeded.is_set():
         raise _OutputLimitError()
     return _read_captures(streams)

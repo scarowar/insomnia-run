@@ -79,8 +79,8 @@ def test_generate_ctrf_maps_statuses_suites_durations_and_redacts_secrets() -> N
     assert summary["pending"] == 0
     assert summary["skipped"] == 1
     assert summary["other"] == 1
-    assert summary["start"] == 0
-    assert summary["stop"] == 1250
+    assert summary["start"] > 1_000_000_000_000
+    assert summary["stop"] - summary["start"] == 1250
 
     tests = results["tests"]
     assert tests[0] == {
@@ -121,6 +121,8 @@ def test_execute_run_writes_ctrf_output_file(tmp_path: Path) -> None:
     parsed = json.loads(ctrf_path.read_text(encoding="utf-8"))
     assert parsed["results"]["summary"]["tests"] == 3
     assert parsed["results"]["summary"]["other"] == 0
+    assert parsed["results"]["summary"]["start"] > 1_000_000_000_000
+    assert parsed["results"]["summary"]["stop"] >= parsed["results"]["summary"]["start"]
 
 
 def test_action_runtime_emits_ctrf_file_and_empty_on_early_error(

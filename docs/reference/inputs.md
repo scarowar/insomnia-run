@@ -155,10 +155,11 @@ The comment/file output has a 60,000 UTF-8-byte budget. Failure descriptions tak
 insomnia-run run-collection -w insomnia-export.yaml \
   --json-output reports/report.json \
   --markdown-output reports/report.md \
-  --junit-output reports/junit.xml
+  --junit-output reports/junit.xml \
+  --ctrf-output reports/ctrf.json
 ```
 
-`--raw-output-file` explicitly writes redacted raw diagnostics without enabling them in the other formats. `--redact-value` is repeatable. `--capture-response-headers` is collection-only. Standalone progress and annotations default to off; enable `--progress` and `--annotations` explicitly.
+`--ctrf-output` writes a CTRF (Common Test Report Format) JSON report with `results.tool`, `results.summary` (including Unix-epoch millisecond `start` and `stop` timestamps), and `results.tests`. `--raw-output-file` explicitly writes redacted raw diagnostics without enabling them in the other formats. `--redact-value` is repeatable. `--capture-response-headers` is collection-only. Standalone progress and annotations default to off; enable `--progress` and `--annotations` explicitly.
 
 Legacy `--output-format json` still writes JSON only to stderr once a report exists. Progress, annotations, and report-write diagnostics then use stdout. Without that legacy option, progress and annotations use stderr; Markdown goes to stdout. The action reads files instead of parsing either stream.
 

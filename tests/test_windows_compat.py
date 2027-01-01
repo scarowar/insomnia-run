@@ -156,3 +156,74 @@ def test_windows_write_report_file_rejects_symlinks_when_restricted(
     ):
         report_files.write_report_file(link_file, "new", environ=env)
     assert real_file.read_text(encoding="utf-8") == "old"
+
+
+def test_windows_job_object_terminates_tree_without_taskkill() -> None:
+    fake_kernel32 = MagicMock()
+    fake_kernel32.CreateJobObjectW.return_value = 9001
+    fake_kernel32.SetInformationJobObject.return_value = 1
+    fake_kernel32.AssignProcessToJobObject.return_value = 1
+    fake_kernel32.TerminateJobObject.return_value = 1
+    fake_kernel32.CloseHandle.return_value = 1
+
+    proc = MagicMock(spec=subprocess.Popen)
+    proc.pid = 5150
+    proc._handle = 777
+
+    with (
+        patch.object(runner, "_is_windows", return_value=True),
+        patch.object(runner, "_win32_kernel32", return_value=fake_kernel32),
+        patch.object(runner.subprocess, "run") as run_mock,
+    ):
+        job = runner._attach_windows_job(proc)
+        assert job == 9001
+        fake_kernel32.AssignProcessToJobObject.assert_called_once_with(9001, 777)
+        runner._terminate_process(proc)
+        runner._terminate_process(proc)
+        runner._release_windows_job(proc)
+
+    fake_kernel32.TerminateJobObject.assert_called_once_with(9001, 1)
+    fake_kernel32.CloseHandle.assert_called_once_with(9001)
+    run_mock.assert_not_called()
+    proc.kill.assert_not_called()
+
+
+def test_windows_write_report_file_rejects_swapped_parent_directory(
+    tmp_path: Path,
+) -> None:
+    target_dir = tmp_path / "reports"
+    target_dir.mkdir()
+    moved_dir = tmp_path / "reports-old"
+    target = target_dir / "report.json"
+    decoy_temp: Path | None = None
+
+    original_validate = report_files.validate_destination
+    calls = 0
+
+    def swap_parent(path, **kwargs):
+        nonlocal calls, decoy_temp
+        calls += 1
+        result = original_validate(path, **kwargs)
+        if calls == 2:
+            existing = list(target_dir.glob(".insomnia-report-*"))
+            assert len(existing) == 1
+            target_dir.rename(moved_dir)
+            target_dir.mkdir()
+            decoy_temp = target_dir / existing[0].name
+            decoy_temp.write_text("unrelated", encoding="utf-8")
+        return result
+
+    with (
+        patch.object(report_files, "_is_windows", return_value=True),
+        patch.object(report_files, "validate_destination", side_effect=swap_parent),
+        pytest.raises(ValueError, match="parent changed"),
+    ):
+        report_files.write_report_file(
+            target,
+            '{"ok": true}\n',
+            environ={"GITHUB_ACTIONS": "false"},
+        )
+
+    assert not target.exists()
+    assert decoy_temp is not None
+    assert decoy_temp.read_text(encoding="utf-8") == "unrelated"

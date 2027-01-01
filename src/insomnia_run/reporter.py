@@ -927,7 +927,15 @@ class Reporter:
             + "</testsuite>\n"
         )
 
-    def generate_ctrf(self, report: InsoRunReport) -> str:
+    def generate_ctrf(
+        self,
+        report: InsoRunReport,
+        *,
+        start_time_ms: int | None = None,
+        stop_time_ms: int | None = None,
+    ) -> str:
+        import time
+
         executions: dict[int, RequestExecution] = {}
         for item in report.executions:
             executions.setdefault(item.id, item)
@@ -947,6 +955,14 @@ class Reporter:
             )
         suite_time = self._suite_duration(report)
         total_ms = _duration_ms(Decimal(suite_time)) if suite_time is not None else 0
+        stop_ms = (
+            stop_time_ms if stop_time_ms is not None else time.time_ns() // 1_000_000
+        )
+        start_ms = (
+            start_time_ms if start_time_ms is not None else max(0, stop_ms - total_ms)
+        )
+        if stop_ms < start_ms:
+            stop_ms = start_ms
         payload = {
             "results": {
                 "tool": {"name": "insomnia-run"},
@@ -957,8 +973,8 @@ class Reporter:
                     "pending": 0,
                     "skipped": report.skipped_count,
                     "other": int(run_error is not None),
-                    "start": 0,
-                    "stop": total_ms,
+                    "start": start_ms,
+                    "stop": stop_ms,
                 },
                 "tests": tests,
             }
