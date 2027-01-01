@@ -53,7 +53,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: '3.14.8'
+          python-version: '3.12'
       - name: Verify signer, selected commit, and protected-branch checks
         env:
           GH_TOKEN: ${{ github.token }}
@@ -69,20 +69,7 @@ jobs:
 
   build:
     needs: verify
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            python-target: cpython-3.14.8-linux-x86_64-gnu
-            uv-sha256: eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220
-          - os: macos-15-intel
-            python-target: cpython-3.14.8-macos-x86_64-none
-            uv-sha256: bb7b805bdcf3d0bc8c74ceb94569e6b3e8aa35bd492acdbb9d46bf46d9d4ff6b
-          - os: macos-26
-            python-target: cpython-3.14.8-macos-aarch64-none
-            uv-sha256: cfe454573412ff7380d15fc7dae5997ab53ffce72fce0a78e91ddbc84001acd2
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Harden runner
@@ -93,36 +80,23 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
       - name: Install verified uv
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: '0.13.1'
-          checksum: ${{ matrix.uv-sha256 }}
+          checksum: eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220
           enable-cache: false
-      - name: Install reviewed bundle Python
-        id: python
-        env:
-          PYTHON_TARGET: ${{ matrix.python-target }}
-        run: |
-          echo "542bf79edef9770b216e379066743f256dda36f1374c60106e7d30d9ac1c86a8  python-downloads.json" | shasum -a 256 --check
-          install_dir="${RUNNER_TEMP}/insomnia-run-python"
-          uv python install "$PYTHON_TARGET" --no-config --no-bin --install-dir "$install_dir" --python-downloads-json-url "$GITHUB_WORKSPACE/python-downloads.json"
-          echo "executable=${install_dir}/${PYTHON_TARGET}/bin/python3.14" >> "$GITHUB_OUTPUT"
       - name: Install locked build tools
-        env:
-          UV_PYTHON: ${{ steps.python.outputs.executable }}
-          UV_PYTHON_DOWNLOADS: never
         run: uv sync --frozen --dev --no-install-project --no-build
-      - name: Build distributions, SBOM, and native runtime bundle
-        env:
-          UV_PYTHON: ${{ steps.python.outputs.executable }}
-          UV_PYTHON_DOWNLOADS: never
-          BUNDLE_ONLY: ${{ matrix.os != 'ubuntu-24.04' && '--bundle-only' || '' }}
-        run: uv run --frozen --no-sync --no-build python scripts/build_release.py build --directory release-assets ${BUNDLE_ONLY:+--bundle-only}
+      - name: Build distributions and SBOM
+        run: uv run --frozen --no-sync --no-build python scripts/build_release.py build --directory release-assets
       - name: Preserve candidate assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.os }}
+          name: release-ubuntu-24.04
           path: release-assets/*
           if-no-files-found: error
           retention-days: 7
@@ -143,7 +117,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: '3.14.8'
+          python-version: '3.12'
       - name: Install verified uv
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
@@ -193,7 +167,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: '3.14.8'
+          python-version: '3.12'
       - name: Install verified uv
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:

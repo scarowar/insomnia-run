@@ -53,7 +53,7 @@ def test_inso_redirect_hides_malformed_url_credentials(
     assert "Downloads require an unambiguous HTTPS URL" in output.err
 
 
-@pytest.mark.parametrize("script", ["verify_inso_release.py", "install_runtime.py"])
+@pytest.mark.parametrize("script", ["verify_inso_release.py"])
 @pytest.mark.parametrize("source", ["archive", "token-origin"])
 @pytest.mark.parametrize("separator", ["\uff0f", "\uff1a"])
 def test_installer_cli_hides_malformed_url_credentials(
@@ -62,28 +62,16 @@ def test_installer_cli_hides_malformed_url_credentials(
     project = Path(__file__).resolve().parents[1]
     credential = "CANARY_URL_SECRET_7921"
     location = f"https://user:{credential}@mirror.example{separator}private/archive"
-    if script == "verify_inso_release.py":
-        arguments = [
-            "--asset",
-            "inso-linux-x64-99.0.0.tar.xz",
-            "--inso-sha256",
-            "a" * 64,
-            "--cache-directory",
-            str(tmp_path / "cache"),
-            "--inso-archive",
-            location if source == "archive" else str(tmp_path / "local"),
-        ]
-    else:
-        arguments = [
-            "--project",
-            str(project),
-            "--venv",
-            str(tmp_path / "venv"),
-            "--runtime-bundle",
-            location if source == "archive" else str(tmp_path / "local"),
-            "--runtime-bundle-sha256",
-            "a" * 64,
-        ]
+    arguments = [
+        "--asset",
+        "inso-linux-x64-99.0.0.tar.xz",
+        "--inso-sha256",
+        "a" * 64,
+        "--cache-directory",
+        str(tmp_path / "cache"),
+        "--inso-archive",
+        location if source == "archive" else str(tmp_path / "local"),
+    ]
     arguments.extend(
         [
             "--download-token-origin",
@@ -110,8 +98,4 @@ def test_installer_cli_hides_malformed_url_credentials(
     assert result.stdout == ""
     assert credential not in result.stderr
     assert "Traceback" not in result.stderr
-    if script == "verify_inso_release.py":
-        assert "Downloads require an unambiguous HTTPS URL" in result.stderr
-    else:
-        assert "Runtime installation failed:" in result.stderr
-        assert "Downloads require an unambiguous HTTPS URL" in result.stderr
+    assert "Downloads require an unambiguous HTTPS URL" in result.stderr

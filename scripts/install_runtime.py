@@ -1,6 +1,5 @@
-"""Install the frozen source runtime or an explicitly verified wheel bundle."""
+"""Download a verified HTTPS or local Inso release archive."""
 
-import argparse
 from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import io
@@ -9,31 +8,21 @@ from pathlib import Path
 import secrets
 import signal
 import stat
-import subprocess  # nosec B404 # installation invokes uv with argument vectors
-import sys
-import sysconfig
-import tempfile
-import tarfile
 import time
 from typing import Any, BinaryIO, Callable, Iterator, Literal, Protocol, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-import zipfile
 
 from runtime_bundle import (
     MAX_ARCHIVE_BYTES,
     SNAPSHOT_MEMORY_LIMIT,
-    extract_verified,
     regular_file,
     open_directory,
     require_directory_identity,
     require_digest,
-    runner_path,
     sha256_file,
     snapshot_verified_fileobj,
-    verify_bundle,
-    tool_environment,
 )
 
 
@@ -518,176 +507,3 @@ def download_archive(
                 os.unlink(staged, dir_fd=parent)
             except FileNotFoundError:
                 pass
-
-
-def install_runtime(
-    project: Path,
-    venv: Path,
-    uv: str,
-    *,
-    bundle: str = "",
-    bundle_sha256: str = "",
-    token: str = "",
-    origin: str = "",
-    offline: bool = False,
-    download_origins: tuple[str, ...] = (),
-) -> None:
-    python = sys.executable
-    if bool(bundle) != bool(bundle_sha256):
-        raise ValueError(
-            "runtime-bundle and runtime-bundle-sha256 must be provided together"
-        )
-    if venv.exists() or venv.is_symlink():
-        raise ValueError("Runtime virtual environment destination must not exist")
-    environment = tool_environment(offline=offline)
-    prefix = [uv] + (["--offline"] if offline else [])
-
-    def run(arguments, *, extra_environment=None):
-        subprocess.run(  # nosec B603 # fixed uv operations, isolated validated destinations
-            prefix + arguments,
-            env={**environment, **(extra_environment or {})},
-            check=True,
-        )
-
-    with tempfile.TemporaryDirectory(prefix="insomnia-runtime-") as scratch:
-        root = Path(scratch)
-        verified = None
-        if bundle:
-            require_digest(bundle_sha256)
-            archive = root / "bundle"
-            download_archive(
-                bundle,
-                archive,
-                token=token,
-                origin=origin,
-                offline=offline,
-                download_origins=download_origins,
-            )
-            extracted = root / "verified"
-            extract_verified(archive, bundle_sha256, extracted)
-            verified = verify_bundle(
-                extracted,
-                project,
-                sys.implementation.cache_tag,
-                sysconfig.get_platform(),
-                uv=uv,
-            )
-        run(
-            [
-                "venv",
-                "--no-project",
-                "--no-python-downloads",
-                "--python",
-                python,
-                str(venv),
-            ]
-        )
-        interpreter = str(venv / "bin" / "python")
-        if verified:
-            run(
-                [
-                    "pip",
-                    "install",
-                    "--no-index",
-                    "--no-build",
-                    "--require-hashes",
-                    "--find-links",
-                    str(verified.root / "wheels"),
-                    "--python",
-                    interpreter,
-                    "--requirement",
-                    str(verified.requirements),
-                ]
-            )
-        else:
-            wheels = root / "wheels"
-            run(
-                [
-                    "build",
-                    "--wheel",
-                    "--project",
-                    str(project),
-                    "--out-dir",
-                    str(wheels),
-                    "--python",
-                    python,
-                    "--no-python-downloads",
-                ]
-            )
-            run(
-                [
-                    "sync",
-                    "--frozen",
-                    "--no-dev",
-                    "--no-build",
-                    "--no-install-project",
-                    "--project",
-                    str(project),
-                    "--python",
-                    python,
-                    "--no-python-downloads",
-                ],
-                extra_environment={"UV_PROJECT_ENVIRONMENT": str(venv)},
-            )
-            built = list(wheels.glob("*.whl"))
-            if len(built) != 1:
-                raise ValueError(
-                    "Source build must produce exactly one application wheel"
-                )
-            run(
-                [
-                    "pip",
-                    "install",
-                    "--no-build",
-                    "--no-deps",
-                    "--no-index",
-                    "--python",
-                    interpreter,
-                    str(built[0]),
-                ]
-            )
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project", type=Path, required=True)
-    parser.add_argument("--venv", type=Path, required=True)
-    parser.add_argument("--uv", default="uv")
-    parser.add_argument("--runtime-bundle", default="")
-    parser.add_argument("--runtime-bundle-sha256", default="")
-    parser.add_argument("--download-token-origin", default="")
-    parser.add_argument("--download-origin", action="append", default=[])
-    parser.add_argument("--offline-install", action="store_true")
-    args = parser.parse_args()
-    try:
-        if os.environ.get("RUNNER_TEMP"):
-            runner_path(args.venv, Path(os.environ["RUNNER_TEMP"]))
-        install_runtime(
-            args.project,
-            args.venv,
-            args.uv,
-            bundle=args.runtime_bundle,
-            bundle_sha256=args.runtime_bundle_sha256,
-            token=os.environ.get("INSOMNIA_RUN_DOWNLOAD_TOKEN", ""),
-            origin=args.download_token_origin,
-            offline=args.offline_install,
-            download_origins=tuple(args.download_origin),
-        )
-    except (
-        OSError,
-        ValueError,
-        subprocess.SubprocessError,
-        tarfile.TarError,
-        zipfile.BadZipFile,
-    ) as error:
-        diagnostic = (
-            str(error) if isinstance(error, ValueError) else type(error).__name__
-        )
-        parser.exit(
-            1,
-            f"Runtime installation failed: {diagnostic}. Check installer inputs and provisioned materials.\n",
-        )
-
-
-if __name__ == "__main__":
-    main()

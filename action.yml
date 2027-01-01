@@ -32,12 +32,6 @@ inputs:
   inso-archive:
     description: "Optional local path or HTTPS Inso archive. Requires inso-sha256."
     required: false
-  runtime-bundle:
-    description: "Optional local path or HTTPS platform-verified runtime bundle. Direct zero-dependency Python 3.10+ execution is the default."
-    required: false
-  runtime-bundle-sha256:
-    description: "Required trusted SHA-256 when runtime-bundle is selected."
-    required: false
   download-token:
     description: "Optional credential for the exact HTTPS download-token-origin only."
     required: false
@@ -45,14 +39,11 @@ inputs:
     description: "Exact HTTPS origin authorized to receive download-token, including after redirects. Other origins never receive it."
     required: false
   download-origins:
-    description: "Additional exact HTTPS origins authorized for Inso and runtime-bundle downloads and redirects, one per line."
+    description: "Additional exact HTTPS origins authorized for Inso downloads and redirects, one per line."
     default: ""
   offline-install:
     description: "Forbid installer and cache network access. Requires provisioned tools and installation materials. Does not restrict collection HTTP traffic."
     default: "false"
-  python-version:
-    description: "Use system Python or the reviewed managed 3.14.8 build. Runtime bundles automatically select 3.14.8."
-    default: "system"
   redact-values:
     description: "Additional sensitive values, one per line, to redact from published reports."
     required: false
@@ -240,97 +231,31 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Check uv
-      id: check-uv
+    - name: Validate Inputs
+      id: validate-inputs
       shell: bash
       env:
-        INSOMNIA_RUN_UV_VERSION: "0.13.1"
         OFFLINE_INSTALL: ${{ inputs.offline-install }}
         CACHE_INSO: ${{ inputs.cache-inso }}
         PR_COMMENT: ${{ inputs.pr-comment }}
         FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
-        PYTHON_VERSION: ${{ inputs.python-version }}
-        RUNTIME_BUNDLE: ${{ inputs.runtime-bundle }}
-        RUNTIME_BUNDLE_SHA256: ${{ inputs.runtime-bundle-sha256 }}
       run: |
         set -euo pipefail
         [[ "$OFFLINE_INSTALL" == "true" || "$OFFLINE_INSTALL" == "false" ]] || { echo "::error::offline-install must be true or false."; exit 1; }
         case "$CACHE_INSO" in [Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]) ;; *) echo "::error::cache-inso must be true or false."; exit 1 ;; esac
         case "$PR_COMMENT" in [Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]) ;; *) echo "::error::pr-comment must be true or false."; exit 1 ;; esac
         case "$FAIL_ON_ERROR" in [Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]) ;; *) echo "::error::fail-on-error must be true or false."; exit 1 ;; esac
-        [[ "$PYTHON_VERSION" == "system" || "$PYTHON_VERSION" == "3.14.8" ]] || { echo "::error::python-version must be system or 3.14.8."; exit 1; }
-        if [[ -n "${RUNTIME_BUNDLE:-}" || -n "${RUNTIME_BUNDLE_SHA256:-}" ]]; then
-          if [[ -z "${RUNTIME_BUNDLE:-}" || -z "${RUNTIME_BUNDLE_SHA256:-}" ]]; then
-            echo "::error::runtime-bundle and runtime-bundle-sha256 must be provided together."
-            exit 1
-          fi
-          if [[ ! "$RUNTIME_BUNDLE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
-            echo "::error::runtime-bundle-sha256 must be a 64-character hex SHA-256 digest."
-            exit 1
-          fi
-        fi
-        if [[ -n "${RUNTIME_BUNDLE:-}" && "$PYTHON_VERSION" == "system" ]]; then
-          PYTHON_VERSION="3.14.8"
-        fi
-        if [[ "$PYTHON_VERSION" == "system" && -z "${RUNTIME_BUNDLE:-}" ]]; then
-          echo "needs-setup=false" >> "$GITHUB_OUTPUT"
-          echo "needs-venv=false" >> "$GITHUB_OUTPUT"
-          printf 'python-version=%s\n' "$PYTHON_VERSION" >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        if command -v uv >/dev/null 2>&1 && [[ "$(uv --version | awk '{print $2}')" == "$INSOMNIA_RUN_UV_VERSION" ]]; then
-          echo "needs-setup=false" >> "$GITHUB_OUTPUT"
-        else
-          [[ "$OFFLINE_INSTALL" != "true" ]] || { echo "::error::Offline installation requires preinstalled uv 0.13.1."; exit 1; }
-          case "${RUNNER_OS}-${RUNNER_ARCH}" in
-            Linux-X64|macOS-X64|macOS-ARM64) ;;
-            *) echo "::error::Preinstall uv 0.13.1 on this platform."; exit 1 ;;
-          esac
-          echo "needs-setup=true" >> "$GITHUB_OUTPUT"
-        fi
-        echo "needs-venv=true" >> "$GITHUB_OUTPUT"
-        printf 'python-version=%s\n' "$PYTHON_VERSION" >> "$GITHUB_OUTPUT"
-
-    - name: Setup uv
-      if: steps.check-uv.outputs.needs-setup == 'true'
-      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-      with:
-        version: "0.13.1"
-        checksum: ${{ (runner.os == 'Linux' && runner.arch == 'X64' && 'eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220') || (runner.os == 'macOS' && runner.arch == 'ARM64' && 'cfe454573412ff7380d15fc7dae5997ab53ffce72fce0a78e91ddbc84001acd2') || (runner.os == 'macOS' && runner.arch == 'X64' && 'bb7b805bdcf3d0bc8c74ceb94569e6b3e8aa35bd492acdbb9d46bf46d9d4ff6b') || '' }}
-        working-directory: ${{ github.action_path }}
-        github-token: ${{ inputs.github-com-token || (github.server_url == 'https://github.com' && github.token) || '' }}
-        enable-cache: ${{ inputs.offline-install != 'true' }}
-        save-cache: ${{ inputs.offline-install != 'true' && github.event_name != 'issue_comment' && github.event_name != 'pull_request_target' }}
 
     - name: Verify Python Requirements
       id: python
       shell: bash
-      env:
-        PYTHON_VERSION: ${{ steps.check-uv.outputs.python-version }}
-        OFFLINE_INSTALL: ${{ inputs.offline-install }}
-        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         if [[ "$RUNNER_OS" == "Windows" ]]; then
           echo "::error::Insomnia Run currently supports Linux and macOS runners. Windows is not supported."
           exit 1
         fi
-        if [[ "$PYTHON_VERSION" == "3.14.8" ]]; then
-          case "${RUNNER_OS}-${RUNNER_ARCH}" in
-            Linux-X64) target="cpython-3.14.8-linux-x86_64-gnu"; digest="$(sha256sum "${ACTION_PATH}/python-downloads.json" | awk '{print $1}')" ;;
-            macOS-X64) target="cpython-3.14.8-macos-x86_64-none"; digest="$(shasum -a 256 "${ACTION_PATH}/python-downloads.json" | awk '{print $1}')" ;;
-            macOS-ARM64) target="cpython-3.14.8-macos-aarch64-none"; digest="$(shasum -a 256 "${ACTION_PATH}/python-downloads.json" | awk '{print $1}')" ;;
-            *) echo "::error::Managed Python supports Linux x64 and macOS x64/ARM64."; exit 1 ;;
-          esac
-          [[ "$digest" == "542bf79edef9770b216e379066743f256dda36f1374c60106e7d30d9ac1c86a8" ]] || { echo "::error::Reviewed Python manifest verification failed."; exit 1; }
-          install_dir="${RUNNER_TEMP}/insomnia-run-python"
-          args=(python install "$target" --no-config --no-bin --install-dir "$install_dir" --python-downloads-json-url "${ACTION_PATH}/python-downloads.json")
-          if [[ "$OFFLINE_INSTALL" == "true" ]]; then
-            args+=(--offline)
-          fi
-          uv "${args[@]}"
-          python_bin="${install_dir}/${target}/bin/python3.14"
-        elif command -v python3 &> /dev/null; then
+        if command -v python3 &> /dev/null; then
           python_bin="$(command -v python3)"
         else
           echo "::error::insomnia-run requires Python 3.10 or higher in PATH"
@@ -458,7 +383,6 @@ runs:
         OFFLINE_INSTALL: ${{ inputs.offline-install }}
         CUSTOM_DOWNLOAD_TOKEN: ${{ inputs.download-token }}
         CUSTOM_DOWNLOAD_ORIGIN: ${{ inputs.download-token-origin }}
-        RUNTIME_BUNDLE: ${{ inputs.runtime-bundle }}
         DOWNLOAD_ORIGINS: ${{ inputs.download-origins }}
         PUBLIC_DOWNLOAD_TOKEN: ${{ inputs.github-com-token || (github.server_url == 'https://github.com' && github.token) || '' }}
       run: |
@@ -471,12 +395,7 @@ runs:
           origin="${origin%"${origin##*[![:space:]]}"}"
           [[ -z "$origin" ]] || args+=(--download-origin "$origin")
         done <<< "${DOWNLOAD_ORIGINS:-}"
-        normalized_token_origin="$(printf '%s' "${CUSTOM_DOWNLOAD_ORIGIN%$'\r'}" | tr '[:upper:]' '[:lower:]')"
-        normalized_token_origin="${normalized_token_origin%/}"
-        if [[ "$normalized_token_origin" =~ ^(https://github\.com):(0*443)?$ ]]; then
-          normalized_token_origin="${BASH_REMATCH[1]}"
-        fi
-        if [[ -n "$CUSTOM_DOWNLOAD_TOKEN" && ( -n "$INSO_ARCHIVE" || -z "${RUNTIME_BUNDLE:-}" || "$normalized_token_origin" == "https://github.com" ) ]]; then
+        if [[ -n "$CUSTOM_DOWNLOAD_TOKEN" ]]; then
           export INSOMNIA_RUN_DOWNLOAD_TOKEN="$CUSTOM_DOWNLOAD_TOKEN"
           args+=(--download-token-origin "$CUSTOM_DOWNLOAD_ORIGIN")
         else
@@ -537,40 +456,10 @@ runs:
         path: ${{ runner.temp }}/insomnia-run-download/${{ inputs.inso-version }}
         key: ${{ steps.inso-identity.outputs.key }}
 
-    - name: Install insomnia-run
-      id: install-runtime
-      if: steps.check-uv.outputs.needs-venv == 'true'
-      shell: bash
-      env:
-        PYTHON_BIN: ${{ steps.python.outputs.executable }}
-        ACTION_PATH: ${{ github.action_path }}
-        RUNTIME_BUNDLE: ${{ inputs.runtime-bundle }}
-        RUNTIME_BUNDLE_SHA256: ${{ inputs.runtime-bundle-sha256 }}
-        INSOMNIA_RUN_DOWNLOAD_TOKEN: ${{ inputs.download-token }}
-        DOWNLOAD_TOKEN_ORIGIN: ${{ inputs.download-token-origin }}
-        DOWNLOAD_ORIGINS: ${{ inputs.download-origins }}
-        OFFLINE_INSTALL: ${{ inputs.offline-install }}
-      run: |
-        set -euo pipefail
-        # Each invocation owns its environment; no package installation modifies the runner Python.
-        VENV_PARENT="$(mktemp -d "${RUNNER_TEMP}/insomnia-run-venv.XXXXXX")"
-        INSOMNIA_RUN_VENV="${VENV_PARENT}/venv"
-        args=(--project "$ACTION_PATH" --venv "$INSOMNIA_RUN_VENV" --runtime-bundle "$RUNTIME_BUNDLE" --runtime-bundle-sha256 "$RUNTIME_BUNDLE_SHA256" --download-token-origin "$DOWNLOAD_TOKEN_ORIGIN")
-        while IFS= read -r origin; do
-          origin="${origin%$'\r'}"
-          origin="${origin#"${origin%%[![:space:]]*}"}"
-          origin="${origin%"${origin##*[![:space:]]}"}"
-          [[ -z "$origin" ]] || args+=(--download-origin "$origin")
-        done <<< "${DOWNLOAD_ORIGINS:-}"
-        [[ "$OFFLINE_INSTALL" == "true" ]] && args+=(--offline-install)
-        "$PYTHON_BIN" "${ACTION_PATH}/scripts/install_runtime.py" "${args[@]}"
-        printf 'venv=%s\n' "$INSOMNIA_RUN_VENV" >> "$GITHUB_OUTPUT"
-
     - name: Run Insomnia
       id: run-cli
       shell: bash
       env:
-        INSOMNIA_RUN_VENV: ${{ steps.install-runtime.outputs.venv }}
         PYTHON_BIN: ${{ steps.python.outputs.executable }}
         ACTION_PATH: ${{ github.action_path }}
         INSOMNIA_RUN_INSO_VERSION: ${{ steps.detect-inso.outputs.version || steps.install-inso.outputs.version || steps.verify-inso.outputs.version }}
@@ -620,12 +509,8 @@ runs:
         if [[ "$USE_INSTALLED_INSO" == "true" ]]; then
           export PATH="${RUNNER_TEMP}/insomnia-run-inso/bin:${PATH}"
         fi
-        if [[ -n "${INSOMNIA_RUN_VENV:-}" ]]; then
-          "${INSOMNIA_RUN_VENV}/bin/python" -IB -m insomnia_run.action_runtime
-        else
-          [[ -n "${PYTHON_BIN:-}" && -n "${ACTION_PATH:-}" ]] || { echo "::error::Python executable or action path is missing."; exit 1; }
-          "${PYTHON_BIN}" -IB -c 'import os, runpy, sys; sys.path.insert(0, os.path.join(sys.argv.pop(1), "src")); runpy.run_module("insomnia_run.action_runtime", run_name="__main__", alter_sys=True)' "$ACTION_PATH"
-        fi
+        [[ -n "${PYTHON_BIN:-}" && -n "${ACTION_PATH:-}" ]] || { echo "::error::Python executable or action path is missing."; exit 1; }
+        "${PYTHON_BIN}" -IB -c 'import os, runpy, sys; sys.path.insert(0, os.path.join(sys.argv.pop(1), "src")); runpy.run_module("insomnia_run.action_runtime", run_name="__main__", alter_sys=True)' "$ACTION_PATH"
 
     - name: Upload report artifact
       if: inputs.upload-artifact == 'true' && steps.run-cli.outputs.report-directory != ''
@@ -641,7 +526,6 @@ runs:
       if: ${{ !cancelled() && steps.run-cli.outputs.report-directory != '' }}
       shell: bash
       env:
-        INSOMNIA_RUN_VENV: ${{ steps.install-runtime.outputs.venv }}
         PYTHON_BIN: ${{ steps.python.outputs.executable }}
         ACTION_PATH: ${{ github.action_path }}
         ACTION_COMMENT_ENABLED: ${{ inputs.pr-comment }}
@@ -658,12 +542,8 @@ runs:
           fi
           exit 0
         fi
-        if [[ -n "${INSOMNIA_RUN_VENV:-}" ]]; then
-          "${INSOMNIA_RUN_VENV}/bin/python" -IB -m insomnia_run.publication
-        else
-          [[ -n "${PYTHON_BIN:-}" && -n "${ACTION_PATH:-}" ]] || { echo "::error::Python executable or action path is missing."; exit 1; }
-          "${PYTHON_BIN}" -IB -c 'import os, runpy, sys; sys.path.insert(0, os.path.join(sys.argv.pop(1), "src")); runpy.run_module("insomnia_run.publication", run_name="__main__", alter_sys=True)' "$ACTION_PATH"
-        fi
+        [[ -n "${PYTHON_BIN:-}" && -n "${ACTION_PATH:-}" ]] || { echo "::error::Python executable or action path is missing."; exit 1; }
+        "${PYTHON_BIN}" -IB -c 'import os, runpy, sys; sys.path.insert(0, os.path.join(sys.argv.pop(1), "src")); runpy.run_module("insomnia_run.publication", run_name="__main__", alter_sys=True)' "$ACTION_PATH"
 
     - name: Check for Failures
       if: ${{ !cancelled() }}

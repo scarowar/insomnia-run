@@ -49,21 +49,19 @@ Optional `upload-artifact` supports GitHub.com and GitHub Enterprise Cloud, incl
 
 ### Installation
 
-The default `python-version: system` path executes `src/` directly on Python 3.10+ with zero third-party runtime dependencies (`dependencies = []`), skipping `uv`, wheel builds, and virtualenv creation. When managed Python or an explicit `runtime-bundle` is selected, the toolchain pins `uv 0.13.1` and disables runtime dependency source builds; `uv_build 0.13.1` is used only when building on managed Python `3.14.8` without `runtime-bundle`.
+`insomnia-run` executes `src/` directly on system Python 3.10+ with zero third-party runtime dependencies (`dependencies = []`), skipping `uv`, wheel builds, and virtualenv creation.
 
 Unbundled Inso archives require a trusted `inso-sha256`; checksum discovery no longer calls the release-metadata API. An explicit local/HTTPS `inso-archive` requires that digest and does not skip verification when a matching binary is preinstalled. Bundled digest conflicts fail. Cached archives are verified on restore.
 
-Optional `runtime-bundle` installation requires `runtime-bundle-sha256`, matching source/lock/Python/platform identity, and a valid hashed pure-Python wheel bundle. It never silently switches modes.
+Linux x64 and macOS support automatic Inso installation; Apple Silicon still needs Rosetta for the official Inso binary. Linux ARM needs compatible provisioned tools; Windows is unsupported.
 
-`python-version: system` keeps an existing Python 3.10+ interpreter for direct zero-dependency execution. Setting `runtime-bundle` automatically selects managed CPython `3.14.8`, including when `python-version` is `system`. The explicit managed option is reviewed CPython `3.14.8`, not latest. Linux x64 and macOS support automatic installation; Apple Silicon still needs Rosetta for the official Inso binary. Linux ARM needs compatible provisioned tools; Windows is unsupported.
-
-For offline installation, provision tools and caches or local archives/bundles, then set `offline-install: "true"`. This disables installer/cache network access, not API traffic from your collection or network access by comments/uploads. Dependency actions still need approved mirroring/allowlisting. See [enterprise requirements](reference/inputs.md#enterprise-runners).
+For offline installation, provision Python 3.10+ and matching Inso (or a local archive and digest), then set `offline-install: "true"`. This disables installer/cache network access, not API traffic from your collection or network access by comments/uploads. Dependency actions still need approved mirroring/allowlisting. See [enterprise requirements](reference/inputs.md#enterprise-runners).
 
 Use `inso-archive` and `inso-sha256` for provisioned local Inso archives rather than relying on internal cache filenames. Archive-cache identities change with the cache layout.
 
 Keep credentials separate: `github-token` is for instance comments, `github-com-token` is for public GitHub downloads, and artifacts use runner runtime credentials. A private archive token requires an exact `download-token-origin`; enterprise instance credentials are not public-download credentials.
 
-Inso and runtime-bundle downloads allow only GitHub.com, its API, and its release-asset host by default. List a private mirror's initial HTTPS origin and every additional redirect origin in `download-origins`; credentials remain restricted separately to `download-token-origin`. Local archives remain supported without origin authorization. See the [download configuration example](reference/inputs.md#enterprise-runners). This restriction does not apply to uv's managed-Python downloads or collection HTTP requests.
+Inso downloads allow only GitHub.com, its API, and its release-asset host by default. List a private mirror's initial HTTPS origin and every additional redirect origin in `download-origins`; credentials remain restricted separately to `download-token-origin`. Local archives remain supported without origin authorization. See the [download configuration example](reference/inputs.md#enterprise-runners). This restriction does not apply to collection HTTP requests.
 
 ### Input Paths and Configuration
 

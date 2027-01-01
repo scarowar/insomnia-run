@@ -12,7 +12,6 @@ from pathlib import Path
 import re
 import subprocess  # nosec B404 # release tooling executes fixed argument vectors
 import sys
-import sysconfig
 import tempfile
 from urllib.parse import quote
 
@@ -24,6 +23,8 @@ TAG = re.compile(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", re.ASCII)
 COMMIT_PATTERN = r"[a-f0-9]{40}"
 PROJECT_FILE = "pyproject.toml"
 SBOM_SUFFIX = ".cyclonedx.json"
+_CHECKSUMS_FILE = "SHA256SUMS"
+_BUILD_CMD = "build"
 _UTF8 = "utf-8"
 
 
@@ -238,90 +239,40 @@ def digest(path: Path) -> str:
 
 
 def write_checksums(directory: Path) -> None:
-    paths = [path for path in asset_paths(directory) if path.name != "SHA256SUMS"]
+    paths = [path for path in asset_paths(directory) if path.name != _CHECKSUMS_FILE]
     contents = "".join(f"{digest(path)}  {path.name}\n" for path in paths)
-    (directory / "SHA256SUMS").write_text(contents, encoding="ascii")
-
-
-def bundle_platform(bundle: Path, project: Path, wheel: Path) -> str:
-    from runtime_bundle import extract_verified, regular_file, verify_bundle
-
-    with tempfile.TemporaryDirectory(prefix="insomnia-release-verify-") as scratch:
-        extracted = Path(scratch) / "contents"
-        extract_verified(bundle, digest(bundle), extracted)
-        manifest_path = extracted / "manifest.json"
-        try:
-            with regular_file(manifest_path) as stream:
-                raw_manifest = stream.read(64 * 1024 + 1)
-        except OSError as error:
-            raise ValueError(
-                "Runtime bundle manifest must be a regular file"
-            ) from error
-        if len(raw_manifest) > 64 * 1024:
-            raise ValueError("Runtime bundle manifest is too large")
-        try:
-            manifest = json.loads(raw_manifest.decode(_UTF8))
-        except (ValueError, RecursionError) as error:
-            raise ValueError("Runtime bundle manifest is not valid JSON") from error
-        platform = manifest.get("platform") if isinstance(manifest, dict) else None
-        if not isinstance(platform, str) or not platform:
-            raise ValueError("Runtime bundle manifest is missing platform")
-        verified = verify_bundle(extracted, project, "cpython-314", platform)
-        if digest(verified.application) != digest(wheel):
-            raise ValueError("Runtime application wheel differs from the release wheel")
-        if platform == "linux-x86_64":
-            return "linux-x86_64"
-        if platform.startswith("macosx-") and platform.endswith("-x86_64"):
-            return "macos-x86_64"
-        if platform.startswith("macosx-") and platform.endswith("-arm64"):
-            return "macos-arm64"
-        raise ValueError("Unexpected runtime bundle platform")
+    (directory / _CHECKSUMS_FILE).write_text(contents, encoding="ascii")
 
 
 def validate_asset_set(directory: Path, tag: str, project: Path | None = None) -> None:
+    del project
     if not TAG.fullmatch(tag):
         raise ValueError("Invalid release tag")
     version = tag.removeprefix("v")
     paths = asset_paths(directory)
     wheel = f"insomnia_run-{version}-py3-none-any.whl"
     source = f"insomnia_run-{version}.tar.gz"
-    bundles = [
-        path
-        for path in paths
-        if path.name != source and path.name.endswith((".tar.gz", ".zip"))
-    ]
-    expected = (
-        {wheel, source, "SHA256SUMS"}
-        | {path.name for path in bundles}
-        | {path.name + SBOM_SUFFIX for path in bundles}
-    )
-    if len(bundles) != 3 or {path.name for path in paths} != expected:
+    sbom_path = directory / f"insomnia_run-{version}{SBOM_SUFFIX}"
+    expected = {wheel, source, sbom_path.name, _CHECKSUMS_FILE}
+    if {path.name for path in paths} != expected:
         raise ValueError(
-            "Release assets are not complete: distributions, three native bundles, SBOMs, and checksums are required"
+            "Release assets are not complete: wheel, source archive, SBOM, and checksums are required"
         )
     actual_sums = "".join(
-        f"{digest(path)}  {path.name}\n" for path in paths if path.name != "SHA256SUMS"
+        f"{digest(path)}  {path.name}\n"
+        for path in paths
+        if path.name != _CHECKSUMS_FILE
     )
-    if (directory / "SHA256SUMS").read_text(encoding="ascii") != actual_sums:
+    if (directory / _CHECKSUMS_FILE).read_text(encoding="ascii") != actual_sums:
         raise ValueError("Release asset checksums differ")
-    if project is None:
-        raise ValueError("Release bundle verification requires the source project")
-    platforms = set()
-    for bundle in bundles:
-        family = bundle_platform(bundle, project, directory / wheel)
-        if family in platforms:
-            raise ValueError("Duplicate runtime bundle platform")
-        platforms.add(family)
-        sbom = json.loads(
-            (directory / (bundle.name + SBOM_SUFFIX)).read_text(encoding=_UTF8)
-        )
-        component = sbom.get("metadata", {}).get("component", {})
-        if (
-            sbom.get("bomFormat") != "CycloneDX"
-            or component.get("name") != "insomnia-run"
-            or component.get("version") != version
-        ):
-            raise ValueError("Runtime SBOM project identity differs")
+    sbom = json.loads(sbom_path.read_text(encoding=_UTF8))
+    component = sbom.get("metadata", {}).get("component", {})
+    if (
+        sbom.get("bomFormat") != "CycloneDX"
+        or component.get("name") != "insomnia-run"
+        or component.get("version") != version
+    ):
+        raise ValueError("Release SBOM project identity differs")
 
 
 def verify_remote_asset(
@@ -410,24 +361,19 @@ def publish_assets(
     return [path.name for path in paths]
 
 
-def build(root: Path, output: Path, *, bundle_only: bool = False) -> None:
+def build(root: Path, output: Path) -> None:
     require_clean_tracked_tree(root)
     if output.exists() and any(output.iterdir()):
         raise ValueError("Build output must be empty")
     output.mkdir(parents=True, exist_ok=True)
     os.environ["SOURCE_DATE_EPOCH"] = git(root, "show", "-s", "--format=%ct", "HEAD")
-    if not bundle_only:
-        subprocess.run(["uv", "build", "--out-dir", str(output)], cwd=root, check=True)  # nosec B603, B607 # pinned release uv
-    # Kept in the installer module so producer and verifier share one identity format.
-    from runtime_bundle import build_bundle, extract_verified, verify_bundle
-
-    bundle = build_bundle(root, output)
+    subprocess.run(["uv", _BUILD_CMD, "--out-dir", str(output)], cwd=root, check=True)  # nosec B603, B607 # pinned release uv
+    wheels = list(output.glob("insomnia_run-*-py3-none-any.whl"))
+    if len(wheels) != 1:
+        raise ValueError("Release build must produce exactly one application wheel")
+    wheel = wheels[0]
+    version = wheel.name.removeprefix("insomnia_run-").removesuffix("-py3-none-any.whl")
     with tempfile.TemporaryDirectory(prefix="insomnia-release-sbom-") as scratch:
-        extracted = Path(scratch) / "contents"
-        extract_verified(bundle, digest(bundle), extracted)
-        verified = verify_bundle(
-            extracted, root, sys.implementation.cache_tag, sysconfig.get_platform()
-        )
         environment = Path(scratch) / "runtime"
         subprocess.run(  # nosec B603, B607 # pinned release uv, fixed venv arguments
             [
@@ -442,7 +388,7 @@ def build(root: Path, output: Path, *, bundle_only: bool = False) -> None:
             cwd=root,
             check=True,
         )
-        subprocess.run(  # nosec B603, B607 # offline install from verified hashed wheels
+        subprocess.run(  # nosec B603, B607 # offline install from built release wheel
             [
                 "uv",
                 "pip",
@@ -452,11 +398,7 @@ def build(root: Path, output: Path, *, bundle_only: bool = False) -> None:
                 "--no-index",
                 "--no-build",
                 "--no-deps",
-                "--require-hashes",
-                "--find-links",
-                str(extracted / "wheels"),
-                "-r",
-                str(verified.requirements),
+                str(wheel),
             ],
             cwd=root,
             check=True,
@@ -476,7 +418,7 @@ def build(root: Path, output: Path, *, bundle_only: bool = False) -> None:
                 "--of",
                 "JSON",
                 "-o",
-                str(output / (bundle.name + SBOM_SUFFIX)),
+                str(output / f"insomnia_run-{version}{SBOM_SUFFIX}"),
             ],
             cwd=root,
             check=True,
@@ -486,7 +428,7 @@ def build(root: Path, output: Path, *, bundle_only: bool = False) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=("verify", "build", "checksums", "validate", "publish")
+        "command", choices=("verify", _BUILD_CMD, "checksums", "validate", "publish")
     )
     parser.add_argument(
         "--root", type=Path, default=Path(__file__).resolve().parents[1]
@@ -494,7 +436,6 @@ def main() -> None:
     parser.add_argument("--directory", type=Path, default=Path("release-assets"))
     parser.add_argument("--tag", default="")
     parser.add_argument("--commit", default="")
-    parser.add_argument("--bundle-only", action="store_true")
     parser.add_argument(
         "--publish",
         action="store_true",
@@ -504,8 +445,8 @@ def main() -> None:
     root = args.root.resolve()
     if args.command == "verify":
         verify(root, args.tag, args.commit)
-    elif args.command == "build":
-        build(root, args.directory.resolve(), bundle_only=args.bundle_only)
+    elif args.command == _BUILD_CMD:
+        build(root, args.directory.resolve())
     elif args.command == "checksums":
         write_checksums(args.directory)
     elif args.command == "validate":

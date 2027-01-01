@@ -87,14 +87,11 @@ Report destinations in Actions must be below the workspace or runner temporary d
 | `inso-sha256` | Empty | Trusted 64-hex-character archive digest. Required when installing an archive with no bundled digest; archive verification rejects conflicts with bundled digests. |
 | `inso-archive` | Empty | Explicit local archive path or HTTPS URL. Requires `inso-sha256`; forces archive verification even if Inso is preinstalled. |
 | `cache-inso` | `true` | Cache verified Inso releases. Bundled releases cache the extracted binary checked against its bundled digest; custom archives cache the archive. Identity includes version, platform, digest, and custom archive source. Restores are verified again. |
-| `runtime-bundle` | Empty | Explicit local path or HTTPS URL for a platform-verified runtime bundle. Omission uses direct zero-dependency execution on system Python 3.10+, while managed CPython `3.14.8` builds and installs a wheel in a virtual environment. |
-| `runtime-bundle-sha256` | Empty | Required trusted archive digest when `runtime-bundle` is set. |
 | `download-token` | Empty | Private archive credential restricted to `download-token-origin`. |
 | `download-token-origin` | Empty | Exact HTTPS origin authorized to receive `download-token`. No path or query. |
-| `download-origins` | Empty | Additional exact HTTPS origins authorized for Inso/runtime-bundle downloads and redirects, one per line. No wildcards, paths, or queries. |
+| `download-origins` | Empty | Additional exact HTTPS origins authorized for Inso downloads and redirects, one per line. No wildcards, paths, or queries. |
 | `github-com-token` | Empty | Public GitHub download credential. On GitHub.com the workflow token is the fallback; enterprise instance tokens are not forwarded. |
 | `offline-install` | `false` | Forbid installer/cache network access. Requires provisioned tools and local installation materials. |
-| `python-version` | `system` | Use system Python 3.10+, or select the reviewed managed CPython `3.14.8` build. Setting `runtime-bundle` automatically selects `3.14.8` to match release bundles. |
 
 ## Action Outputs
 
@@ -203,15 +200,13 @@ Automatic PR comments need `pull-requests: write`. Explicit issue comments need 
 
 ## Enterprise Runners
 
-System mode uses an existing Python 3.10+ interpreter and runs `src/` directly with zero third-party runtime dependencies, without `uv`, wheel builds, or a virtualenv. Managed mode selects the reviewed standard CPython 3.14.8 build for Linux x64, macOS Intel, or macOS ARM64; it is not a moving latest-Python selector. When managed Python or `runtime-bundle` is selected, the toolchain pins `uv 0.13.1`; `uv_build 0.13.1` is required only when building on managed Python `3.14.8` without `runtime-bundle`. Automatic uv/Inso installation supports Linux x64 and macOS; Apple Silicon needs Rosetta for the official x64 Inso binary. Linux ARM requires provisioned compatible tools; Windows is unsupported. Dependency actions require a compatible Actions Runner (at least 2.327.1 for the pinned Node.js 24 actions).
+`insomnia-run` uses an existing Python 3.10+ interpreter and runs `src/` directly with zero third-party runtime dependencies (`dependencies = []`), without `uv`, wheel builds, or a virtualenv. Automatic Inso installation supports Linux x64 and macOS; Apple Silicon needs Rosetta for the official x64 Inso binary. Linux ARM requires provisioned compatible tools; Windows is unsupported. Dependency actions require a compatible Actions Runner (at least 2.327.1 for the pinned Node.js 24 actions).
 
-These asset targets do not qualify every operating-system revision or Linux distribution. Validate the selected binaries against the runner's OS/runtime requirements. Managed Python uses the reviewed local download manifest and its build hashes; later installation/execution does not implicitly download a different interpreter.
+These asset targets do not qualify every operating-system revision or Linux distribution. Validate the selected binaries against the runner's OS/runtime requirements.
 
 On self-hosted runners, use a private `RUNNER_TEMP`. Installer-managed directories must belong to the runner user or root and deny group and other write access. Only the standard `/tmp` and `/var/tmp` sticky roots receive a shared-directory exception. A custom `TMPDIR` must satisfy the ordinary ownership and permission checks.
 
-Direct execution on system Python 3.10+ is the default because `insomnia-run` declares no third-party runtime dependencies (`dependencies = []`). A `runtime-bundle` is an explicit alternative packaging the pure-Python wheel, not an automatic fallback. Its trusted archive hash, source/lock identity, Python/platform identity, wheel hashes, and manifest must all agree. A bundle built for a different checkout or interpreter is rejected.
-
-`offline-install: "true"` disables installer downloads and remote cache operations. On the default `python-version: system` path, provision matching Inso and Python 3.10+. For managed Python `3.14.8` with `runtime-bundle`, also provision matching `uv 0.13.1`, the reviewed managed Python build, and the compatible local bundle. For managed Python `3.14.8` without `runtime-bundle`, provision matching `uv 0.13.1`, the reviewed managed Python build, and the cached `uv_build 0.13.1` backend wheel. Public artifact URLs in the lockfile are not redirected merely by setting an index mirror. GitHub must still resolve dependency actions through the installation's supported mirroring/allowlisting. Optional comments and uploads use their own network services; collection HTTP requests are not sandboxed by offline installation.
+`offline-install: "true"` disables installer downloads and remote cache operations. Provision matching Inso and Python 3.10+. GitHub must still resolve dependency actions through the installation's supported mirroring/allowlisting. Optional comments and uploads use their own network services; collection HTTP requests are not sandboxed by offline installation.
 
 For offline Inso provisioning, use an exact-version preinstalled binary or set `inso-archive` to a local archive with its trusted `inso-sha256`. Internal archive-cache filenames and keys may change; the explicit archive input is the supported provisioning interface.
 
@@ -223,7 +218,7 @@ There are three separate GitHub credential audiences:
 
 Private archive downloads may additionally use `download-token`, restricted to the exact HTTPS `download-token-origin` on every request, including redirects. Other origins never receive it. Installer credentials are not intended for collection execution; use `env-var` or the supported vault integration for API-test credentials.
 
-Inso and runtime-bundle downloads allow `https://github.com`, `https://api.github.com`, and `https://release-assets.githubusercontent.com` by default. A private mirror requires explicit authorization of its origin and each redirect destination:
+Inso downloads allow `https://github.com`, `https://api.github.com`, and `https://release-assets.githubusercontent.com` by default. A private mirror requires explicit authorization of its origin and each redirect destination:
 
 ```yaml
 with:

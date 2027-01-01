@@ -373,21 +373,17 @@ def test_download_parent_swap_never_publishes_outside(tmp_path, monkeypatch):
     assert not (outside / "archive").exists()
 
 
-@pytest.mark.parametrize("script", ["install_runtime.py", "verify_inso_release.py"])
+@pytest.mark.parametrize("script", ["verify_inso_release.py"])
 def test_installer_rejects_redundant_authority_options(script, tmp_path):
     import subprocess
 
-    option = "--python" if script == "install_runtime.py" else "--manifest"
-    args = (
-        ["--project", str(tmp_path), "--venv", str(tmp_path / "venv")]
-        if script == "install_runtime.py"
-        else [
-            "--asset",
-            "inso-linux-x64-13.3.1.tar.xz",
-            "--cache-directory",
-            str(tmp_path / "archive"),
-        ]
-    )
+    option = "--manifest"
+    args = [
+        "--asset",
+        "inso-linux-x64-13.3.1.tar.xz",
+        "--cache-directory",
+        str(tmp_path / "archive"),
+    ]
     result = subprocess.run(
         [
             sys.executable,

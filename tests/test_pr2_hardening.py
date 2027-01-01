@@ -14,7 +14,6 @@ import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import build_release
 import runtime_bundle
 import verify_inso_release
 
@@ -292,17 +291,13 @@ def test_open_directory_rejects_writable_or_symlink_below_runner_temp(
         ("FAIL_ON_ERROR", "fail-on-error must be true or false"),
     ],
 )
-def test_check_uv_validates_all_boolean_inputs(tmp_path, var_name, expected_msg):
-    step = _load_step("Check uv")
+def test_validate_inputs_validates_all_boolean_inputs(tmp_path, var_name, expected_msg):
+    step = _load_step("Validate Inputs")
     env = {
-        "INSOMNIA_RUN_UV_VERSION": "0.13.1",
         "OFFLINE_INSTALL": "false",
         "CACHE_INSO": "true",
         "PR_COMMENT": "false",
         "FAIL_ON_ERROR": "true",
-        "PYTHON_VERSION": "system",
-        "RUNTIME_BUNDLE": "",
-        "RUNTIME_BUNDLE_SHA256": "",
     }
     env[var_name] = "typo"
     result = _run_bash_step(step, tmp_path, **env)
@@ -315,19 +310,15 @@ def test_check_uv_validates_all_boolean_inputs(tmp_path, var_name, expected_msg)
     assert expected_msg in ws_result.stdout
 
 
-def test_check_uv_accepts_boolean_case_variants(tmp_path):
-    step = _load_step("Check uv")
+def test_validate_inputs_accepts_boolean_case_variants(tmp_path):
+    step = _load_step("Validate Inputs")
     result = _run_bash_step(
         step,
         tmp_path,
-        INSOMNIA_RUN_UV_VERSION="0.13.1",
         OFFLINE_INSTALL="false",
         CACHE_INSO="True",
         PR_COMMENT="FALSE",
         FAIL_ON_ERROR="True",
-        PYTHON_VERSION="system",
-        RUNTIME_BUNDLE="",
-        RUNTIME_BUNDLE_SHA256="",
     )
     assert result.returncode == 0, result.stderr
 
@@ -382,7 +373,7 @@ def test_detect_inso_skips_unverified_path_binary_when_sha_set(tmp_path):
     assert "found=false" in (tmp_path / "output").read_text(encoding="utf-8")
 
 
-def test_install_inso_decouples_runtime_bundle_token_and_trims_crlf(tmp_path):
+def test_install_inso_uses_custom_token_and_trims_crlf(tmp_path):
     capture = tmp_path / "captured.txt"
     action_dir = tmp_path / "action"
     scripts_dir = action_dir / "scripts"
@@ -403,26 +394,19 @@ def test_install_inso_decouples_runtime_bundle_token_and_trims_crlf(tmp_path):
         INSO_ARCHIVE="",
         INSO_ASSET="inso-linux-x64-13.3.1.tar.xz",
         OFFLINE_INSTALL="false",
-        CUSTOM_DOWNLOAD_TOKEN="corp-bundle-token",
+        CUSTOM_DOWNLOAD_TOKEN="corp-download-token",
         CUSTOM_DOWNLOAD_ORIGIN="https://mirror.corp",
-        RUNTIME_BUNDLE="https://mirror.corp/runtime.tar.gz",
         DOWNLOAD_ORIGINS="  https://mirror.corp\r\n\r\nhttps://cdn.corp  \r\n",
         PUBLIC_DOWNLOAD_TOKEN="public-gh-token",
     )
     assert result.returncode == 0, result.stderr
     captured = capture.read_text(encoding="utf-8").splitlines()
-    assert captured[0] == "public-gh-token"
+    assert captured[0] == "corp-download-token"
     flag_pairs = set(zip(captured, captured[1:]))
-    assert ("--download-token-origin", "https://github.com") in flag_pairs
+    assert ("--download-token-origin", "https://mirror.corp") in flag_pairs
     assert ("--download-origin", "https://mirror.corp") in flag_pairs
     assert ("--download-origin", "https://cdn.corp") in flag_pairs
     assert all(not line.endswith("\r") for line in captured)
-
-
-def test_install_runtime_retains_venv_parent_without_rmdir():
-    step = _load_step("Install insomnia-run")
-    assert "rmdir" not in step["run"]
-    assert "INSOMNIA_RUN_VENV" not in step["env"]
 
 
 @pytest.mark.parametrize(
@@ -493,39 +477,8 @@ def test_install_inso_keeps_custom_token_for_canonical_github_origins(tmp_path, 
         OFFLINE_INSTALL="false",
         CUSTOM_DOWNLOAD_TOKEN="custom-gh-token",
         CUSTOM_DOWNLOAD_ORIGIN=origin,
-        RUNTIME_BUNDLE="https://mirror.corp/runtime.tar.gz",
         DOWNLOAD_ORIGINS="",
         PUBLIC_DOWNLOAD_TOKEN="public-gh-token",
     )
     assert result.returncode == 0, result.stderr
     assert capture.read_text(encoding="utf-8") == "custom-gh-token"
-
-
-def test_build_release_bundle_platform_rejects_deeply_nested_manifest(
-    tmp_path, monkeypatch
-):
-    bundle = tmp_path / "bundle.tar.gz"
-    bundle.write_bytes(b"stub")
-
-    def _fake_extract(_bundle, _sha, destination):
-        destination.mkdir(parents=True, exist_ok=True)
-        (destination / "manifest.json").write_bytes(b"[" * 32000 + b"]" * 32000)
-
-    monkeypatch.setattr(runtime_bundle, "extract_verified", _fake_extract)
-    with pytest.raises(ValueError, match=r"(not valid JSON|missing platform)"):
-        build_release.bundle_platform(bundle, ROOT, bundle)
-
-
-def test_build_release_bundle_platform_rejects_malformed_manifest(
-    tmp_path, monkeypatch
-):
-    bundle = tmp_path / "bundle.tar.gz"
-    bundle.write_bytes(b"stub")
-
-    def _fake_extract(_bundle, _sha, destination):
-        destination.mkdir(parents=True, exist_ok=True)
-        (destination / "manifest.json").write_text('{"other": 1}', encoding="utf-8")
-
-    monkeypatch.setattr(runtime_bundle, "extract_verified", _fake_extract)
-    with pytest.raises(ValueError, match="missing platform"):
-        build_release.bundle_platform(bundle, ROOT, bundle)

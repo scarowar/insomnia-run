@@ -80,72 +80,7 @@ jobs:
           iteration-count: "2"
           disable-cert-validation: "true"
           verbose: "true"
-          python-version: "3.14.8"
           pr-comment: "false"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          version: "0.13.1"
-          checksum: ${{ (runner.os == 'Linux' && runner.arch == 'X64' && 'eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220') || (runner.os == 'macOS' && runner.arch == 'ARM64' && 'cfe454573412ff7380d15fc7dae5997ab53ffce72fce0a78e91ddbc84001acd2') || (runner.os == 'macOS' && runner.arch == 'X64' && 'bb7b805bdcf3d0bc8c74ceb94569e6b3e8aa35bd492acdbb9d46bf46d9d4ff6b') || '' }}
-          enable-cache: false
-
-      - name: Build verified native runtime bundle
-        id: bundle
-        env:
-          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/insomnia-bundle-builder
-          UV_PYTHON: "3.14.8"
-          UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}/insomnia-run-python
-          UV_PYTHON_DOWNLOADS: never
-        run: |
-          uv sync --frozen --dev --no-build --no-install-project --python "3.14.8"
-          uv run --frozen --no-sync python scripts/build_release.py build --directory "${RUNNER_TEMP}/consumer-bundle" --bundle-only
-          python3 - <<'PY'
-          import hashlib, os
-          from pathlib import Path
-          bundle, = (Path(os.environ['RUNNER_TEMP']) / 'consumer-bundle').glob('insomnia-run-runtime-*.tar.gz')
-          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-              output.write(f'path={bundle}\nsha256={hashlib.sha256(bundle.read_bytes()).hexdigest()}\n')
-          PY
-
-      - name: Consume bundle offline with an empty cache
-        id: bundled
-        uses: ./
-        env:
-          UV_CACHE_DIR: ${{ runner.temp }}/empty-consumer-cache
-        with:
-          command: collection
-          working-directory: tests/fixtures/passing_suite.yaml
-          environment: Test Environment
-          runtime-bundle: ${{ steps.bundle.outputs.path }}
-          runtime-bundle-sha256: ${{ steps.bundle.outputs.sha256 }}
-          offline-install: "true"
-          pr-comment: "false"
-
-      - name: Compare source and offline bundle reports
-        env:
-          SOURCE_JSON: ${{ steps.source.outputs.json-file }}
-          BUNDLE_JSON: ${{ steps.bundled.outputs.json-file }}
-          BUNDLE_JUNIT: ${{ steps.bundled.outputs.junit-file }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          from xml.etree import ElementTree
-          def observable(value):
-              if isinstance(value, dict):
-                  return {key: observable(item) for key, item in value.items() if key != 'duration_seconds'}
-              if isinstance(value, list):
-                  return [observable(item) for item in value]
-              return value
-          source = json.loads(Path(os.environ['SOURCE_JSON']).read_text())
-          bundled = json.loads(Path(os.environ['BUNDLE_JSON']).read_text())
-          if observable(source) != observable(bundled):
-              raise SystemExit('Source and offline bundle reports differ')
-          suite = ElementTree.parse(os.environ['BUNDLE_JUNIT']).getroot()
-          if suite.get('tests') != '3' or suite.get('failures') != '0':
-              raise SystemExit('Offline bundle JUnit results differ')
-          PY
 
   test-test-command:
     name: Test Test Command

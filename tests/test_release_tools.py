@@ -682,11 +682,16 @@ def test_release_refuses_tracked_changes_before_identity_or_build(
 ):
     root, git, commit, api = release_checkout
     dirty_release_source(root, git, mutation)
-    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    import runtime_bundle
+    real_run = release.subprocess.run
+    build_calls = []
 
-    identity = Mock(side_effect=AssertionError("Dirty source reached bundle identity"))
-    monkeypatch.setattr(runtime_bundle, "source_digest", identity)
+    def guarded_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "git":
+            return real_run(cmd, *args, **kwargs)
+        build_calls.append(cmd)
+        raise AssertionError("Dirty source reached build")
+
+    monkeypatch.setattr(release.subprocess, "run", guarded_run)
     output = root / "release-assets"
     if operation == "verify":
         release_operation = release.verify
@@ -696,7 +701,7 @@ def test_release_refuses_tracked_changes_before_identity_or_build(
         arguments = (root, output)
     with pytest.raises(ValueError, match="tracked"):
         release_operation(*arguments)
-    identity.assert_not_called()
+    assert build_calls == []
     api.assert_not_called()
     release.tested_commit.assert_not_called()
     assert not output.exists()
@@ -807,20 +812,26 @@ def test_release_refuses_missing_or_unsuccessful_extended_validation(
         release.verify(root, "v0.2.0", commit)
 
 
-def test_release_build_allows_untracked_assets_before_bundle_identity(
+def test_release_build_allows_untracked_assets_before_build(
     release, release_checkout, monkeypatch
 ):
     root, _, _, _ = release_checkout
     (root / "generated.txt").write_text("untracked")
-    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    import runtime_bundle
+    real_run = release.subprocess.run
+    build_calls = []
 
-    build = Mock(side_effect=RuntimeError("reached clean build"))
-    monkeypatch.setattr(runtime_bundle, "build_bundle", build)
+    def guarded_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "git":
+            return real_run(cmd, *args, **kwargs)
+        build_calls.append(cmd)
+        raise RuntimeError("reached clean build")
+
+    monkeypatch.setattr(release.subprocess, "run", guarded_run)
     monkeypatch.setenv("SOURCE_DATE_EPOCH", "0")
     with pytest.raises(RuntimeError, match="reached clean build"):
-        release.build(root, root / "release-assets", bundle_only=True)
-    build.assert_called_once()
+        release.build(root, root / "release-assets")
+    assert len(build_calls) == 1
+    assert build_calls[0][:2] == ["uv", "build"]
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="Release requires tomllib")
@@ -1085,51 +1096,33 @@ def test_git_uses_argument_vector(release, tmp_path, monkeypatch):
     assert run.call_args.args[0] == ["git", "rev-parse", "HEAD"]
 
 
-def test_runtime_bundle_build_contract(release, tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    import sysconfig
-
-    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    import runtime_bundle
-
+def test_release_build_contract(release, tmp_path, monkeypatch):
     output = tmp_path / "assets"
-    archive = output / "runtime.tar.gz"
-
-    def build_bundle(root, directory):
-        assert root == tmp_path
-        assert directory == output
-        archive.write_bytes(b"verified-by-installer-module")
-        return archive
-
-    monkeypatch.setattr(runtime_bundle, "build_bundle", build_bundle, raising=False)
-    extract = Mock()
-    verify = Mock(
-        return_value=SimpleNamespace(requirements=tmp_path / "requirements.txt")
-    )
-    monkeypatch.setattr(runtime_bundle, "extract_verified", extract)
-    monkeypatch.setattr(runtime_bundle, "verify_bundle", verify)
+    wheel = output / "insomnia_run-0.2.0-py3-none-any.whl"
     monkeypatch.setattr(
         release,
         "git",
         lambda root, *args: "" if args[0] in {"status", "ls-files"} else "1700000000",
     )
     monkeypatch.setenv("SOURCE_DATE_EPOCH", "0")
-    run = Mock()
-    monkeypatch.setattr(release.subprocess, "run", run)
+    calls = []
+
+    def fake_run(cmd, cwd=None, check=False):
+        calls.append(cmd)
+        if cmd[:2] == ["uv", "build"]:
+            wheel.write_bytes(b"wheel-bytes")
+
+    monkeypatch.setattr(release.subprocess, "run", fake_run)
     release.build(tmp_path, output)
-    assert run.call_args_list[0].args[0] == ["uv", "build", "--out-dir", str(output)]
-    assert "environment" in run.call_args.args[0]
-    assert "--pyproject" in run.call_args.args[0]
-    installs = [call.args[0] for call in run.call_args_list if "pip" in call.args[0]]
+    assert calls[0] == ["uv", "build", "--out-dir", str(output)]
+    assert "environment" in calls[-1]
+    assert "--pyproject" in calls[-1]
+    assert str(output / "insomnia_run-0.2.0.cyclonedx.json") in calls[-1]
+    installs = [cmd for cmd in calls if "pip" in cmd]
     assert len(installs) == 1
-    for flag in ("--no-index", "--no-build", "--no-deps", "--require-hashes"):
+    for flag in ("--no-index", "--no-build", "--no-deps"):
         assert flag in installs[0]
-    assert verify.call_args.args[2:] == (
-        sys.implementation.cache_tag,
-        sysconfig.get_platform(),
-    )
     assert os.environ["SOURCE_DATE_EPOCH"] == "1700000000"
-    assert extract.call_count == 1
     with pytest.raises(ValueError, match="empty"):
         release.build(tmp_path, output)
 
@@ -1217,65 +1210,24 @@ def test_prepare_cli_defaults_to_no_remote_operations(tmp_path, monkeypatch, cap
     assert "before committing" in capsys.readouterr().out
 
 
-def test_complete_local_asset_set_is_checked_without_publication(
-    release, tmp_path, monkeypatch
-):
-    import hashlib
-    import io
+def test_complete_local_asset_set_is_checked_without_publication(release, tmp_path):
     import json
-    import tarfile
 
-    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    import runtime_bundle
-
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "src").mkdir()
-    (project / "pyproject.toml").write_text(
-        '[project]\nname = "insomnia-run"\nversion = "0.2.0"\n'
-    )
-    (project / "uv.lock").write_text("version = 1\n")
     output = tmp_path / "output"
     output.mkdir()
     wheel_name = "insomnia_run-0.2.0-py3-none-any.whl"
-    wheel = b"fixture-wheel"
-    (output / wheel_name).write_bytes(wheel)
+    (output / wheel_name).write_bytes(b"fixture-wheel")
     (output / "insomnia_run-0.2.0.tar.gz").write_bytes(b"fixture-source")
-    for platform in ("linux-x86_64", "macosx-10.13-x86_64", "macosx-11.0-arm64"):
-        bundle = output / f"runtime-{platform}.tar.gz"
-        requirements = f"insomnia-run==0.2.0 --hash=sha256:{hashlib.sha256(wheel).hexdigest()}\n".encode()
-        files = {f"wheels/{wheel_name}": wheel, "requirements.txt": requirements}
-        manifest = {
-            "schema_version": 1,
-            "source_sha256": runtime_bundle.source_digest(project),
-            "lock_sha256": runtime_bundle.sha256_file(project / "uv.lock"),
-            "python_tag": "cpython-314",
-            "platform": platform,
-            "application": f"wheels/{wheel_name}",
-            "files": {
-                name: hashlib.sha256(content).hexdigest()
-                for name, content in files.items()
-            },
-        }
-        files["manifest.json"] = json.dumps(manifest).encode()
-        with tarfile.open(bundle, "w:gz") as archive:
-            for name, content in files.items():
-                member = tarfile.TarInfo(name)
-                member.size = len(content)
-                archive.addfile(member, io.BytesIO(content))
-        (output / (bundle.name + ".cyclonedx.json")).write_text(
-            json.dumps(
-                {
-                    "bomFormat": "CycloneDX",
-                    "metadata": {
-                        "component": {"name": "insomnia-run", "version": "0.2.0"}
-                    },
-                }
-            )
+    (output / "insomnia_run-0.2.0.cyclonedx.json").write_text(
+        json.dumps(
+            {
+                "bomFormat": "CycloneDX",
+                "metadata": {"component": {"name": "insomnia-run", "version": "0.2.0"}},
+            }
         )
+    )
     release.write_checksums(output)
-    release.validate_asset_set(output, "v0.2.0", project)
+    release.validate_asset_set(output, "v0.2.0", tmp_path)
     (output / wheel_name).write_bytes(b"different-wheel")
-    release.write_checksums(output)
-    with pytest.raises(ValueError, match="wheel"):
-        release.validate_asset_set(output, "v0.2.0", project)
+    with pytest.raises(ValueError, match="checksums"):
+        release.validate_asset_set(output, "v0.2.0", tmp_path)
