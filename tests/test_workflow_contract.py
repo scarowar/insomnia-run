@@ -5,6 +5,7 @@ import shlex
 import subprocess
 import sys
 
+import pytest
 import yaml
 
 
@@ -225,32 +226,66 @@ def test_release_validation_checks_locked_metadata_before_building():
     assert sync < build
 
 
+_PR_EVENT = "pull_request"
+_PR_SCOPED_CANCEL = "${{ github.event_name == 'pull_request' }}"
+
+
+def _workflow_trigger_events(triggers: object) -> set[str]:
+    if isinstance(triggers, str):
+        return {triggers}
+    if isinstance(triggers, (list, dict)):
+        return {str(event) for event in triggers}
+    return set()
+
+
+def _assert_pr_concurrency_policy(workflow: dict, label: object) -> None:
+    events = _workflow_trigger_events(workflow_on(workflow))
+    if _PR_EVENT not in events:
+        return
+
+    concurrency = workflow.get("concurrency")
+    assert concurrency, f"{label} missing concurrency"
+    assert concurrency["group"] == PR_CONCURRENCY_GROUP
+    assert concurrency["cancel-in-progress"] in (True, _PR_SCOPED_CANCEL)
+    if events - {_PR_EVENT}:
+        assert concurrency["cancel-in-progress"] == _PR_SCOPED_CANCEL, (
+            f"{label} must scope cancel-in-progress to {_PR_EVENT}"
+        )
+
+
 def test_pull_request_workflows_cancel_superseded_runs():
     for path in WORKFLOWS:
-        workflow = load_yaml(path)
-        triggers = workflow_on(workflow)
-        has_pull_request = (
-            triggers == "pull_request"
-            or (isinstance(triggers, list) and "pull_request" in triggers)
-            or (isinstance(triggers, dict) and "pull_request" in triggers)
-        )
-        if not has_pull_request:
-            continue
+        _assert_pr_concurrency_policy(load_yaml(path), path)
 
-        concurrency = workflow.get("concurrency")
-        assert concurrency, f"{path} missing concurrency"
-        assert concurrency["group"] == PR_CONCURRENCY_GROUP
-        assert concurrency["cancel-in-progress"] in (
-            True,
-            "${{ github.event_name == 'pull_request' }}",
-        )
-        if isinstance(triggers, dict) and any(
-            event != "pull_request" for event in triggers
-        ):
-            assert (
-                concurrency["cancel-in-progress"]
-                == "${{ github.event_name == 'pull_request' }}"
-            ), f"{path} must scope cancel-in-progress to pull_request"
+
+def test_pr_concurrency_policy_rejects_unscoped_mixed_list_triggers():
+    mixed_unscoped = {
+        "on": [_PR_EVENT, "push"],
+        "concurrency": {
+            "group": PR_CONCURRENCY_GROUP,
+            "cancel-in-progress": True,
+        },
+    }
+    with pytest.raises(AssertionError):
+        _assert_pr_concurrency_policy(mixed_unscoped, "mixed-list")
+
+    mixed_scoped = {
+        "on": [_PR_EVENT, "push"],
+        "concurrency": {
+            "group": PR_CONCURRENCY_GROUP,
+            "cancel-in-progress": _PR_SCOPED_CANCEL,
+        },
+    }
+    _assert_pr_concurrency_policy(mixed_scoped, "mixed-list-scoped")
+
+    pr_only = {
+        "on": _PR_EVENT,
+        "concurrency": {
+            "group": PR_CONCURRENCY_GROUP,
+            "cancel-in-progress": True,
+        },
+    }
+    _assert_pr_concurrency_policy(pr_only, "pr-only")
 
 
 def test_expensive_bot_prs_are_cost_controlled():
