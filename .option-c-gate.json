@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "base_ref": "origin/main",
+  "max_prod_added_lines": 500,
+  "single_active_pr": {
+    "enabled": true,
+    "ignore_authors": [
+      "dependabot[bot]",
+      "app/dependabot",
+      "pre-commit-ci[bot]",
+      "app/pre-commit-ci"
+    ]
+  },
+  "worktree_overlap": { "enabled": true },
+  "commit_hygiene": {
+    "body_max_line_length": 80,
+    "subject_max_length": 72,
+    "require_dco": true,
+    "require_gpg": true
+  },
+  "python": {
+    "enabled": true,
+    "ruff_paths": ["src", "scripts", "tests", "benchmarks"],
+    "mypy_commands": [
+      ["src/insomnia_run", "scripts", "benchmarks", "--ignore-missing-imports"],
+      ["--python-version", "3.10", "src/insomnia_run", "--ignore-missing-imports"]
+    ],
+    "bandit_paths": ["src/insomnia_run", "scripts"]
+  },
+  "shellcheck": {
+    "enabled": true,
+    "severity": "warning"
+  },
+  "action_parity": {
+    "enabled": true,
+    "action_file": "action.yml",
+    "output_writers": {
+      "run-cli": ["src/insomnia_run/action_runtime.py"],
+      "comment": ["src/insomnia_run/publication.py", "action.yml"]
+    }
+  },
+  "release_validation_triggers": {
+    "workflow": ".github/workflows/release-validation.yml",
+    "guarded_globs": [
+      "pyproject.toml",
+      "uv.lock",
+      "src/**",
+      "scripts/**",
+      "action.yml",
+      "schemas/**",
+      "inso-checksums.json",
+      "python-downloads.json",
+      ".github/workflows/release-validation.yml"
+    ]
+  },
+  "deleted_ref_scan": {
+    "enabled": true,
+    "ignore_files": ["CHANGELOG.md"],
+    "ignore_line_patterns": ["\\bnot in\\b"]
+  },
+  "contract_triggers": []
+}

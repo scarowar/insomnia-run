@@ -3,7 +3,7 @@
 ## Validate the Commit
 
 - Run the [local checks](CONTRIBUTING.md#development) and confirm all required GitHub checks pass on the release commit.
-- Confirm the Python 3.10-3.15 matrix and Linux, macOS Intel, and Apple Silicon E2E jobs pass.
+- Confirm the Python 3.10-3.15 matrix and Linux and Apple Silicon E2E jobs pass (macOS Intel runs during release bundle validation).
 - Verify the real-Inso compatibility suite runs against the installed wheel, not an editable checkout or another binary on PATH.
 - Check that action inputs, CLI options, examples, and the [compatibility reference](docs/reference/compatibility.md) agree.
 - Review migration guidance for changed defaults, output schemas, and runner requirements.
@@ -32,8 +32,6 @@
 - Verify dependency-action references are pinned, runtime dependencies remain empty, and dev/test dependencies install from locked wheels without source builds.
 
 SonarQube Cloud uses automatic GitHub App analysis. CI enforces at least 95% coverage separately.
-
-The Python 3.15 test environment permits hash-locked PyYAML 6.0.3 source builds because no compatible wheel is available. This exception does not apply to runtime installation; remove it when a wheel becomes available.
 
 ## Update Inso
 

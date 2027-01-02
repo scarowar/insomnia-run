@@ -14,7 +14,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   reuse:
@@ -24,10 +24,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+      - name: Harden the runner (Block outbound calls)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: github.com:443
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,10 +46,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+      - name: Harden the runner (Block outbound calls)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: github.com:443
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,10 +101,16 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+      - name: Harden the runner (Block outbound calls)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >-
+            api.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            raw.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -119,14 +127,14 @@ jobs:
           workdir="${RUNNER_TEMP}/pvtr"
           mkdir -p "${workdir}/bin" "${workdir}/extract" "${workdir}/evaluation_results"
           curl --proto '=https' --tlsv1.2 -fsSL -o "${workdir}/pvtr_Linux_x86_64.tar.gz" \
-            "https://github.com/privateerproj/privateer/releases/download/v0.27.0/pvtr_Linux_x86_64.tar.gz"
+            "https://github.com/privateerproj/pvtr/releases/download/v0.28.0/pvtr_Linux_x86_64.tar.gz"
           curl --proto '=https' --tlsv1.2 -fsSL -o "${workdir}/pvtr-github-repo-scanner_Linux_x86_64.tar.gz" \
-            "https://github.com/ossf/pvtr-github-repo-scanner/releases/download/v0.34.1/pvtr-github-repo-scanner_Linux_x86_64.tar.gz"
+            "https://github.com/ossf/pvtr-github-repo-scanner/releases/download/v0.35.0/pvtr-github-repo-scanner_Linux_x86_64.tar.gz"
           (
             cd "${workdir}"
             printf '%s\n' \
-              "dd4c163a43fc1083e5dd3774946538e925d6dafd974e98d0538848be53bb4e46  pvtr_Linux_x86_64.tar.gz" \
-              "b0d34658e542b7d8560906eed57ca1095ef465d2a00ff259abda25697bfbb826  pvtr-github-repo-scanner_Linux_x86_64.tar.gz" \
+              "ef67c02148fcc9e341be9856690c055115847787cd008c2374d38d39fdb8b010  pvtr_Linux_x86_64.tar.gz" \
+              "55532afc63dac87b0e0148fe6d937c9ed1cafa56854959e628d82f1aad99a875  pvtr-github-repo-scanner_Linux_x86_64.tar.gz" \
               | sha256sum -c -
           )
           tar -xzf "${workdir}/pvtr_Linux_x86_64.tar.gz" -C "${workdir}/extract"
@@ -159,8 +167,10 @@ jobs:
       - name: Run Privateer OSPS Baseline scanner
         id: osps_scan
         continue-on-error: true
+        # main and v*.*.* tags use publicly readable GitHub Rulesets (and .github/security-insights.yml declares secret scanning); OSPS_SCANNER_TOKEN is only needed for admin-only settings.
         env:
-          PVTR_VARS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PVTR_VARS_TOKEN: ${{ secrets.OSPS_SCANNER_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.OSPS_SCANNER_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           workdir="${RUNNER_TEMP}/pvtr"
@@ -185,8 +195,17 @@ jobs:
             echo "::error::OSPS Baseline scan produced no non-empty YAML evaluation report (scan outcome: ${SCAN_OUTCOME})."
             exit 1
           fi
+          if [ -d "${results_dir}" ]; then
+            while IFS= read -r -d '' log_file; do
+              if grep -Eiq '403.*API rate limit exceeded|failed to read security insights file' "${log_file}"; then
+                echo "::error::OSPS Baseline scan hit an API rate limit or failed to load Security Insights (${log_file})."
+                exit 1
+              fi
+            done < <(find "${results_dir}" -type f -name '*.log' -print0)
+          fi
           if [ "${SCAN_OUTCOME}" != "success" ]; then
-            echo "::warning::OSPS Baseline scan reported findings (outcome: ${SCAN_OUTCOME}); review uploaded evaluation_results artifact."
+            echo "::error::OSPS Baseline scan reported findings or errors (outcome: ${SCAN_OUTCOME}); review uploaded evaluation_results artifact."
+            exit 1
           fi
 
       - name: Upload OSPS Baseline results
@@ -197,3 +216,44 @@ jobs:
           path: ${{ runner.temp }}/pvtr/evaluation_results
           retention-days: 14
           if-no-files-found: error
+
+  compliance-gate:
+    name: Compliance Gate
+    needs: [reuse, dco, osps-baseline]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Block outbound calls)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: github.com:443
+
+      - name: Evaluate compliance gate
+        env:
+          R_REUSE: ${{ needs.reuse.result }}
+          R_DCO: ${{ needs.dco.result }}
+          R_OSPS: ${{ needs.osps-baseline.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          failed=0
+          if [[ "$R_REUSE" != "success" ]]; then
+            echo "::error::Required compliance job 'reuse' ended with '${R_REUSE}'."
+            failed=1
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            [[ "$R_DCO" == "success" ]] || { echo "::error::Required compliance job 'dco' ended with '${R_DCO}'."; failed=1; }
+          else
+            [[ "$R_DCO" == "success" || "$R_DCO" == "skipped" ]] || { echo "::error::Compliance job 'dco' ended with '${R_DCO}'."; failed=1; }
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" || "$EVENT_NAME" == "schedule" || ( "$EVENT_NAME" == "push" && "$REF" == "refs/heads/main" ) ]]; then
+            [[ "$R_OSPS" == "success" ]] || { echo "::error::Required compliance job 'osps-baseline' ended with '${R_OSPS}'."; failed=1; }
+          else
+            [[ "$R_OSPS" == "success" || "$R_OSPS" == "skipped" ]] || { echo "::error::Compliance job 'osps-baseline' ended with '${R_OSPS}'."; failed=1; }
+          fi
+          exit "$failed"
