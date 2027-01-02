@@ -988,6 +988,26 @@ def _gate_script(workflow_name: str, job_id: str) -> str:
 
 
 def test_required_gate_env_and_needs_bindings():
+    bot_is_actor = (
+        "((github.actor == 'dependabot[bot]' && "
+        "github.event.pull_request.user.login == 'dependabot[bot]') || "
+        "(github.actor == 'pre-commit-ci[bot]' && "
+        "github.event.pull_request.user.login == 'pre-commit-ci[bot]'))"
+    )
+    not_bot_actor = (
+        "((github.actor != 'dependabot[bot]' || "
+        "github.event.pull_request.user.login != 'dependabot[bot]') && "
+        "(github.actor != 'pre-commit-ci[bot]' || "
+        "github.event.pull_request.user.login != 'pre-commit-ci[bot]'))"
+    )
+    e2e_jobs = (
+        "test-collection",
+        "test-test-command",
+        "test-failure-handling",
+        "test-env-vars",
+        "test-outputs",
+        "test-container",
+    )
     expected = {
         ("ci.yml", "ci-gate"): (
             ["test", "lint"],
@@ -1025,16 +1045,14 @@ def test_required_gate_env_and_needs_bindings():
             },
         ),
         ("e2e-test.yml", "e2e-gate"): (
-            [
-                "test-collection",
-                "test-test-command",
-                "test-failure-handling",
-                "test-env-vars",
-                "test-outputs",
-                "test-container",
-                "test-comment-upsert",
-            ],
+            [*e2e_jobs, "test-comment-upsert"],
             {
+                "IS_BOT": f"${{{{ github.event_name == 'pull_request' && {bot_is_actor} }}}}",
+                "COMMENT_EXPECTED": (
+                    "${{ github.event_name == 'pull_request' && "
+                    "github.event.pull_request.head.repo.full_name == github.repository "
+                    f"&& !{bot_is_actor} }}}}"
+                ),
                 "R_COLLECTION": "${{ needs.test-collection.result }}",
                 "R_TEST": "${{ needs.test-test-command.result }}",
                 "R_FAILURE": "${{ needs.test-failure-handling.result }}",
@@ -1045,14 +1063,28 @@ def test_required_gate_env_and_needs_bindings():
             },
         ),
     }
+    workflows_dir = ROOT / ".github" / "workflows"
     for (wf_name, job_id), (exp_needs, exp_env) in expected.items():
-        job = load_yaml(ROOT / ".github" / "workflows" / wf_name)["jobs"][job_id]
+        job = load_yaml(workflows_dir / wf_name)["jobs"][job_id]
         assert job["needs"] == exp_needs, f"{wf_name}:{job_id} needs mismatch"
         step = next(s for s in job["steps"] if "run" in s)
         for key, value in exp_env.items():
             assert step["env"][key] == value, f"{wf_name}:{job_id} env.{key}"
 
-    dep_wf = load_yaml(ROOT / ".github" / "workflows" / "dependency-review.yml")
+    e2e_wf = load_yaml(workflows_dir / "e2e-test.yml")
+    expected_e2e_if = f"github.event_name != 'pull_request' || {not_bot_actor}"
+    for job_name in e2e_jobs:
+        assert e2e_wf["jobs"][job_name]["if"] == expected_e2e_if, (
+            f"e2e-test.yml:{job_name} if mismatch"
+        )
+    expected_comment_if = (
+        "github.event_name == 'pull_request' && "
+        "github.event.pull_request.head.repo.full_name == github.repository "
+        f"&& {not_bot_actor}"
+    )
+    assert e2e_wf["jobs"]["test-comment-upsert"]["if"] == expected_comment_if
+
+    dep_wf = load_yaml(workflows_dir / "dependency-review.yml")
     harden = dep_wf["jobs"]["dependency-review"]["steps"][0]
     endpoints = set(harden["with"]["allowed-endpoints"].split())
     assert {
