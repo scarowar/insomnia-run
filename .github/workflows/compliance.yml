@@ -167,6 +167,7 @@ jobs:
       - name: Run Privateer OSPS Baseline scanner
         id: osps_scan
         continue-on-error: true
+        # main and v*.*.* tags use publicly readable GitHub Rulesets (and .github/security-insights.yml declares secret scanning); OSPS_SCANNER_TOKEN is only needed for admin-only settings.
         env:
           PVTR_VARS_TOKEN: ${{ secrets.OSPS_SCANNER_TOKEN || secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.OSPS_SCANNER_TOKEN || secrets.GITHUB_TOKEN }}

@@ -6,6 +6,8 @@ import subprocess
 
 from packaging.markers import Marker
 from packaging.requirements import Requirement
+from packaging.tags import Tag
+from packaging.utils import parse_wheel_filename
 from packaging.version import Version
 import pytest
 import yaml
@@ -22,6 +24,19 @@ ROOT = Path(__file__).resolve().parents[1]
 _PYPROJECT_NAME = "pyproject.toml"
 _LOCK_NAME = "uv.lock"
 _PACKAGES_KEY = "package"
+_CP315_TAG = "cp315"
+_ABI3_TAG = "abi3"
+_MANYLINUX_TAG = "manylinux"
+_MANYLINUX2_PREFIX = "manylinux_2_"
+_X86_64_SUFFIX = "_x86_64"
+_LINUX_X86_64_PLATFORMS = frozenset(
+    {
+        "linux_x86_64",
+        "manylinux1_x86_64",
+        "manylinux2010_x86_64",
+        "manylinux2014_x86_64",
+    }
+)
 _PY315_LINUX_ENV = {
     "sys_platform": "linux",
     "platform_system": "Linux",
@@ -43,19 +58,64 @@ def _wheel_filename(wheel: dict) -> str:
     return wheel["url"].rsplit("/", 1)[-1]
 
 
+def _is_linux_x86_64_platform(platform: str) -> bool:
+    if platform in _LINUX_X86_64_PLATFORMS:
+        return True
+    if platform.startswith(_MANYLINUX2_PREFIX) and platform.endswith(_X86_64_SUFFIX):
+        minor = platform.removeprefix(_MANYLINUX2_PREFIX).removesuffix(_X86_64_SUFFIX)
+        return minor.isdigit() and int(minor) <= 39
+    return False
+
+
+def _is_py315_compatible_tag(tag: Tag) -> bool:
+    if tag.platform == "any":
+        return tag.abi == "none" and tag.interpreter in {"py3", "py315"}
+    if not _is_linux_x86_64_platform(tag.platform):
+        return False
+    if tag.interpreter == _CP315_TAG and tag.abi == _CP315_TAG:
+        return True
+    if tag.abi == _ABI3_TAG and tag.interpreter.startswith("cp3"):
+        minor = tag.interpreter[3:]
+        return minor.isdigit() and 2 <= int(minor) <= 15
+    return False
+
+
 def _is_cp315_manylinux_x86_64(filename: str) -> bool:
-    return "cp315" in filename and "manylinux" in filename and "x86_64" in filename
+    _, _, _, tags = parse_wheel_filename(filename)
+    return any(
+        tag.interpreter == _CP315_TAG
+        and tag.abi == _CP315_TAG
+        and tag.platform.startswith(_MANYLINUX_TAG)
+        and _is_linux_x86_64_platform(tag.platform)
+        for tag in tags
+    )
 
 
 def _has_py315_linux_wheel(pkg: dict) -> bool:
     for wheel in pkg.get("wheels", []):
-        name = _wheel_filename(wheel)
-        if name.endswith(("-py3-none-any.whl", "-py2.py3-none-any.whl")):
-            return True
-        is_linux = "manylinux" in name or "linux" in name
-        if is_linux and "x86_64" in name and ("cp315" in name or "abi3" in name):
+        _, _, _, tags = parse_wheel_filename(_wheel_filename(wheel))
+        if any(_is_py315_compatible_tag(tag) for tag in tags):
             return True
     return False
+
+
+@pytest.mark.parametrize(
+    ("filename", "expect_compatible", "expect_cp315_manylinux"),
+    [
+        ("example-1.0-py3-none-any.whl", True, False),
+        ("example-1.0-py2.py3-none-any.whl", True, False),
+        ("example-1.0-cp315-cp315-manylinux2014_x86_64.whl", True, True),
+        ("example-1.0-cp315-abi3.abi3t-manylinux_2_17_x86_64.whl", True, False),
+        ("example-1.0-cp316-abi3-manylinux_2_17_x86_64.whl", False, False),
+        ("example-1.0-cp315-cp315t-manylinux_2_17_x86_64.whl", False, False),
+        ("example-1.0-cp315-abi3t-manylinux_2_17_x86_64.whl", False, False),
+        ("example-1.0-cp315-cp315-macosx_11_0_arm64.whl", False, False),
+    ],
+)
+def test_py315_wheel_tag_matching(filename, expect_compatible, expect_cp315_manylinux):
+    _, _, _, tags = parse_wheel_filename(filename)
+    assert any(_is_py315_compatible_tag(tag) for tag in tags) is expect_compatible
+    assert _is_cp315_manylinux_x86_64(filename) is expect_cp315_manylinux
 
 
 def _select_locked_package(packages: list[dict], dep: dict) -> dict:
