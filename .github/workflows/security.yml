@@ -14,22 +14,32 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   deterministic-security:
     if: >
       github.event_name != 'pull_request' ||
-      github.actor != 'pre-commit-ci[bot]'
+      github.actor != 'pre-commit-ci[bot]' ||
+      github.event.pull_request.user.login != 'pre-commit-ci[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
       contents: read
     steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+      - name: Harden the runner (Block outbound calls)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >-
+            api.osv.dev:443
+            files.pythonhosted.org:443
+            github.com:443
+            objects.githubusercontent.com:443
+            pypi.org:443
+            raw.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            releases.astral.sh:443
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,6 +57,7 @@ jobs:
         with:
           version: "0.13.1"
           checksum: eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220
+          enable-cache: false
 
       - name: Install dependencies
         run: |
@@ -133,3 +144,35 @@ jobs:
             echo "::error::Deterministic security checks failed: ${failed[*]}"
             exit 1
           fi
+
+  security-gate:
+    name: Security Gate
+    needs: [deterministic-security]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Block outbound calls)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: github.com:443
+
+      - name: Evaluate security gate
+        env:
+          R_SEC: ${{ needs.deterministic-security.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          if [[ "$R_SEC" == "success" ]]; then
+            exit 0
+          fi
+          if [[ "$R_SEC" == "skipped" && "$EVENT_NAME" == "pull_request" && "$ACTOR" == "pre-commit-ci[bot]" && "$PR_AUTHOR" == "pre-commit-ci[bot]" ]]; then
+            exit 0
+          fi
+          echo "::error::Required security job 'deterministic-security' ended with '${R_SEC}'."
+          exit 1

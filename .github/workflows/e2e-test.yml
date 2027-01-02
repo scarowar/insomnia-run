@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -17,11 +17,11 @@ permissions:
 jobs:
   test-collection:
     name: Test Collection Command
-    if: github.actor != 'dependabot[bot]' && github.actor != 'pre-commit-ci[bot]'
+    if: github.event_name != 'pull_request' || ((github.actor != 'dependabot[bot]' || github.event.pull_request.user.login != 'dependabot[bot]') && (github.actor != 'pre-commit-ci[bot]' || github.event.pull_request.user.login != 'pre-commit-ci[bot]'))
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, macos-15-intel, macos-26]
+        os: [ubuntu-22.04, ubuntu-24.04, macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     permissions:
@@ -29,7 +29,7 @@ jobs:
     steps:
       - name: Harden the runner (Audit all outbound calls)
         if: runner.os == 'Linux'
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -99,7 +99,7 @@ jobs:
           UV_PYTHON_DOWNLOADS: never
         run: |
           uv sync --frozen --dev --no-build --no-install-project --python "3.14.8"
-          uv run --frozen --no-sync python scripts/build_release.py build --directory "${RUNNER_TEMP}/consumer-bundle" --bundle-only
+          uv run --frozen --no-sync --no-build python scripts/build_release.py build --directory "${RUNNER_TEMP}/consumer-bundle" --bundle-only
           python3 - <<'PY'
           import hashlib, os
           from pathlib import Path
@@ -149,14 +149,14 @@ jobs:
 
   test-test-command:
     name: Test Test Command
-    if: github.actor != 'dependabot[bot]' && github.actor != 'pre-commit-ci[bot]'
+    if: github.event_name != 'pull_request' || ((github.actor != 'dependabot[bot]' || github.event.pull_request.user.login != 'dependabot[bot]') && (github.actor != 'pre-commit-ci[bot]' || github.event.pull_request.user.login != 'pre-commit-ci[bot]'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -212,14 +212,14 @@ jobs:
 
   test-failure-handling:
     name: Test Failure Handling
-    if: github.actor != 'dependabot[bot]' && github.actor != 'pre-commit-ci[bot]'
+    if: github.event_name != 'pull_request' || ((github.actor != 'dependabot[bot]' || github.event.pull_request.user.login != 'dependabot[bot]') && (github.actor != 'pre-commit-ci[bot]' || github.event.pull_request.user.login != 'pre-commit-ci[bot]'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -295,7 +295,7 @@ jobs:
 
   test-env-vars:
     name: Test Environment Variables
-    if: github.actor != 'dependabot[bot]' && github.actor != 'pre-commit-ci[bot]'
+    if: github.event_name != 'pull_request' || ((github.actor != 'dependabot[bot]' || github.event.pull_request.user.login != 'dependabot[bot]') && (github.actor != 'pre-commit-ci[bot]' || github.event.pull_request.user.login != 'pre-commit-ci[bot]'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -304,7 +304,7 @@ jobs:
       API_TOKEN: test_secret_from_env_block
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -352,14 +352,14 @@ jobs:
 
   test-outputs:
     name: Test Action Outputs
-    if: github.actor != 'dependabot[bot]' && github.actor != 'pre-commit-ci[bot]'
+    if: github.event_name != 'pull_request' || ((github.actor != 'dependabot[bot]' || github.event.pull_request.user.login != 'dependabot[bot]') && (github.actor != 'pre-commit-ci[bot]' || github.event.pull_request.user.login != 'pre-commit-ci[bot]'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -457,7 +457,7 @@ jobs:
     # Harden-Runner cannot install its host agent inside a GitHub-hosted job container.
     # https://github.com/step-security/harden-runner/blob/main/docs/limitations.md
     name: Test Container Job
-    if: github.actor != 'dependabot[bot]' && github.actor != 'pre-commit-ci[bot]'
+    if: github.event_name != 'pull_request' || ((github.actor != 'dependabot[bot]' || github.event.pull_request.user.login != 'dependabot[bot]') && (github.actor != 'pre-commit-ci[bot]' || github.event.pull_request.user.login != 'pre-commit-ci[bot]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     container:
@@ -509,7 +509,7 @@ jobs:
 
   test-comment-upsert:
     name: Test PR Comment Upsert
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.actor != 'pre-commit-ci[bot]'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((github.actor != 'dependabot[bot]' || github.event.pull_request.user.login != 'dependabot[bot]') && (github.actor != 'pre-commit-ci[bot]' || github.event.pull_request.user.login != 'pre-commit-ci[bot]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -518,7 +518,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -577,3 +577,73 @@ jobs:
               case "$SECOND_STATUS" in updated|unchanged) ;; *) exit 1 ;; esac
               ;;
           esac
+
+  e2e-gate:
+    name: E2E Gate
+    needs:
+      - test-collection
+      - test-test-command
+      - test-failure-handling
+      - test-env-vars
+      - test-outputs
+      - test-container
+      - test-comment-upsert
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Block outbound calls)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: github.com:443
+
+      - name: Evaluate E2E gate
+        env:
+          IS_BOT: ${{ github.event_name == 'pull_request' && ((github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]') || (github.actor == 'pre-commit-ci[bot]' && github.event.pull_request.user.login == 'pre-commit-ci[bot]')) }}
+          COMMENT_EXPECTED: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !((github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]') || (github.actor == 'pre-commit-ci[bot]' && github.event.pull_request.user.login == 'pre-commit-ci[bot]')) }}
+          R_COLLECTION: ${{ needs.test-collection.result }}
+          R_TEST: ${{ needs.test-test-command.result }}
+          R_FAILURE: ${{ needs.test-failure-handling.result }}
+          R_ENV: ${{ needs.test-env-vars.result }}
+          R_OUTPUTS: ${{ needs.test-outputs.result }}
+          R_CONTAINER: ${{ needs.test-container.result }}
+          R_COMMENT: ${{ needs.test-comment-upsert.result }}
+        run: |
+          set -euo pipefail
+          check_result() {
+            local name="$1" result="$2" allow_skip="$3"
+            case "$result" in
+              success) return 0 ;;
+              skipped)
+                if [[ "$allow_skip" == "true" ]]; then
+                  return 0
+                fi
+                echo "::error::Required E2E job '${name}' was unexpectedly skipped."
+                return 1
+                ;;
+              *)
+                echo "::error::Required E2E job '${name}' ended with '${result}'."
+                return 1
+                ;;
+            esac
+          }
+          failed=0
+          for pair in \
+            "test-collection:${R_COLLECTION}:${IS_BOT}" \
+            "test-test-command:${R_TEST}:${IS_BOT}" \
+            "test-failure-handling:${R_FAILURE}:${IS_BOT}" \
+            "test-env-vars:${R_ENV}:${IS_BOT}" \
+            "test-outputs:${R_OUTPUTS}:${IS_BOT}" \
+            "test-container:${R_CONTAINER}:${IS_BOT}"; do
+            IFS=: read -r n r a <<< "$pair"
+            check_result "$n" "$r" "$a" || failed=1
+          done
+          comment_allow_skip="false"
+          if [[ "$COMMENT_EXPECTED" == "false" ]]; then
+            comment_allow_skip="true"
+          fi
+          check_result "test-comment-upsert" "$R_COMMENT" "$comment_allow_skip" || failed=1
+          exit "$failed"

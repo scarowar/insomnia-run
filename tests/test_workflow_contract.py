@@ -240,7 +240,17 @@ def test_pull_request_workflows_cancel_superseded_runs():
         concurrency = workflow.get("concurrency")
         assert concurrency, f"{path} missing concurrency"
         assert concurrency["group"] == PR_CONCURRENCY_GROUP
-        assert concurrency["cancel-in-progress"] is True
+        assert concurrency["cancel-in-progress"] in (
+            True,
+            "${{ github.event_name == 'pull_request' }}",
+        )
+        if isinstance(triggers, dict) and any(
+            event != "pull_request" for event in triggers
+        ):
+            assert (
+                concurrency["cancel-in-progress"]
+                == "${{ github.event_name == 'pull_request' }}"
+            ), f"{path} must scope cancel-in-progress to pull_request"
 
 
 def test_expensive_bot_prs_are_cost_controlled():
@@ -250,27 +260,49 @@ def test_expensive_bot_prs_are_cost_controlled():
     )
     e2e = load_yaml(ROOT / ".github" / "workflows" / "e2e-test.yml")
     security = load_yaml(ROOT / ".github" / "workflows" / "security.yml")
+    ci = load_yaml(ROOT / ".github" / "workflows" / "ci.yml")
+    compliance = load_yaml(ROOT / ".github" / "workflows" / "compliance.yml")
 
     assert "github.actor != 'dependabot[bot]'" in codeql["jobs"]["analyze"]["if"]
     assert "github.actor != 'pre-commit-ci[bot]'" in codeql["jobs"]["analyze"]["if"]
+    assert "github.event.pull_request.user.login" in codeql["jobs"]["analyze"]["if"]
     assert dependency_review["jobs"]["dependency-review"]["if"] == (
-        "github.actor != 'pre-commit-ci[bot]'"
+        "github.actor != 'pre-commit-ci[bot]' || "
+        "github.event.pull_request.user.login != 'pre-commit-ci[bot]'"
     )
 
-    for job in e2e["jobs"].values():
+    for job_name, job in e2e["jobs"].items():
+        if job_name == "e2e-gate":
+            continue
         assert "github.actor != 'dependabot[bot]'" in job["if"]
         assert "github.actor != 'pre-commit-ci[bot]'" in job["if"]
+        assert "github.event.pull_request.user.login" in job["if"]
 
     assert (
         "github.actor != 'pre-commit-ci[bot]'"
         in security["jobs"]["deterministic-security"]["if"]
     )
+    assert (
+        "github.event.pull_request.user.login != 'pre-commit-ci[bot]'"
+        in security["jobs"]["deterministic-security"]["if"]
+    )
+    for wf, gate_id in (
+        (ci, "ci-gate"),
+        (security, "security-gate"),
+        (codeql, "codeql-gate"),
+        (compliance, "compliance-gate"),
+        (e2e, "e2e-gate"),
+    ):
+        gate = wf["jobs"][gate_id]
+        assert gate["if"] == "always()", gate_id
 
 
 def test_e2e_jobs_use_local_api_fixtures():
     e2e = load_yaml(ROOT / ".github" / "workflows" / "e2e-test.yml")
 
     for job_name, job in e2e["jobs"].items():
+        if job_name == "e2e-gate":
+            continue
         step_names = {step.get("name") for step in job.get("steps", [])}
         assert "Start local API fixture" in step_names, (
             f"{job_name} does not start the deterministic API fixture"
@@ -703,6 +735,21 @@ def test_osps_verify_script_requires_non_empty_yaml_report(tmp_path):
     valid_dir.mkdir(parents=True)
     (valid_dir / "insomnia-run.yaml").write_text("results: []\n")
     assert run_verify(valid_only, outcome="success").returncode == 0
+    assert run_verify(valid_only, outcome="failure").returncode == 1
+
+    rate_limited = tmp_path / "rate_limited"
+    rl_dir = rate_limited / "pvtr" / "evaluation_results" / "insomnia-run"
+    rl_dir.mkdir(parents=True)
+    (rl_dir / "insomnia-run.yaml").write_text("results: []\n")
+    (rl_dir / "insomnia-run.log").write_text("403 Forbidden: API RATE LIMIT EXCEEDED\n")
+    assert run_verify(rate_limited, outcome="success").returncode == 1
+
+    si_failed = tmp_path / "si_failed"
+    si_dir = si_failed / "pvtr" / "evaluation_results" / "insomnia-run"
+    si_dir.mkdir(parents=True)
+    (si_dir / "insomnia-run.yaml").write_text("results: []\n")
+    (si_dir / "insomnia-run.log").write_text("Failed to read security insights file\n")
+    assert run_verify(si_failed, outcome="success").returncode == 1
 
 
 def test_ci_and_docs_workflows_build_docs_strictly():
@@ -932,3 +979,481 @@ def test_pre_commit_pip_audit_hook_guards_mktemp_and_cleans_up(tmp_path):
 
     calls = marker.read_text(encoding="utf-8").splitlines()
     assert any("--frozen --no-sync --no-build pip-audit --strict" in c for c in calls)
+
+
+def _gate_script(workflow_name: str, job_id: str) -> str:
+    wf = load_yaml(ROOT / ".github" / "workflows" / workflow_name)
+    steps = wf["jobs"][job_id]["steps"]
+    return next(step["run"] for step in steps if "run" in step)
+
+
+def test_required_gate_env_and_needs_bindings():
+    expected = {
+        ("ci.yml", "ci-gate"): (
+            ["test", "lint"],
+            {
+                "R_TEST": "${{ needs.test.result }}",
+                "R_LINT": "${{ needs.lint.result }}",
+            },
+        ),
+        ("security.yml", "security-gate"): (
+            ["deterministic-security"],
+            {
+                "R_SEC": "${{ needs.deterministic-security.result }}",
+                "EVENT_NAME": "${{ github.event_name }}",
+                "ACTOR": "${{ github.actor }}",
+                "PR_AUTHOR": "${{ github.event.pull_request.user.login }}",
+            },
+        ),
+        ("codeql.yml", "codeql-gate"): (
+            ["analyze"],
+            {
+                "R_ANALYZE": "${{ needs.analyze.result }}",
+                "EVENT_NAME": "${{ github.event_name }}",
+                "ACTOR": "${{ github.actor }}",
+                "PR_AUTHOR": "${{ github.event.pull_request.user.login }}",
+            },
+        ),
+        ("compliance.yml", "compliance-gate"): (
+            ["reuse", "dco", "osps-baseline"],
+            {
+                "R_REUSE": "${{ needs.reuse.result }}",
+                "R_DCO": "${{ needs.dco.result }}",
+                "R_OSPS": "${{ needs.osps-baseline.result }}",
+                "EVENT_NAME": "${{ github.event_name }}",
+                "REF": "${{ github.ref }}",
+            },
+        ),
+        ("e2e-test.yml", "e2e-gate"): (
+            [
+                "test-collection",
+                "test-test-command",
+                "test-failure-handling",
+                "test-env-vars",
+                "test-outputs",
+                "test-container",
+                "test-comment-upsert",
+            ],
+            {
+                "R_COLLECTION": "${{ needs.test-collection.result }}",
+                "R_TEST": "${{ needs.test-test-command.result }}",
+                "R_FAILURE": "${{ needs.test-failure-handling.result }}",
+                "R_ENV": "${{ needs.test-env-vars.result }}",
+                "R_OUTPUTS": "${{ needs.test-outputs.result }}",
+                "R_CONTAINER": "${{ needs.test-container.result }}",
+                "R_COMMENT": "${{ needs.test-comment-upsert.result }}",
+            },
+        ),
+    }
+    for (wf_name, job_id), (exp_needs, exp_env) in expected.items():
+        job = load_yaml(ROOT / ".github" / "workflows" / wf_name)["jobs"][job_id]
+        assert job["needs"] == exp_needs, f"{wf_name}:{job_id} needs mismatch"
+        step = next(s for s in job["steps"] if "run" in s)
+        for key, value in exp_env.items():
+            assert step["env"][key] == value, f"{wf_name}:{job_id} env.{key}"
+
+    dep_wf = load_yaml(ROOT / ".github" / "workflows" / "dependency-review.yml")
+    harden = dep_wf["jobs"]["dependency-review"]["steps"][0]
+    endpoints = set(harden["with"]["allowed-endpoints"].split())
+    assert {
+        "api.deps.dev:443",
+        "api.github.com:443",
+        "api.securityscorecards.dev:443",
+        "github.com:443",
+    } <= endpoints
+
+
+def test_required_gate_aggregators_fail_closed():
+    def run_gate(wf_name: str, job_id: str, env_vars: dict[str, str]) -> int:
+        script = _gate_script(wf_name, job_id)
+        res = subprocess.run(
+            ["bash", "-c", script],
+            env={**os.environ, **env_vars},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.returncode
+
+    assert (
+        run_gate("ci.yml", "ci-gate", {"R_TEST": "success", "R_LINT": "success"}) == 0
+    )
+    assert (
+        run_gate("ci.yml", "ci-gate", {"R_TEST": "skipped", "R_LINT": "success"}) == 1
+    )
+    assert (
+        run_gate("ci.yml", "ci-gate", {"R_TEST": "success", "R_LINT": "failure"}) == 1
+    )
+    assert (
+        run_gate("ci.yml", "ci-gate", {"R_TEST": "cancelled", "R_LINT": "success"}) == 1
+    )
+
+    assert (
+        run_gate(
+            "security.yml",
+            "security-gate",
+            {
+                "R_SEC": "success",
+                "EVENT_NAME": "pull_request",
+                "ACTOR": "alice",
+                "PR_AUTHOR": "alice",
+            },
+        )
+        == 0
+    )
+    assert (
+        run_gate(
+            "security.yml",
+            "security-gate",
+            {
+                "R_SEC": "skipped",
+                "EVENT_NAME": "pull_request",
+                "ACTOR": "pre-commit-ci[bot]",
+                "PR_AUTHOR": "pre-commit-ci[bot]",
+            },
+        )
+        == 0
+    )
+    assert (
+        run_gate(
+            "security.yml",
+            "security-gate",
+            {
+                "R_SEC": "skipped",
+                "EVENT_NAME": "pull_request",
+                "ACTOR": "pre-commit-ci[bot]",
+                "PR_AUTHOR": "alice",
+            },
+        )
+        == 1
+    )
+    assert (
+        run_gate(
+            "security.yml",
+            "security-gate",
+            {
+                "R_SEC": "skipped",
+                "EVENT_NAME": "pull_request",
+                "ACTOR": "alice",
+                "PR_AUTHOR": "alice",
+            },
+        )
+        == 1
+    )
+    assert (
+        run_gate(
+            "security.yml",
+            "security-gate",
+            {
+                "R_SEC": "failure",
+                "EVENT_NAME": "pull_request",
+                "ACTOR": "pre-commit-ci[bot]",
+                "PR_AUTHOR": "pre-commit-ci[bot]",
+            },
+        )
+        == 1
+    )
+
+    assert (
+        run_gate(
+            "codeql.yml",
+            "codeql-gate",
+            {
+                "R_ANALYZE": "success",
+                "EVENT_NAME": "push",
+                "ACTOR": "alice",
+                "PR_AUTHOR": "",
+            },
+        )
+        == 0
+    )
+    assert (
+        run_gate(
+            "codeql.yml",
+            "codeql-gate",
+            {
+                "R_ANALYZE": "skipped",
+                "EVENT_NAME": "pull_request",
+                "ACTOR": "dependabot[bot]",
+                "PR_AUTHOR": "dependabot[bot]",
+            },
+        )
+        == 0
+    )
+    assert (
+        run_gate(
+            "codeql.yml",
+            "codeql-gate",
+            {
+                "R_ANALYZE": "skipped",
+                "EVENT_NAME": "pull_request",
+                "ACTOR": "pre-commit-ci[bot]",
+                "PR_AUTHOR": "alice",
+            },
+        )
+        == 1
+    )
+    assert (
+        run_gate(
+            "codeql.yml",
+            "codeql-gate",
+            {
+                "R_ANALYZE": "skipped",
+                "EVENT_NAME": "pull_request",
+                "ACTOR": "alice",
+                "PR_AUTHOR": "alice",
+            },
+        )
+        == 1
+    )
+    assert (
+        run_gate(
+            "codeql.yml",
+            "codeql-gate",
+            {
+                "R_ANALYZE": "cancelled",
+                "EVENT_NAME": "pull_request",
+                "ACTOR": "dependabot[bot]",
+                "PR_AUTHOR": "dependabot[bot]",
+            },
+        )
+        == 1
+    )
+
+    assert (
+        run_gate(
+            "compliance.yml",
+            "compliance-gate",
+            {
+                "R_REUSE": "success",
+                "R_DCO": "success",
+                "R_OSPS": "skipped",
+                "EVENT_NAME": "pull_request",
+                "REF": "refs/pull/1/merge",
+            },
+        )
+        == 0
+    )
+    assert (
+        run_gate(
+            "compliance.yml",
+            "compliance-gate",
+            {
+                "R_REUSE": "failure",
+                "R_DCO": "success",
+                "R_OSPS": "skipped",
+                "EVENT_NAME": "pull_request",
+                "REF": "refs/pull/1/merge",
+            },
+        )
+        == 1
+    )
+    assert (
+        run_gate(
+            "compliance.yml",
+            "compliance-gate",
+            {
+                "R_REUSE": "success",
+                "R_DCO": "skipped",
+                "R_OSPS": "skipped",
+                "EVENT_NAME": "pull_request",
+                "REF": "refs/pull/1/merge",
+            },
+        )
+        == 1
+    )
+    assert (
+        run_gate(
+            "compliance.yml",
+            "compliance-gate",
+            {
+                "R_REUSE": "success",
+                "R_DCO": "skipped",
+                "R_OSPS": "success",
+                "EVENT_NAME": "push",
+                "REF": "refs/heads/main",
+            },
+        )
+        == 0
+    )
+    assert (
+        run_gate(
+            "compliance.yml",
+            "compliance-gate",
+            {
+                "R_REUSE": "success",
+                "R_DCO": "skipped",
+                "R_OSPS": "skipped",
+                "EVENT_NAME": "push",
+                "REF": "refs/heads/main",
+            },
+        )
+        == 1
+    )
+    assert (
+        run_gate(
+            "compliance.yml",
+            "compliance-gate",
+            {
+                "R_REUSE": "success",
+                "R_DCO": "skipped",
+                "R_OSPS": "skipped",
+                "EVENT_NAME": "schedule",
+                "REF": "refs/heads/main",
+            },
+        )
+        == 1
+    )
+    assert (
+        run_gate(
+            "compliance.yml",
+            "compliance-gate",
+            {
+                "R_REUSE": "success",
+                "R_DCO": "skipped",
+                "R_OSPS": "skipped",
+                "EVENT_NAME": "push",
+                "REF": "refs/heads/topic",
+            },
+        )
+        == 0
+    )
+
+    base_e2e = {
+        "IS_BOT": "false",
+        "COMMENT_EXPECTED": "true",
+        "R_COLLECTION": "success",
+        "R_TEST": "success",
+        "R_FAILURE": "success",
+        "R_ENV": "success",
+        "R_OUTPUTS": "success",
+        "R_CONTAINER": "success",
+        "R_COMMENT": "success",
+    }
+    assert run_gate("e2e-test.yml", "e2e-gate", base_e2e) == 0
+    assert (
+        run_gate("e2e-test.yml", "e2e-gate", {**base_e2e, "R_COMMENT": "skipped"}) == 1
+    )
+    assert (
+        run_gate(
+            "e2e-test.yml",
+            "e2e-gate",
+            {**base_e2e, "COMMENT_EXPECTED": "", "R_COMMENT": "skipped"},
+        )
+        == 1
+    )
+    assert (
+        run_gate(
+            "e2e-test.yml",
+            "e2e-gate",
+            {**base_e2e, "COMMENT_EXPECTED": "false", "R_COMMENT": "skipped"},
+        )
+        == 0
+    )
+    assert (
+        run_gate("e2e-test.yml", "e2e-gate", {**base_e2e, "R_COLLECTION": "skipped"})
+        == 1
+    )
+    bot_e2e = {k: "skipped" for k in base_e2e if k.startswith("R_")}
+    assert (
+        run_gate(
+            "e2e-test.yml",
+            "e2e-gate",
+            {**bot_e2e, "IS_BOT": "true", "COMMENT_EXPECTED": "false"},
+        )
+        == 0
+    )
+    assert (
+        run_gate(
+            "e2e-test.yml",
+            "e2e-gate",
+            {
+                **bot_e2e,
+                "IS_BOT": "true",
+                "COMMENT_EXPECTED": "false",
+                "R_ENV": "failure",
+            },
+        )
+        == 1
+    )
+
+
+def test_phase1a_workflow_hardening_invariants():
+    ci_raw = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    assert "NOSONAR" not in ci_raw
+    ci = load_yaml(ROOT / ".github" / "workflows" / "ci.yml")
+    for job_id in ("test", "lint"):
+        uv_step = next(
+            s
+            for s in ci["jobs"][job_id]["steps"]
+            if s.get("uses", "").startswith("astral-sh/setup-uv@")
+        )
+        assert uv_step["with"]["save-cache"] == "${{ github.ref == 'refs/heads/main' }}"
+
+    for wf_name, job_id in (
+        ("security.yml", "deterministic-security"),
+        ("docs.yml", "build"),
+    ):
+        wf = load_yaml(ROOT / ".github" / "workflows" / wf_name)
+        uv_step = next(
+            s
+            for s in wf["jobs"][job_id]["steps"]
+            if s.get("uses", "").startswith("astral-sh/setup-uv@")
+        )
+        assert uv_step["with"]["enable-cache"] is False
+
+    compliance = load_yaml(ROOT / ".github" / "workflows" / "compliance.yml")
+    scan_step = next(
+        s
+        for s in compliance["jobs"]["osps-baseline"]["steps"]
+        if s.get("id") == "osps_scan"
+    )
+    assert (
+        scan_step["env"]["GITHUB_TOKEN"]
+        == "${{ secrets.OSPS_SCANNER_TOKEN || secrets.GITHUB_TOKEN }}"
+    )
+    assert (
+        scan_step["env"]["PVTR_VARS_TOKEN"]
+        == "${{ secrets.OSPS_SCANNER_TOKEN || secrets.GITHUB_TOKEN }}"
+    )
+    comp_raw = (ROOT / ".github" / "workflows" / "compliance.yml").read_text()
+    assert "privateerproj/pvtr/releases/download/v0.28.0/" in comp_raw
+    assert "ossf/pvtr-github-repo-scanner/releases/download/v0.35.0/" in comp_raw
+
+    rv = load_yaml(ROOT / ".github" / "workflows" / "release-validation.yml")
+    rv_paths = set(workflow_on(rv)["pull_request"]["paths"])
+    assert {
+        "pyproject.toml",
+        "uv.lock",
+        "action.yml",
+        "inso-checksums.json",
+        "python-downloads.json",
+        "src/**",
+        "scripts/**",
+        "schemas/**",
+    } <= rv_paths
+
+    codeql = load_yaml(ROOT / ".github" / "workflows" / "codeql.yml")
+    assert codeql["jobs"]["analyze"]["strategy"]["matrix"]["language"] == [
+        "python",
+        "actions",
+    ]
+    init_step = next(
+        s
+        for s in codeql["jobs"]["analyze"]["steps"]
+        if "codeql-action/init@" in s.get("uses", "")
+    )
+    assert init_step["with"]["build-mode"] == "none"
+
+    e2e = load_yaml(ROOT / ".github" / "workflows" / "e2e-test.yml")
+    os_list = e2e["jobs"]["test-collection"]["strategy"]["matrix"]["os"]
+    assert "macos-15-intel" not in os_list
+    assert "macos-26" in os_list
+    assert "ubuntu-24.04" in os_list
+    bundle_step = next(
+        s for s in e2e["jobs"]["test-collection"]["steps"] if s.get("id") == "bundle"
+    )
+    assert (
+        "uv run --frozen --no-sync --no-build python scripts/build_release.py"
+        in bundle_step["run"]
+    )
